@@ -61,7 +61,7 @@ pub struct CircleListParams {
     pub month: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CircleResponse {
     pub circle: Circle,
     pub members: Vec<CircleMemberFansMonthly>,
@@ -72,14 +72,14 @@ pub struct CircleResponse {
     pub yesterday_fans_to_lower_tier: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CircleWithRank {
     #[serde(flatten)]
     pub circle: Circle,
     pub club_rank: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CircleListResponse {
     pub circles: Vec<CircleWithRank>,
     pub total: i64,
@@ -505,6 +505,29 @@ pub async fn get_circle(
     let requested_month = resolve_circle_month(params.year, params.month)?;
     let historical_month = requested_month.filter(|(_, _, historical)| *historical);
 
+    // Only cache direct circle_id lookups so viewer_id lookups preserve task-queue side effects.
+    let detail_cache_key = if params.viewer_id.is_none() {
+        params.circle_id.map(|circle_id| {
+            let period_key = match requested_month {
+                Some((year, month, _)) => format!("{year}:{month}"),
+                None => "current".to_string(),
+            };
+            format!(
+                "circle:detail:{}:{}:{period_key}",
+                rollover_display_sql(),
+                circle_id
+            )
+        })
+    } else {
+        None
+    };
+
+    if let Some(cache_key) = detail_cache_key.as_deref() {
+        if let Some(cached) = crate::cache::get::<CircleResponse>(cache_key) {
+            return Ok(Json(cached));
+        }
+    }
+
     let mut circle = if let Some(viewer_id) = params.viewer_id {
         // Query by viewer_id - first check if viewer exists in circle_member_fans_monthly
         let member_record = sqlx::query_scalar::<_, i64>(
@@ -615,7 +638,7 @@ pub async fn get_circle(
         (next, lower)
     };
 
-    Ok(Json(CircleResponse {
+    let response = CircleResponse {
         circle,
         members,
         club_rank,
@@ -623,7 +646,14 @@ pub async fn get_circle(
         fans_to_lower_tier,
         yesterday_fans_to_next_tier,
         yesterday_fans_to_lower_tier,
-    }))
+    };
+
+    if let Some(cache_key) = detail_cache_key.as_deref() {
+        let ttl = if historical_month.is_some() { 300 } else { 60 };
+        let _ = crate::cache::set(cache_key, &response, std::time::Duration::from_secs(ttl));
+    }
+
+    Ok(Json(response))
 }
 
 /// GET /api/circles/list - List all circles with pagination and filtering
@@ -675,6 +705,24 @@ pub async fn list_circles(
         return Err(AppError::BadRequest(
             "text search queries must contain at least 3 characters".to_string(),
         ));
+    }
+
+    let sort_by = params.sort_by.as_deref().unwrap_or("rank");
+    let sort_dir = match params.sort_dir.as_deref() {
+        Some(value) if value.eq_ignore_ascii_case("desc") => "DESC",
+        _ => "ASC",
+    };
+
+    let list_cache_input = format!(
+        "{}|p={page}|l={limit}|n={}|mm={:?}|mr={:?}|sb={sort_by}|sd={sort_dir}|q={normalized_query}",
+        rollover_display_sql(),
+        params.name.as_deref().map(str::trim).unwrap_or(""),
+        params.min_members,
+        params.max_rank,
+    );
+    let list_cache_key = sql_cache_key("circle:list:page", &list_cache_input);
+    if let Some(cached) = crate::cache::get::<CircleListResponse>(&list_cache_key) {
+        return Ok(Json(cached));
     }
     let _text_search_slot = if is_text_search {
         Some(
@@ -828,12 +876,6 @@ pub async fn list_circles(
     };
 
     // Add sorting
-    let sort_by = params.sort_by.as_deref().unwrap_or("rank");
-    let sort_dir = match params.sort_dir.as_deref() {
-        Some(value) if value.eq_ignore_ascii_case("desc") => "DESC",
-        _ => "ASC",
-    };
-
     let order_clause = match sort_by {
         "name" => format!(" ORDER BY c.name {}, c.circle_id ASC", sort_dir),
         "member_count" => format!(
@@ -876,13 +918,21 @@ pub async fn list_circles(
         0
     };
 
-    Ok(Json(CircleListResponse {
+    let response = CircleListResponse {
         circles: circles_with_rank,
         total,
         page,
         limit,
         total_pages,
-    }))
+    };
+
+    let _ = crate::cache::set(
+        &list_cache_key,
+        &response,
+        std::time::Duration::from_secs(60),
+    );
+
+    Ok(Json(response))
 }
 
 async fn list_historical_circles(
@@ -918,6 +968,17 @@ async fn list_historical_circles(
     } else {
         "ASC"
     };
+
+    let hist_cache_input = format!(
+        "y={year}|m={month}|p={page}|l={limit}|n={}|mm={:?}|mr={:?}|sb={sort_column}|sd={sort_direction}|q={query}",
+        params.name.as_deref().map(str::trim).unwrap_or(""),
+        params.min_members,
+        params.max_rank,
+    );
+    let hist_cache_key = sql_cache_key("circle:list:hist", &hist_cache_input);
+    if let Some(cached) = crate::cache::get::<CircleListResponse>(&hist_cache_key) {
+        return Ok(Json(cached));
+    }
     let where_sql = r#"
         a.year = $1 AND a.month = $2
         AND ($3::text IS NULL OR COALESCE(a.circle_name, c.name) ~* $3)
@@ -994,13 +1055,21 @@ async fn list_historical_circles(
         .collect();
     let total_pages = (total + limit - 1) / limit;
 
-    Ok(Json(CircleListResponse {
+    let response = CircleListResponse {
         circles,
         total,
         page,
         limit,
         total_pages,
-    }))
+    };
+
+    let _ = crate::cache::set(
+        &hist_cache_key,
+        &response,
+        std::time::Duration::from_secs(300),
+    );
+
+    Ok(Json(response))
 }
 
 #[derive(Debug, Serialize)]
@@ -1843,5 +1912,81 @@ mod tests {
         assert!(!migration.contains("rollover_start_jst"));
         assert!(!migration.contains("last_month_rank"));
         assert!(!migration.contains("last_month_point"));
+    }
+
+    #[test]
+    fn circle_responses_round_trip_through_cache_with_utc_timestamps() {
+        let ts = NaiveDate::from_ymd_opt(2026, 11, 28)
+            .expect("valid date")
+            .and_hms_opt(12, 34, 56)
+            .expect("valid time");
+        let circle = Circle {
+            circle_id: 42,
+            name: "Cached Club".to_string(),
+            comment: Some("Hello".to_string()),
+            leader_viewer_id: Some(7),
+            leader_name: Some("Leader".to_string()),
+            member_count: Some(30),
+            join_style: Some(1),
+            policy: Some(2),
+            created_at: Some(ts),
+            last_updated: Some(ts),
+            monthly_rank: Some(1),
+            monthly_point: Some(1_000_000),
+            last_month_rank: Some(2),
+            last_month_point: Some(900_000),
+            archived: Some(false),
+            yesterday_updated: Some(ts),
+            yesterday_points: Some(950_000),
+            yesterday_rank: Some(1),
+            live_points: Some(1_050_000),
+            live_rank: Some(1),
+            last_live_update: Some(ts),
+        };
+        let member = CircleMemberFansMonthly {
+            id: 1,
+            circle_id: 42,
+            viewer_id: 7,
+            trainer_name: Some("Leader".to_string()),
+            shame_score: None,
+            year: 2026,
+            month: 11,
+            daily_fans: vec![100; 32],
+            last_updated: Some(ts),
+            previous_circle_id: None,
+            previous_circle_name: None,
+            next_month_start: None,
+        };
+        let detail = CircleResponse {
+            circle: circle.clone(),
+            members: vec![member],
+            club_rank: Some(11),
+            fans_to_next_tier: Some(0),
+            fans_to_lower_tier: Some(10_000),
+            yesterday_fans_to_next_tier: Some(0),
+            yesterday_fans_to_lower_tier: Some(5_000),
+        };
+        let list = CircleListResponse {
+            circles: vec![CircleWithRank {
+                circle,
+                club_rank: Some(11),
+            }],
+            total: 1,
+            page: 0,
+            limit: 100,
+            total_pages: 1,
+        };
+
+        let detail_json = serde_json::to_string(&detail).expect("serialize detail");
+        assert!(detail_json.contains("2026-11-28T12:34:56Z"));
+        let decoded_detail: CircleResponse =
+            serde_json::from_str(&detail_json).expect("deserialize detail");
+        assert_eq!(decoded_detail.circle.last_updated, Some(ts));
+        assert_eq!(decoded_detail.members[0].last_updated, Some(ts));
+
+        let list_json = serde_json::to_string(&list).expect("serialize list");
+        let decoded_list: CircleListResponse =
+            serde_json::from_str(&list_json).expect("deserialize list");
+        assert_eq!(decoded_list.circles[0].circle.last_live_update, Some(ts));
     }
 }
