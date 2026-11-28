@@ -344,6 +344,61 @@ components:
       allOf:
         - $ref: "#/components/schemas/Circle"
 
+    CircleBulkRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        circle_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: integer
+            format: int64
+          description: Circles to fetch. Duplicates are ignored. At most 100, or 30 when `include_members` is true.
+        include_members:
+          type: boolean
+          default: false
+          description: Also return each circle's members and daily fans.
+        year:
+          type: integer
+          description: Optional month year, as on `GET /api/v4/circles`. Completed months use archived ranks.
+        month:
+          type: integer
+          minimum: 1
+          maximum: 12
+          description: Optional month, as on `GET /api/v4/circles`.
+      required: [circle_ids]
+
+    CircleBulkEntry:
+      type: object
+      allOf:
+        - $ref: "#/components/schemas/Circle"
+      properties:
+        club_rank:
+          type: integer
+          nullable: true
+        members:
+          type: array
+          description: Present only when `include_members` is true.
+          items:
+            $ref: "#/components/schemas/CircleMemberFansMonthly"
+
+    CircleBulkResponse:
+      type: object
+      properties:
+        circles:
+          type: array
+          description: Found circles, in the order they were requested.
+          items:
+            $ref: "#/components/schemas/CircleBulkEntry"
+        not_found:
+          type: array
+          description: Requested IDs that matched no circle.
+          items:
+            type: integer
+            format: int64
+
     CircleListResponse:
       type: object
       properties:
@@ -1871,6 +1926,56 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CircleListResponse"
+
+  /api/v4/circles/bulk:
+    post:
+      tags: [Circles]
+      summary: Fetch many circles by ID
+      operationId: bulkGetCircles
+      description: |
+        Only for API keys that have been granted bulk access; browser proofs and other keys are rejected.
+        Granted keys are limited to 60 requests per minute by default.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CircleBulkRequest"
+      responses:
+        "200":
+          description: Found circles and the IDs that matched none
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CircleBulkResponse"
+        "400":
+          description: Empty or oversized `circle_ids`, or an invalid month
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing, malformed, unknown or revoked API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: API key is not granted bulk access
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Rate limited; see `Retry-After`
+        "503":
+          description: Access list or authentication temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /api/v4/circles/rank-thresholds:
     get:

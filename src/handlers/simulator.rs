@@ -21,12 +21,10 @@ use axum::{
     Json, Router,
 };
 use futures::StreamExt;
-use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},
 };
-use tokio::io::AsyncReadExt;
 
 impl Simulator {
     /// Use the private deployment defaults; user grants are checked on every request.
@@ -120,31 +118,7 @@ impl Simulator {
     }
 
     async fn keyIsGranted(&self, key: &str) -> anyhow::Result<bool> {
-        // ponytail: scan at most 1 MiB per request; cache by file version if lists grow.
-        let file = tokio::fs::File::open(&self.allowedKeysFile).await?;
-        let mut contents = String::new();
-        file.take(1024 * 1024 + 1)
-            .read_to_string(&mut contents)
-            .await?;
-        anyhow::ensure!(
-            contents.len() <= 1024 * 1024,
-            "allowed-key file exceeds 1 MiB"
-        );
-        let requested = Sha256::digest(key.as_bytes());
-        let mut granted = false;
-        for grant in contents
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        {
-            anyhow::ensure!(
-                validApiKey(grant),
-                "allowed-key file contains an invalid API key"
-            );
-            granted |= Sha256::digest(grant.as_bytes()) == requested;
-        }
-
-        Ok(granted)
+        api_key::allow_list_contains(&self.allowedKeysFile, key).await
     }
 
     /// Forwards a run and keeps a successful JSON answer under `key` for identical requests.
@@ -500,7 +474,7 @@ fn simulatorUrl<'a>(configured: &'a str, environment: &str) -> &'a str {
 }
 
 fn validApiKey(key: &str) -> bool {
-    (16..=512).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_graphic())
+    api_key::is_valid_api_key_format(key)
 }
 
 fn error(status: StatusCode, message: &str) -> Response {

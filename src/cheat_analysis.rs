@@ -464,8 +464,9 @@ pub async fn run_full_rebuild(pool: &PgPool) -> anyhow::Result<RebuildStats> {
     tx.commit().await?;
 
     // Invalidate cached /shame responses so the next request observes the
-    // freshly published aggregates instead of stale data.
-    crate::cache::clear_all();
+    // freshly published aggregates instead of stale data. Other entries
+    // (rankings, search, OAuth state) do not depend on this rebuild.
+    crate::cache::invalidate_prefix("shame:");
 
     // Reload the in-memory snapshot that the /shame handlers serve from.
     // This is best-effort: a failure here just means the next request

@@ -919,6 +919,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn waiting_request_reuses_the_snapshot_built_by_another_task() {
+        let rebuild_guard = SNAPSHOT_REBUILD_LOCK.lock().await;
+        let previous = snapshot_slot().write().unwrap().take();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let request = tokio::spawn(async move { ensure_snapshot(&pool).await });
+        tokio::task::yield_now().await;
+        assert!(!request.is_finished());
+
+        install_snapshot(ShameSnapshot {
+            entries: vec![entry_with_defaults()],
+            default_hall_indices: Vec::new(),
+            by_viewer: HashMap::new(),
+            daily: HashMap::new(),
+            heatmap: HashMap::new(),
+            top_sessions: HashMap::new(),
+            short_career_snapshots: HashMap::new(),
+            last_refreshed_at: None,
+        });
+        let expected = current_snapshot().unwrap();
+        drop(rebuild_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), request).await;
+        let installed = {
+            let mut slot = snapshot_slot().write().unwrap();
+            std::mem::replace(&mut *slot, previous)
+        };
+        drop(installed);
+        let snapshot = response.unwrap().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &expected));
+    }
+
     #[test]
     fn stale_short_buckets_without_trusted_short_samples_are_not_evidence() {
         let mut entry = entry_with_defaults();
@@ -1114,6 +1148,7 @@ pub struct HallResponse {
 async fn get_hall_of_shame(
     Query(params): Query<HallParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<HallResponse>, AppError> {
     let page = params.page.unwrap_or(0).max(0);
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
@@ -1126,13 +1161,17 @@ async fn get_hall_of_shame(
         .as_ref()
         .map(|q| q.trim().to_string())
         .filter(|q| !q.is_empty());
+    let exact_query_id = query_filter
+        .as_deref()
+        .filter(|q| q.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|q| q.parse::<i64>().ok());
 
     // Fast path: serve directly from the in-memory snapshot published by
     // the suspicious-activity rebuild. The snapshot already
     // contains every HallEntry with evidence attached, so this is just an
     // in-memory filter + sort + slice.
     if let Some(snapshot) = ensure_snapshot(&state.db).await {
-        let response = snapshot.hall_page(
+        let mut response = snapshot.hall_page(
             min_score,
             min_days,
             sort_by,
@@ -1140,6 +1179,15 @@ async fn get_hall_of_shame(
             page,
             limit,
         );
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_hall_response(
+                    &mut response,
+                    &decision.seed_key,
+                    exact_query_id,
+                );
+            }
+        }
         return Ok(Json(response));
     }
 
@@ -1163,7 +1211,16 @@ async fn get_hall_of_shame(
         min_days,
         query_filter.as_deref().unwrap_or(""),
     );
-    if let Some(cached) = cache::get::<HallResponse>(&cache_key) {
+    if let Some(mut cached) = cache::get::<HallResponse>(&cache_key) {
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_hall_response(
+                    &mut cached,
+                    &decision.seed_key,
+                    exact_query_id,
+                );
+            }
+        }
         return Ok(Json(cached));
     }
 
@@ -1328,7 +1385,7 @@ async fn get_hall_of_shame(
         0
     };
 
-    let response = HallResponse {
+    let mut response = HallResponse {
         entries,
         total,
         page,
@@ -1339,6 +1396,15 @@ async fn get_hall_of_shame(
     };
     if let Err(err) = cache::set(&cache_key, &response, Duration::from_secs(60)) {
         warn!("failed to cache shame hall response: {err}");
+    }
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_hall_response(
+                &mut response,
+                &decision.seed_key,
+                exact_query_id,
+            );
+        }
     }
     Ok(Json(response))
 }
@@ -1502,12 +1568,23 @@ async fn get_viewer_report(
     Path(viewer_id): Path<i64>,
     Query(params): Query<ViewerReportParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<ViewerReport>, AppError> {
     let days = params.days.unwrap_or(60).clamp(1, 365) as usize;
 
     // Fast path: serve from the in-memory snapshot.
     if let Some(snapshot) = ensure_snapshot(&state.db).await {
-        return Ok(Json(snapshot.viewer_report(viewer_id, days)));
+        let mut report = snapshot.viewer_report(viewer_id, days);
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_viewer_report(
+                    &mut report,
+                    &decision.seed_key,
+                    viewer_id,
+                );
+            }
+        }
+        return Ok(Json(report));
     }
 
     // Cold-start fallback: legacy SQL path.
@@ -1659,7 +1736,7 @@ async fn get_viewer_report(
             .fetch_optional(&state.db)
             .await?;
 
-    Ok(Json(ViewerReport {
+    let mut report = ViewerReport {
         score,
         daily,
         heatmap,
@@ -1667,7 +1744,15 @@ async fn get_viewer_report(
         short_career_snapshots,
         short_career_snapshots_total,
         last_refreshed_at,
-    }))
+    };
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_viewer_report(&mut report, &decision.seed_key, viewer_id);
+        }
+    }
+
+    Ok(Json(report))
 }
 
 // ---------------------------------------------------------------------------
@@ -1701,6 +1786,8 @@ pub struct ShameSnapshot {
     last_refreshed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+static SNAPSHOT_REBUILD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn snapshot_slot() -> &'static RwLock<Option<Arc<ShameSnapshot>>> {
     static SLOT: OnceLock<RwLock<Option<Arc<ShameSnapshot>>>> = OnceLock::new();
     SLOT.get_or_init(|| RwLock::new(None))
@@ -1711,9 +1798,13 @@ fn current_snapshot() -> Option<Arc<ShameSnapshot>> {
 }
 
 fn install_snapshot(snapshot: ShameSnapshot) {
-    if let Ok(mut g) = snapshot_slot().write() {
-        *g = Some(Arc::new(snapshot));
-    }
+    let previous = if let Ok(mut slot) = snapshot_slot().write() {
+        slot.replace(Arc::new(snapshot))
+    } else {
+        None
+    };
+    // Free the old report after unlocking so readers do not wait for its destruction.
+    drop(previous);
 }
 
 async fn ensure_snapshot(pool: &PgPool) -> Option<Arc<ShameSnapshot>> {
@@ -1721,7 +1812,12 @@ async fn ensure_snapshot(pool: &PgPool) -> Option<Arc<ShameSnapshot>> {
         return Some(snapshot);
     }
 
-    match rebuild_snapshot(pool).await {
+    let rebuild_guard = SNAPSHOT_REBUILD_LOCK.lock().await;
+    if let Some(snapshot) = current_snapshot() {
+        return Some(snapshot);
+    }
+
+    match rebuild_snapshot_inner(pool, rebuild_guard).await {
         Ok(()) => current_snapshot(),
         Err(err) => {
             warn!("failed to build shame snapshot on demand: {}", err);
@@ -1733,6 +1829,14 @@ async fn ensure_snapshot(pool: &PgPool) -> Option<Arc<ShameSnapshot>> {
 /// Rebuild the in-memory snapshot from the freshly published aggregate
 /// tables. Called from `cheat_analysis::run_full_rebuild` after commit.
 pub async fn rebuild_snapshot(pool: &PgPool) -> anyhow::Result<()> {
+    let rebuild_guard = SNAPSHOT_REBUILD_LOCK.lock().await;
+    rebuild_snapshot_inner(pool, rebuild_guard).await
+}
+
+async fn rebuild_snapshot_inner(
+    pool: &PgPool,
+    rebuild_guard: tokio::sync::MutexGuard<'static, ()>,
+) -> anyhow::Result<()> {
     let start = Instant::now();
 
     crate::cheat_analysis::verify_rate_diagnostic_columns(pool).await?;
@@ -1855,78 +1959,85 @@ pub async fn rebuild_snapshot(pool: &PgPool) -> anyhow::Result<()> {
         short_snapshots_fut,
         meta_fut
     )?;
-    for entry in &mut entries {
-        entry.attach_evidence();
-    }
-    let by_viewer: HashMap<i64, usize> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.viewer_id, i))
-        .collect();
-    let default_hall_indices: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            entry.suspicion_score >= SUSPICIOUS_SCORE_THRESHOLD && entry.days_observed >= 3
-        })
-        .map(|(i, _)| i)
-        .collect();
+    // Decode and assemble the large report away from the request-serving threads.
+    let entries_count = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+        // Keep rebuilds serialized even if the requesting client disconnects.
+        let _rebuild_guard = rebuild_guard;
+        for entry in &mut entries {
+            entry.attach_evidence();
+        }
+        let by_viewer: HashMap<i64, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.viewer_id, i))
+            .collect();
+        let default_hall_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.suspicion_score >= SUSPICIOUS_SCORE_THRESHOLD && entry.days_observed >= 3
+            })
+            .map(|(i, _)| i)
+            .collect();
 
-    let mut daily: HashMap<i64, Vec<DailyPoint>> = HashMap::with_capacity(entries.len());
-    for row in daily_rows {
-        let viewer_id: i64 = row.try_get("viewer_id")?;
-        daily.entry(viewer_id).or_default().push(DailyPoint {
-            day: row.try_get("day")?,
-            active_seconds: row.try_get("active_seconds")?,
-            careers: row.try_get("careers")?,
-            fan_gain: row.try_get("fan_gain")?,
-            sessions: row.try_get("sessions")?,
-            longest_session_sec: row.try_get("longest_session_sec")?,
-            distinct_hours: row.try_get("distinct_hours")?,
+        let mut daily: HashMap<i64, Vec<DailyPoint>> = HashMap::with_capacity(entries.len());
+        for row in daily_rows {
+            let viewer_id: i64 = row.try_get("viewer_id")?;
+            daily.entry(viewer_id).or_default().push(DailyPoint {
+                day: row.try_get("day")?,
+                active_seconds: row.try_get("active_seconds")?,
+                careers: row.try_get("careers")?,
+                fan_gain: row.try_get("fan_gain")?,
+                sessions: row.try_get("sessions")?,
+                longest_session_sec: row.try_get("longest_session_sec")?,
+                distinct_hours: row.try_get("distinct_hours")?,
+            });
+        }
+
+        let mut heatmap: HashMap<i64, Vec<HeatmapCell>> = HashMap::with_capacity(entries.len());
+        for row in heatmap_rows {
+            let viewer_id: i64 = row.try_get("viewer_id")?;
+            heatmap.entry(viewer_id).or_default().push(HeatmapCell {
+                dow: row.try_get("dow")?,
+                hour: row.try_get("hour")?,
+                active_seconds: row.try_get("active_seconds")?,
+                careers: row.try_get("careers")?,
+            });
+        }
+
+        let mut top_sessions: HashMap<i64, Vec<TopSession>> = HashMap::with_capacity(entries.len());
+        for row in session_rows {
+            let viewer_id: i64 = row.try_get("viewer_id")?;
+            top_sessions
+                .entry(viewer_id)
+                .or_default()
+                .push(top_session_from_row(&row)?);
+        }
+
+        let mut short_career_snapshots: HashMap<i64, Vec<ShortCareerSnapshot>> =
+            HashMap::with_capacity(entries.len());
+        for row in short_snapshot_rows {
+            let viewer_id: i64 = row.try_get("viewer_id")?;
+            short_career_snapshots
+                .entry(viewer_id)
+                .or_default()
+                .push(short_career_snapshot_from_row(&row)?);
+        }
+
+        let entries_count = entries.len();
+        install_snapshot(ShameSnapshot {
+            entries,
+            default_hall_indices,
+            by_viewer,
+            daily,
+            heatmap,
+            top_sessions,
+            short_career_snapshots,
+            last_refreshed_at,
         });
-    }
-
-    let mut heatmap: HashMap<i64, Vec<HeatmapCell>> = HashMap::with_capacity(entries.len());
-    for row in heatmap_rows {
-        let viewer_id: i64 = row.try_get("viewer_id")?;
-        heatmap.entry(viewer_id).or_default().push(HeatmapCell {
-            dow: row.try_get("dow")?,
-            hour: row.try_get("hour")?,
-            active_seconds: row.try_get("active_seconds")?,
-            careers: row.try_get("careers")?,
-        });
-    }
-
-    let mut top_sessions: HashMap<i64, Vec<TopSession>> = HashMap::with_capacity(entries.len());
-    for row in session_rows {
-        let viewer_id: i64 = row.try_get("viewer_id")?;
-        top_sessions
-            .entry(viewer_id)
-            .or_default()
-            .push(top_session_from_row(&row)?);
-    }
-
-    let mut short_career_snapshots: HashMap<i64, Vec<ShortCareerSnapshot>> =
-        HashMap::with_capacity(entries.len());
-    for row in short_snapshot_rows {
-        let viewer_id: i64 = row.try_get("viewer_id")?;
-        short_career_snapshots
-            .entry(viewer_id)
-            .or_default()
-            .push(short_career_snapshot_from_row(&row)?);
-    }
-
-    let entries_count = entries.len();
-    install_snapshot(ShameSnapshot {
-        entries,
-        default_hall_indices,
-        by_viewer,
-        daily,
-        heatmap,
-        top_sessions,
-        short_career_snapshots,
-        last_refreshed_at,
-    });
+        Ok(entries_count)
+    })
+    .await??;
 
     info!(
         "shame snapshot loaded: {} entries in {} ms",

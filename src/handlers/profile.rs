@@ -36,10 +36,11 @@ pub fn router() -> Router<AppState> {
 }
 
 /// GET /api/v4/user/profile/:account_id — single call returning everything for a user profile
-async fn get_profile(
+pub async fn get_profile(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: Option<AuthenticatedUser>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<ProfileResponse>, AppError> {
     let is_owner = check_is_owner(&state.db, auth_user.as_ref(), &account_id).await?;
     let visibility = get_privacy_settings(&state.db, &account_id).await?;
@@ -359,7 +360,7 @@ async fn get_profile(
         veterans
     };
 
-    Ok(Json(ProfileResponse {
+    let mut response = ProfileResponse {
         trainer,
         circle,
         circle_history,
@@ -373,7 +374,19 @@ async fn get_profile(
         borrow_stats,
         team_stadium,
         veterans,
-    }))
+    };
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_profile_response(
+                &mut response,
+                &decision.seed_key,
+                &account_id,
+            );
+        }
+    }
+
+    Ok(Json(response))
 }
 
 /// GET /api/v4/user/profile/veterans/:veteran_id — lightweight veteran payload for sharing
@@ -381,9 +394,10 @@ async fn get_veteran(
     State(state): State<AppState>,
     Path(veteran_id): Path<Uuid>,
     auth_user: Option<AuthenticatedUser>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<VeteranCharacter>, AppError> {
     let veteran_sql = veteran_select_sql("vc.id = $1", "");
-    let veteran = sqlx::query_as::<_, VeteranCharacter>(&veteran_sql)
+    let mut veteran = sqlx::query_as::<_, VeteranCharacter>(&veteran_sql)
         .bind(veteran_id)
         .fetch_optional(&state.db)
         .await?
@@ -398,6 +412,12 @@ async fn get_veteran(
         return Err(AppError::Forbidden(
             "Veterans are hidden on this profile".into(),
         ));
+    }
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_veteran_character(&mut veteran, &decision.seed_key);
+        }
     }
 
     Ok(Json(veteran))

@@ -25,6 +25,7 @@ mod models;
 mod name_search;
 mod notify;
 mod redis_store;
+mod shadow_data;
 
 use handlers::{
     affinity, auth as auth_handlers, borrow, carat_planner, circles, docs, partner, profile,
@@ -119,7 +120,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Load environment variables
     dotenvy::dotenv().ok();
-    let simulator = Some(std::sync::Arc::new(handlers::simulator::Simulator::fromEnv()?));
+    let simulator = Some(std::sync::Arc::new(
+        handlers::simulator::Simulator::fromEnv()?,
+    ));
 
     // Database connection
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -388,12 +391,17 @@ async fn main() -> anyhow::Result<()> {
     // Start background task to clean up expired cache entries every 10 minutes
     tokio::spawn(cache_cleanup_task());
 
+    if !user_writes_disabled {
+        // Write queued API key usage counters in batches.
+        tokio::spawn(middleware::api_key::run_usage_flush_task(pool.clone()));
+    }
+
     if !(user_writes_disabled || db_background_jobs_disabled) {
         // Start background task to clean up short-lived borrow anti-spam buckets
         tokio::spawn(cleanup_borrow_interaction_buckets_v2_task(pool.clone()));
 
-        // Start background task to incrementally refresh suspicious-activity analysis
-        tokio::spawn(refresh_cheat_analysis_task(pool.clone()));
+        // Run the hourly analysis away from the HTTP workers.
+        spawn_cheat_analysis_worker(refresh_cheat_analysis_task(pool.clone()))?;
     }
 
     let bookmark_hash_backfill_disabled =
@@ -573,6 +581,16 @@ async fn main() -> anyhow::Result<()> {
         .layer(cors.clone())
         .with_state(state.clone());
 
+    // Bulk circle reads: only API keys granted in the circles-bulk allow-list file.
+    // The route authenticates, rate-limits and records usage itself.
+    let circles_bulk_routes = circles::bulk_router(state.clone())
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_http())
+                .layer(cors.clone()),
+        )
+        .with_state(state.clone());
+
     let version_routes = version_api_routes()
         .layer(
             ServiceBuilder::new()
@@ -584,6 +602,7 @@ async fn main() -> anyhow::Result<()> {
     // Merge public and protected routes
     let app = version_routes
         .merge(simulator_routes)
+        .merge(circles_bulk_routes)
         .merge(open_routes)
         .merge(public_routes)
         .merge(protected_routes);
@@ -603,6 +622,8 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    // Without this, Nagle can hold back the tail of a response for a delayed ACK.
+    .tcp_nodelay(true)
     .await?;
 
     Ok(())
@@ -804,6 +825,7 @@ async fn spawn_internal_api_server(state: AppState, host: String, port: u16) -> 
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .await
         {
             error!("Internal API stopped: {}", error);
@@ -1108,6 +1130,73 @@ async fn refresh_stats_task(pool: PgPool) {
     }
 }
 
+fn spawn_cheat_analysis_worker(
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let runtime = tokio::runtime::Handle::current();
+    // Poll the analysis on its own thread so its CPU work cannot stall HTTP workers.
+    std::thread::Builder::new()
+        .name("cheat-analysis".to_string())
+        .spawn(move || runtime.block_on(task))
+}
+
+#[cfg(test)]
+mod analysis_worker_tests {
+    use super::*;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn health_remains_responsive_while_analysis_is_blocked() {
+        let app = Router::new().route("/api/health", get(health_check));
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = spawn_cheat_analysis_worker(async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            started_tx.send(()).unwrap();
+            // Stand in for a CPU-heavy section that does not yield to Tokio.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let request_started = std::time::Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::spawn(async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/health")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }),
+        )
+        .await;
+        let elapsed = request_started.elapsed();
+
+        let _ = release_tx.send(());
+        tokio::task::spawn_blocking(move || worker.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(elapsed < Duration::from_secs(1));
+        let response = response.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "healthy");
+    }
+}
+
 // Background task that rebuilds the suspicious-activity analysis aggregates by
 // streaming `circle_member_fan_snapshots` through the in-process Rust
 // pipeline (see `cheat_analysis::run_full_rebuild`). The DB only stores
@@ -1165,6 +1254,7 @@ async fn refresh_circle_ranks_task(pool: PgPool) {
 
     loop {
         refresh_mat_view(&pool, "circle_live_ranks").await;
+        cache::invalidate_prefix("circle:");
         tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
     }
 }
@@ -1360,6 +1450,8 @@ async fn refresh_user_rankings_task(pool: PgPool) {
             gains_tick = 0;
             refresh_mat_view(&pool, "user_fan_rankings_gains").await;
         }
+
+        cache::invalidate_prefix("rank:");
 
         // Wait 1 hour AFTER completion, not from start
         tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
