@@ -253,6 +253,8 @@ jobs:
           router_name="${container_name}-router"
           router_config="$(dirname "$compose_file")/${container_name}.nginx.conf"
           publift_networks_file="$(dirname "$compose_file")/publift-site-check-networks.txt"
+          allowed_keys_file="$(dirname "$compose_file")/allowed-keys.txt"
+          shadow_blocked_networks_file="$(dirname "$compose_file")/shadow-blocked-networks.txt"
 
           if [ ! -f "$env_file" ]; then
             echo "Missing container env file: $env_file" >&2
@@ -269,6 +271,29 @@ jobs:
             echo "Created empty Publift site-check network file at $publift_networks_file."
           elif [ ! -f "$publift_networks_file" ]; then
             echo "Publift site-check network path is not a regular file: $publift_networks_file" >&2
+            exit 1
+          fi
+
+          if [ ! -e "$allowed_keys_file" ]; then
+            if [ -s "/opt/umamoe-backend/circles-bulk-production/allowed-keys.txt" ]; then
+              cp "/opt/umamoe-backend/circles-bulk-production/allowed-keys.txt" "$allowed_keys_file"
+              chmod 0640 "$allowed_keys_file"
+              echo "Migrated existing circles-bulk allowed-keys file to $allowed_keys_file."
+            else
+              (umask 027; : > "$allowed_keys_file")
+              chmod 0640 "$allowed_keys_file"
+              echo "Created empty allowed-keys file at $allowed_keys_file."
+            fi
+          elif [ ! -f "$allowed_keys_file" ]; then
+            echo "Allowed-keys path is not a regular file: $allowed_keys_file" >&2
+            exit 1
+          fi
+
+          if [ ! -e "$shadow_blocked_networks_file" ]; then
+            (umask 022; : > "$shadow_blocked_networks_file")
+            echo "Created empty shadow blocked networks file at $shadow_blocked_networks_file."
+          elif [ ! -f "$shadow_blocked_networks_file" ]; then
+            echo "Shadow blocked networks path is not a regular file: $shadow_blocked_networks_file" >&2
             exit 1
           fi
 
@@ -324,6 +349,8 @@ jobs:
             --env-file "$env_file"
             --group-add "$(id -g)"
             --mount "type=bind,source=$simulator_config_dir,target=/config/simulator,readonly"
+            --mount "type=bind,source=$allowed_keys_file,target=/config/circles-bulk/allowed-keys.txt,readonly"
+            --mount "type=bind,source=$shadow_blocked_networks_file,target=/run/secrets/shadow-networks,readonly"
             -e HOST=0.0.0.0
             -e PORT="$app_port"
             -e BROWSER_PROOF_INTERNAL_HOST=0.0.0.0
@@ -332,6 +359,7 @@ jobs:
             -e SEARCH_SERVICE_URL="$search_service_url"
             -e REDIS_URL=redis://redis:6379/0
             -e REDIS_KEY_PREFIX=umamoe
+            -e SHADOW_BLOCKED_NETWORKS_FILE=/run/secrets/shadow-networks
             -e DEBUG_MODE=false
             -e USER_WRITES_DISABLED="$user_writes_disabled"
             -e BETA_READ_ONLY=false
@@ -609,6 +637,8 @@ jobs:
           router_name="${container_name}-router"
           router_config="$(dirname "$compose_file")/${container_name}.nginx.conf"
           publift_networks_file="$(dirname "$compose_file")/publift-site-check-networks.txt"
+          allowed_keys_file="$(dirname "$compose_file")/allowed-keys.txt"
+          shadow_blocked_networks_file="$(dirname "$compose_file")/shadow-blocked-networks.txt"
 
           if [ ! -f "$env_file" ]; then
             echo "Missing container env file: $env_file" >&2
@@ -625,6 +655,29 @@ jobs:
             echo "Created empty Publift site-check network file at $publift_networks_file."
           elif [ ! -f "$publift_networks_file" ]; then
             echo "Publift site-check network path is not a regular file: $publift_networks_file" >&2
+            exit 1
+          fi
+
+          if [ ! -e "$allowed_keys_file" ]; then
+            if [ -s "/opt/umamoe-backend/circles-bulk-production/allowed-keys.txt" ]; then
+              cp "/opt/umamoe-backend/circles-bulk-production/allowed-keys.txt" "$allowed_keys_file"
+              chmod 0640 "$allowed_keys_file"
+              echo "Migrated existing circles-bulk allowed-keys file to $allowed_keys_file."
+            else
+              (umask 027; : > "$allowed_keys_file")
+              chmod 0640 "$allowed_keys_file"
+              echo "Created empty allowed-keys file at $allowed_keys_file."
+            fi
+          elif [ ! -f "$allowed_keys_file" ]; then
+            echo "Allowed-keys path is not a regular file: $allowed_keys_file" >&2
+            exit 1
+          fi
+
+          if [ ! -e "$shadow_blocked_networks_file" ]; then
+            (umask 022; : > "$shadow_blocked_networks_file")
+            echo "Created empty shadow blocked networks file at $shadow_blocked_networks_file."
+          elif [ ! -f "$shadow_blocked_networks_file" ]; then
+            echo "Shadow blocked networks path is not a regular file: $shadow_blocked_networks_file" >&2
             exit 1
           fi
 
@@ -680,6 +733,8 @@ jobs:
             --env-file "$env_file"
             --group-add "$(id -g)"
             --mount "type=bind,source=$simulator_config_dir,target=/config/simulator,readonly"
+            --mount "type=bind,source=$allowed_keys_file,target=/config/circles-bulk/allowed-keys.txt,readonly"
+            --mount "type=bind,source=$shadow_blocked_networks_file,target=/run/secrets/shadow-networks,readonly"
             -e HOST=0.0.0.0
             -e PORT="$app_port"
             -e BROWSER_PROOF_INTERNAL_HOST=0.0.0.0
@@ -688,6 +743,7 @@ jobs:
             -e SEARCH_SERVICE_URL="$search_service_url"
             -e REDIS_URL=redis://redis:6379/0
             -e REDIS_KEY_PREFIX=umamoe
+            -e SHADOW_BLOCKED_NETWORKS_FILE=/run/secrets/shadow-networks
             -e DEBUG_MODE=false
             -e USER_WRITES_DISABLED="$user_writes_disabled"
             -e BETA_READ_ONLY=false

@@ -1,23 +1,34 @@
 use axum::{
-    extract::{Query, State},
-    routing::get,
+    extract::{DefaultBodyLimit, Query, Request, State},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
+    path::PathBuf,
+    sync::Arc,
 };
 use tokio::sync::Semaphore;
 
 use crate::{
     errors::AppError,
+    middleware::{api_key, turnstile},
     models::{Circle, CircleMemberFansMonthly},
     name_search::name_contains_regex,
     AppState,
 };
+
+const CIRCLE_BULK_PATH: &str = "/api/v4/circles/bulk";
+/// Most circles one bulk request may name, and the lower cap when members are included.
+const CIRCLE_BULK_MAX_IDS: usize = 100;
+const CIRCLE_BULK_MAX_IDS_WITH_MEMBERS: usize = 30;
+const CIRCLE_BULK_DEFAULT_REQUESTS_PER_MINUTE: u32 = 60;
 
 const CIRCLE_TEXT_SEARCH_DB_CONCURRENCY: usize = 2;
 static CIRCLE_TEXT_SEARCH_DB_SLOTS: Semaphore =
@@ -88,6 +99,36 @@ pub struct CircleListResponse {
     pub total_pages: i64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircleBulkRequest {
+    /// Circles to fetch; duplicates are ignored.
+    pub circle_ids: Vec<i64>,
+    /// Include each circle's members and daily fans.
+    #[serde(default)]
+    pub include_members: bool,
+    /// Optional month, with the same meaning as on `GET /api/v4/circles`.
+    pub year: Option<i32>,
+    pub month: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CircleBulkEntry {
+    #[serde(flatten)]
+    pub circle: Circle,
+    pub club_rank: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<CircleMemberFansMonthly>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CircleBulkResponse {
+    /// Found circles, in the order they were requested.
+    pub circles: Vec<CircleBulkEntry>,
+    /// Requested IDs with no circle.
+    pub not_found: Vec<i64>,
+}
+
 fn circle_search_sources_sql(query: &str) -> Option<String> {
     let query = query.trim();
     if query.is_empty() {
@@ -155,6 +196,7 @@ fn sql_cache_key(prefix: &str, sql: &str) -> String {
 
 #[derive(Debug, sqlx::FromRow)]
 struct HistoricalCircleMonth {
+    circle_id: i64,
     circle_name: Option<String>,
     monthly_rank: Option<i32>,
     monthly_point: Option<i64>,
@@ -169,6 +211,79 @@ pub fn router() -> Router<AppState> {
         .route("/", get(get_circle))
         .route("/list", get(list_circles))
         .route("/rank-thresholds", get(get_rank_thresholds))
+}
+
+/// `POST /api/v4/circles/bulk`. It is kept out of [`router`] so browser proofs and
+/// ordinary API keys cannot reach it: only keys listed in the circles-bulk allow-list
+/// file (`CIRCLES_BULK_ALLOWED_KEYS_FILE`) may call it.
+pub fn bulk_router(state: AppState) -> Router<AppState> {
+    let allowed_keys_file = api_key::circles_bulk_allowed_keys_file();
+    let requests_per_minute = std::env::var("CIRCLES_BULK_REQUESTS_PER_MINUTE")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(CIRCLE_BULK_DEFAULT_REQUESTS_PER_MINUTE);
+    bulk_router_with(state, allowed_keys_file, requests_per_minute)
+}
+
+fn bulk_router_with(
+    state: AppState,
+    allowed_keys_file: PathBuf,
+    requests_per_minute: u32,
+) -> Router<AppState> {
+    let access = BulkAccess {
+        state,
+        allowed_keys_file: Arc::new(allowed_keys_file),
+        requests_per_minute,
+    };
+    Router::new()
+        .route(CIRCLE_BULK_PATH, post(bulk_circles))
+        // Authenticate before the body is parsed: callers without a grant get 401/403,
+        // never validation errors.
+        .route_layer(axum::middleware::from_fn_with_state(
+            access,
+            require_bulk_api_key,
+        ))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+}
+
+#[derive(Clone)]
+struct BulkAccess {
+    state: AppState,
+    allowed_keys_file: Arc<PathBuf>,
+    /// Per key; 0 turns the limit off.
+    requests_per_minute: u32,
+}
+
+async fn require_bulk_api_key(
+    State(access): State<BulkAccess>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let key = match api_key::authorize_granted_api_key(
+        &access.state.db,
+        request.headers(),
+        &access.allowed_keys_file,
+    )
+    .await
+    {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+
+    if let Some(retry_after) = turnstile::check_rate_limit(
+        format!("circles-bulk:{}", key.id),
+        access.requests_per_minute,
+        std::time::Duration::from_secs(60),
+    ) {
+        tracing::warn!("API key {} rate limited on {}", key.id, CIRCLE_BULK_PATH);
+        return turnstile::rate_limited(retry_after);
+    }
+
+    if !access.state.user_writes_disabled {
+        api_key::queue_api_key_usage(&key, &format!("POST {CIRCLE_BULK_PATH}"));
+    }
+
+    next.run(request).await
 }
 
 fn is_rollover_display_window(now: DateTime<Utc>) -> bool {
@@ -395,7 +510,7 @@ fn effective_circle_points(circle: &Circle) -> i64 {
     }
 }
 
-fn current_game_month_start(now: DateTime<Utc>) -> NaiveDate {
+pub(crate) fn current_game_month_start(now: DateTime<Utc>) -> NaiveDate {
     let jst = FixedOffset::east_opt(9 * 3600).expect("valid JST offset");
     (now.with_timezone(&jst) - Duration::days(1))
         .date_naive()
@@ -435,53 +550,106 @@ async fn apply_historical_circle_month(
     year: i32,
     month: i32,
 ) -> Result<(), AppError> {
+    let mut historical =
+        fetch_historical_circle_months(pool, &[circle.circle_id], year, month).await?;
+    if let Some(month) = historical.remove(&circle.circle_id) {
+        month.apply_to(circle);
+    }
+
+    Ok(())
+}
+
+/// Archived rank, points and member count for each listed circle in one completed
+/// month. Every requested circle gets an entry; fields are empty where not archived.
+async fn fetch_historical_circle_months(
+    pool: &PgPool,
+    circle_ids: &[i64],
+    year: i32,
+    month: i32,
+) -> Result<HashMap<i64, HistoricalCircleMonth>, AppError> {
     let target_date = NaiveDate::from_ymd_opt(year, month as u32, 1)
         .ok_or_else(|| AppError::BadRequest("invalid historical year/month".into()))?;
     let previous_date = target_date - chrono::Months::new(1);
-    let historical = sqlx::query_as::<_, HistoricalCircleMonth>(
+    let rows = sqlx::query_as::<_, HistoricalCircleMonth>(
         r#"
         SELECT
+            request.circle_id,
             selected.circle_name,
             selected.rank AS monthly_rank,
             selected.total_points AS monthly_point,
             selected.member_count,
             previous.rank AS last_month_rank,
             previous.total_points AS last_month_point
-        FROM (SELECT 1) request
+        FROM UNNEST($1::BIGINT[]) AS request(circle_id)
         LEFT JOIN circle_ranks_monthly_archive selected
-          ON selected.circle_id = $1
+          ON selected.circle_id = request.circle_id
          AND selected.year = $2
          AND selected.month = $3
         LEFT JOIN circle_ranks_monthly_archive previous
-          ON previous.circle_id = $1
+          ON previous.circle_id = request.circle_id
          AND previous.year = $4
          AND previous.month = $5
         "#,
     )
-    .bind(circle.circle_id)
+    .bind(circle_ids)
     .bind(year)
     .bind(month)
     .bind(previous_date.year())
     .bind(previous_date.month() as i32)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await?;
 
-    if let Some(name) = historical.circle_name {
-        circle.name = name;
-    }
-    circle.member_count = historical.member_count;
-    circle.monthly_rank = historical.monthly_rank;
-    circle.monthly_point = historical.monthly_point;
-    circle.last_month_rank = historical.last_month_rank;
-    circle.last_month_point = historical.last_month_point;
-    circle.yesterday_updated = None;
-    circle.yesterday_points = None;
-    circle.yesterday_rank = None;
-    circle.live_points = None;
-    circle.live_rank = None;
-    circle.last_live_update = None;
+    Ok(rows.into_iter().map(|row| (row.circle_id, row)).collect())
+}
 
-    Ok(())
+impl HistoricalCircleMonth {
+    /// Replace the current-month figures on `circle` with this archived month.
+    fn apply_to(self, circle: &mut Circle) {
+        if let Some(name) = self.circle_name {
+            circle.name = name;
+        }
+        circle.member_count = self.member_count;
+        circle.monthly_rank = self.monthly_rank;
+        circle.monthly_point = self.monthly_point;
+        circle.last_month_rank = self.last_month_rank;
+        circle.last_month_point = self.last_month_point;
+        circle.yesterday_updated = None;
+        circle.yesterday_points = None;
+        circle.yesterday_rank = None;
+        circle.live_points = None;
+        circle.live_rank = None;
+        circle.last_live_update = None;
+    }
+}
+
+const CIRCLE_DETAIL_CACHE_TTL_SECONDS: u64 = 60;
+const CIRCLE_LIST_CACHE_TTL_SECONDS: u64 = 60;
+const CIRCLE_HISTORICAL_CACHE_TTL_SECONDS: u64 = 300;
+
+fn apply_circle_shadow(
+    response: &mut CircleResponse,
+    shadow: Option<&axum::Extension<crate::middleware::shadow::ShadowDecision>>,
+    params: &CircleQueryParams,
+    requested_month: Option<(i32, i32, bool)>,
+) {
+    if let Some(axum::Extension(decision)) = shadow {
+        if decision.active {
+            let (target_year, target_month) = requested_month
+                .map(|(y, m, _)| (y, m))
+                .unwrap_or_else(|| {
+                    let current = current_game_month_start(Utc::now());
+                    (current.year(), current.month() as i32)
+                });
+            crate::shadow_data::scramble_circle_response(
+                response,
+                &decision.seed_key,
+                params.circle_id,
+                params.viewer_id,
+                target_year,
+                target_month,
+            );
+        }
+    }
 }
 
 /// GET /api/circles - Get circle information and member fan counts
@@ -494,6 +662,7 @@ async fn apply_historical_circle_month(
 pub async fn get_circle(
     Query(params): Query<CircleQueryParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<CircleResponse>, AppError> {
     // Validate that at least one parameter is provided
     if params.viewer_id.is_none() && params.circle_id.is_none() {
@@ -505,28 +674,38 @@ pub async fn get_circle(
     let requested_month = resolve_circle_month(params.year, params.month)?;
     let historical_month = requested_month.filter(|(_, _, historical)| *historical);
 
-    // Only cache direct circle_id lookups so viewer_id lookups preserve task-queue side effects.
-    let detail_cache_key = if params.viewer_id.is_none() {
-        params.circle_id.map(|circle_id| {
-            let period_key = match requested_month {
-                Some((year, month, _)) => format!("{year}:{month}"),
-                None => "current".to_string(),
-            };
-            format!(
-                "circle:detail:{}:{}:{period_key}",
-                rollover_display_sql(),
-                circle_id
+    let detail_cache = if let (None, Some(circle_id)) = (params.viewer_id, params.circle_id) {
+        let now = Utc::now();
+        let current_month = current_game_month_start(now);
+        let rollover = is_rollover_display_window(now);
+        let (key, ttl) = if let Some((year, month, _)) = historical_month {
+            (
+                format!("circle:detail:hist:{circle_id}:{year}:{month}"),
+                std::time::Duration::from_secs(CIRCLE_HISTORICAL_CACHE_TTL_SECONDS),
             )
-        })
+        } else if let Some((year, month, _)) = requested_month {
+            (
+                format!("circle:detail:curr:{circle_id}:{year}:{month}:{rollover}"),
+                std::time::Duration::from_secs(CIRCLE_DETAIL_CACHE_TTL_SECONDS),
+            )
+        } else {
+            (
+                format!(
+                    "circle:detail:curr:{circle_id}:{}:{}:{rollover}",
+                    current_month.year(),
+                    current_month.month()
+                ),
+                std::time::Duration::from_secs(CIRCLE_DETAIL_CACHE_TTL_SECONDS),
+            )
+        };
+        if let Some(mut cached) = crate::cache::get::<CircleResponse>(&key) {
+            apply_circle_shadow(&mut cached, shadow.as_ref(), &params, requested_month);
+            return Ok(Json(cached));
+        }
+        Some((key, ttl))
     } else {
         None
     };
-
-    if let Some(cache_key) = detail_cache_key.as_deref() {
-        if let Some(cached) = crate::cache::get::<CircleResponse>(cache_key) {
-            return Ok(Json(cached));
-        }
-    }
 
     let mut circle = if let Some(viewer_id) = params.viewer_id {
         // Query by viewer_id - first check if viewer exists in circle_member_fans_monthly
@@ -638,7 +817,7 @@ pub async fn get_circle(
         (next, lower)
     };
 
-    let response = CircleResponse {
+    let mut response = CircleResponse {
         circle,
         members,
         club_rank,
@@ -648,12 +827,101 @@ pub async fn get_circle(
         yesterday_fans_to_lower_tier,
     };
 
-    if let Some(cache_key) = detail_cache_key.as_deref() {
-        let ttl = if historical_month.is_some() { 300 } else { 60 };
-        let _ = crate::cache::set(cache_key, &response, std::time::Duration::from_secs(ttl));
+    if let Some((cache_key, cache_ttl)) = detail_cache {
+        let _ = crate::cache::set(&cache_key, &response, cache_ttl);
     }
 
+    apply_circle_shadow(&mut response, shadow.as_ref(), &params, requested_month);
+
     Ok(Json(response))
+}
+
+/// POST /api/v4/circles/bulk - Fetch many circles by ID in one request
+///
+/// Body:
+/// - circle_ids: Circles to fetch (at most 100, or 30 with members; duplicates ignored)
+/// - include_members: Also return each circle's members and daily fans (default false)
+/// - year/month: Optional month, as on `GET /api/v4/circles`
+///
+/// Returns found circles in request order, plus the IDs that matched no circle.
+/// Only API keys granted through the circles-bulk allow-list reach this handler.
+pub async fn bulk_circles(
+    State(state): State<AppState>,
+    Json(request): Json<CircleBulkRequest>,
+) -> Result<Json<CircleBulkResponse>, AppError> {
+    let mut seen = HashSet::new();
+    let circle_ids: Vec<i64> = request
+        .circle_ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let max_ids = if request.include_members {
+        CIRCLE_BULK_MAX_IDS_WITH_MEMBERS
+    } else {
+        CIRCLE_BULK_MAX_IDS
+    };
+    if circle_ids.is_empty() {
+        return Err(AppError::BadRequest("circle_ids must not be empty".into()));
+    }
+    if circle_ids.len() > max_ids {
+        return Err(AppError::BadRequest(format!(
+            "at most {} circle_ids per request{}",
+            max_ids,
+            if request.include_members {
+                " when include_members is true"
+            } else {
+                ""
+            }
+        )));
+    }
+
+    let requested_month = resolve_circle_month(request.year, request.month)?;
+    let historical_month = requested_month.filter(|(_, _, historical)| *historical);
+
+    let mut found: HashMap<i64, Circle> = fetch_circles_by_ids(&state.db, &circle_ids)
+        .await?
+        .into_iter()
+        .map(|circle| (circle.circle_id, circle))
+        .collect();
+    let found_ids: Vec<i64> = found.keys().copied().collect();
+
+    if let Some((year, month, _)) = historical_month {
+        let mut archived =
+            fetch_historical_circle_months(&state.db, &found_ids, year, month).await?;
+        for circle in found.values_mut() {
+            if let Some(month) = archived.remove(&circle.circle_id) {
+                month.apply_to(circle);
+            }
+        }
+    }
+
+    let mut members = if request.include_members && !found_ids.is_empty() {
+        let (member_year, member_month) = requested_month
+            .map(|(year, month, _)| (Some(year), Some(month)))
+            .unwrap_or((None, None));
+        Some(fetch_members_by_circle(&state.db, &found_ids, member_year, member_month).await?)
+    } else {
+        None
+    };
+
+    let mut circles = Vec::with_capacity(found.len());
+    let mut not_found = Vec::new();
+    for circle_id in circle_ids {
+        let Some(circle) = found.remove(&circle_id) else {
+            not_found.push(circle_id);
+            continue;
+        };
+        let points = effective_circle_points(&circle);
+        circles.push(CircleBulkEntry {
+            club_rank: Some(compute_club_rank(circle.monthly_rank, Some(points))),
+            members: members
+                .as_mut()
+                .map(|members| members.remove(&circle_id).unwrap_or_default()),
+            circle,
+        });
+    }
+
+    Ok(Json(CircleBulkResponse { circles, not_found }))
 }
 
 /// GET /api/circles/list - List all circles with pagination and filtering
@@ -672,10 +940,11 @@ pub async fn get_circle(
 pub async fn list_circles(
     Query(params): Query<CircleListParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<CircleListResponse>, AppError> {
+    let current_month = current_game_month_start(Utc::now());
     match (params.year, params.month) {
         (Some(year), Some(month)) => {
-            let current_month = current_game_month_start(Utc::now());
             let target_month = NaiveDate::from_ymd_opt(year, month as u32, 1)
                 .ok_or_else(|| AppError::BadRequest("invalid historical year/month".into()))?;
             if target_month > current_month {
@@ -684,7 +953,20 @@ pub async fn list_circles(
                 ));
             }
             if target_month < current_month {
-                return list_historical_circles(&state.db, &params, year, month).await;
+                let Json(mut response) =
+                    list_historical_circles(&state.db, &params, year, month).await?;
+                if let Some(axum::Extension(decision)) = shadow.as_ref() {
+                    if decision.active {
+                        crate::shadow_data::scramble_circle_list_response(
+                            &mut response,
+                            &decision.seed_key,
+                            &params,
+                            year,
+                            month,
+                        );
+                    }
+                }
+                return Ok(Json(response));
             }
         }
         (None, None) => {}
@@ -707,23 +989,36 @@ pub async fn list_circles(
         ));
     }
 
-    let sort_by = params.sort_by.as_deref().unwrap_or("rank");
-    let sort_dir = match params.sort_dir.as_deref() {
-        Some(value) if value.eq_ignore_ascii_case("desc") => "DESC",
-        _ => "ASC",
-    };
-
-    let list_cache_input = format!(
-        "{}|p={page}|l={limit}|n={}|mm={:?}|mr={:?}|sb={sort_by}|sd={sort_dir}|q={normalized_query}",
-        rollover_display_sql(),
-        params.name.as_deref().map(str::trim).unwrap_or(""),
-        params.min_members,
-        params.max_rank,
+    let list_cache_key = sql_cache_key(
+        "circle:list:curr",
+        &format!(
+            "{}:{}:{}:{page}:{limit}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            current_month.year(),
+            current_month.month(),
+            is_rollover_display_window(Utc::now()),
+            params.name,
+            normalized_query,
+            params.min_members,
+            params.max_rank,
+            params.sort_by,
+            params.sort_dir,
+        ),
     );
-    let list_cache_key = sql_cache_key("circle:list:page", &list_cache_input);
-    if let Some(cached) = crate::cache::get::<CircleListResponse>(&list_cache_key) {
+    if let Some(mut cached) = crate::cache::get::<CircleListResponse>(&list_cache_key) {
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_circle_list_response(
+                    &mut cached,
+                    &decision.seed_key,
+                    &params,
+                    current_month.year(),
+                    current_month.month() as i32,
+                );
+            }
+        }
         return Ok(Json(cached));
     }
+
     let _text_search_slot = if is_text_search {
         Some(
             tokio::time::timeout(
@@ -876,6 +1171,12 @@ pub async fn list_circles(
     };
 
     // Add sorting
+    let sort_by = params.sort_by.as_deref().unwrap_or("rank");
+    let sort_dir = match params.sort_dir.as_deref() {
+        Some(value) if value.eq_ignore_ascii_case("desc") => "DESC",
+        _ => "ASC",
+    };
+
     let order_clause = match sort_by {
         "name" => format!(" ORDER BY c.name {}, c.circle_id ASC", sort_dir),
         "member_count" => format!(
@@ -918,7 +1219,7 @@ pub async fn list_circles(
         0
     };
 
-    let response = CircleListResponse {
+    let mut response = CircleListResponse {
         circles: circles_with_rank,
         total,
         page,
@@ -929,8 +1230,20 @@ pub async fn list_circles(
     let _ = crate::cache::set(
         &list_cache_key,
         &response,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(CIRCLE_LIST_CACHE_TTL_SECONDS),
     );
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_circle_list_response(
+                &mut response,
+                &decision.seed_key,
+                &params,
+                current_month.year(),
+                current_month.month() as i32,
+            );
+        }
+    }
 
     Ok(Json(response))
 }
@@ -944,13 +1257,28 @@ async fn list_historical_circles(
     let page = params.page.unwrap_or(0).max(0);
     let limit = params.limit.unwrap_or(100).clamp(1, 100);
     let offset = page * limit;
+    let query = params.query.as_deref().map(str::trim).unwrap_or("");
+    let hist_cache_key = sql_cache_key(
+        "circle:list:hist",
+        &format!(
+            "{year}:{month}:{page}:{limit}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            params.name,
+            query,
+            params.min_members,
+            params.max_rank,
+            params.sort_by,
+            params.sort_dir,
+        ),
+    );
+    if let Some(cached) = crate::cache::get::<CircleListResponse>(&hist_cache_key) {
+        return Ok(Json(cached));
+    }
     let name_pattern = params
         .name
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(name_contains_regex);
-    let query = params.query.as_deref().map(str::trim).unwrap_or("");
     let query_id = query.parse::<i64>().ok();
     let query_pattern = if query.len() >= 2 && query_id.is_none() {
         Some(name_contains_regex(query))
@@ -968,17 +1296,6 @@ async fn list_historical_circles(
     } else {
         "ASC"
     };
-
-    let hist_cache_input = format!(
-        "y={year}|m={month}|p={page}|l={limit}|n={}|mm={:?}|mr={:?}|sb={sort_column}|sd={sort_direction}|q={query}",
-        params.name.as_deref().map(str::trim).unwrap_or(""),
-        params.min_members,
-        params.max_rank,
-    );
-    let hist_cache_key = sql_cache_key("circle:list:hist", &hist_cache_input);
-    if let Some(cached) = crate::cache::get::<CircleListResponse>(&hist_cache_key) {
-        return Ok(Json(cached));
-    }
     let where_sql = r#"
         a.year = $1 AND a.month = $2
         AND ($3::text IS NULL OR COALESCE(a.circle_name, c.name) ~* $3)
@@ -1062,11 +1379,10 @@ async fn list_historical_circles(
         limit,
         total_pages,
     };
-
     let _ = crate::cache::set(
         &hist_cache_key,
         &response,
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(CIRCLE_HISTORICAL_CACHE_TTL_SECONDS),
     );
 
     Ok(Json(response))
@@ -1206,7 +1522,7 @@ pub async fn get_rank_thresholds(
 
 /// Convert a ranking position and monthly points to club rank index (1-11)
 /// 1=D, 2=D+, 3=C, 4=C+, 5=B, 6=B+, 7=A, 8=A+, 9=S, 10=S+, 11=SS
-fn compute_club_rank(rank: Option<i32>, monthly_point: Option<i64>) -> i32 {
+pub(crate) fn compute_club_rank(rank: Option<i32>, monthly_point: Option<i64>) -> i32 {
     match rank {
         None | Some(..=0) => match monthly_point {
             None | Some(0) => 1,
@@ -1420,6 +1736,28 @@ async fn fetch_boundary_points_last_month(
 
 /// Fetch circle by ID
 async fn fetch_circle_by_id(pool: &PgPool, circle_id: i64) -> Result<Circle, AppError> {
+    let circle = sqlx::query_as::<_, Circle>(&circle_select_sql("c.circle_id = $1"))
+        .bind(circle_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Circle {} not found", circle_id)))?;
+
+    Ok(circle)
+}
+
+/// Fetch every listed circle that exists, in no particular order.
+async fn fetch_circles_by_ids(pool: &PgPool, circle_ids: &[i64]) -> Result<Vec<Circle>, AppError> {
+    let circles = sqlx::query_as::<_, Circle>(&circle_select_sql("c.circle_id = ANY($1)"))
+        .bind(circle_ids)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(circles)
+}
+
+/// Circle detail columns, with the same display rules as `GET /api/v4/circles`,
+/// for the rows matching `where_clause`.
+fn circle_select_sql(where_clause: &str) -> String {
     let rank_column = rank_column_sql("c", "lr.live_rank");
     let name_column = disbanded_name_sql("c");
     let monthly_point_column = display_monthly_point_sql("c");
@@ -1434,7 +1772,7 @@ async fn fetch_circle_by_id(pool: &PgPool, circle_id: i64) -> Result<Circle, App
     let live_rank_column = display_live_rank_expr_sql(&live_rank_expr);
     let last_live_update_column = display_last_live_update_sql("c");
 
-    let circle = sqlx::query_as::<_, Circle>(&format!(
+    format!(
         r#"
         SELECT 
             c.circle_id,
@@ -1461,7 +1799,7 @@ async fn fetch_circle_by_id(pool: &PgPool, circle_id: i64) -> Result<Circle, App
         FROM circles c
         LEFT JOIN trainer t ON c.leader_viewer_id::text = t.account_id
         LEFT JOIN circle_live_ranks lr ON lr.circle_id = c.circle_id
-        WHERE c.circle_id = $1
+        WHERE {}
         "#,
         name_column,
         rank_column,
@@ -1471,13 +1809,8 @@ async fn fetch_circle_by_id(pool: &PgPool, circle_id: i64) -> Result<Circle, App
         live_points_column,
         live_rank_column,
         last_live_update_column,
-    ))
-    .bind(circle_id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Circle {} not found", circle_id)))?;
-
-    Ok(circle)
+        where_clause,
+    )
 }
 
 /// Fetch all members and their fan counts for a circle
@@ -1487,8 +1820,19 @@ async fn fetch_circle_members(
     year: Option<i32>,
     month: Option<i32>,
 ) -> Result<Vec<CircleMemberFansMonthly>, AppError> {
+    let mut members = fetch_members_by_circle(pool, &[circle_id], year, month).await?;
+    Ok(members.remove(&circle_id).unwrap_or_default())
+}
+
+/// Fetch members and their fan counts for every listed circle in one pass, keyed by
+/// circle ID. Circles with no member rows for the month are absent from the map.
+async fn fetch_members_by_circle(
+    pool: &PgPool,
+    circle_ids: &[i64],
+    year: Option<i32>,
+    month: Option<i32>,
+) -> Result<HashMap<i64, Vec<CircleMemberFansMonthly>>, AppError> {
     use chrono::{Datelike, Duration, FixedOffset, Utc};
-    use std::collections::HashMap;
 
     // Default circle detail members to the new game month starting on the 2nd JST.
     let (target_year, target_month) = if year.is_none() || month.is_none() {
@@ -1518,7 +1862,7 @@ async fn fetch_circle_members(
 
     let records = sqlx::query_as::<_, MemberRecord>(
         r#"
-        SELECT 
+        SELECT
             cm.id::bigint AS id,
             cm.circle_id,
             cm.viewer_id,
@@ -1540,11 +1884,11 @@ async fn fetch_circle_members(
         FROM circle_member_fans_monthly cm
         LEFT JOIN trainer t ON cm.viewer_id::text = t.account_id
         LEFT JOIN viewer_suspicion_scores s ON s.viewer_id = cm.viewer_id
-        WHERE cm.circle_id = $1 AND cm.year = $2 AND cm.month = $3
-        ORDER BY cm.viewer_id
+        WHERE cm.circle_id = ANY($1) AND cm.year = $2 AND cm.month = $3
+        ORDER BY cm.circle_id, cm.viewer_id
         "#,
     )
-    .bind(circle_id)
+    .bind(circle_ids)
     .bind(target_year)
     .bind(target_month)
     .fetch_all(pool)
@@ -1573,7 +1917,7 @@ async fn fetch_circle_members(
         .collect();
 
     // Find members who have leading zeros (joined this circle mid-month)
-    let viewer_ids_with_leading_zeros: Vec<i64> = members
+    let mut viewer_ids_with_leading_zeros: Vec<i64> = members
         .iter()
         .filter(|m| {
             // Has at least one non-zero value, and the first element is zero
@@ -1582,9 +1926,12 @@ async fn fetch_circle_members(
         })
         .map(|m| m.viewer_id)
         .collect();
+    viewer_ids_with_leading_zeros.sort_unstable();
+    viewer_ids_with_leading_zeros.dedup();
 
     if !viewer_ids_with_leading_zeros.is_empty() {
-        // Query for records in OTHER circles for these viewers in the same month
+        // Query for these viewers' records in the same month. Each member's own
+        // circle is skipped below, so only the circles they came from remain.
         #[derive(sqlx::FromRow)]
         struct PreviousCircleRecord {
             viewer_id: i64,
@@ -1595,7 +1942,7 @@ async fn fetch_circle_members(
 
         let previous_records = sqlx::query_as::<_, PreviousCircleRecord>(
             r#"
-            SELECT 
+            SELECT
                 cm.viewer_id,
                 cm.circle_id,
                 c.name as circle_name,
@@ -1605,13 +1952,11 @@ async fn fetch_circle_members(
             WHERE cm.viewer_id = ANY($1)
               AND cm.year = $2
               AND cm.month = $3
-              AND cm.circle_id != $4
                         "#,
         )
         .bind(&viewer_ids_with_leading_zeros)
         .bind(target_year)
         .bind(target_month)
-        .bind(circle_id)
         .fetch_all(pool)
         .await?;
 
@@ -1639,6 +1984,9 @@ async fn fetch_circle_members(
                     let mut best_days_filled = 0;
 
                     for (prev_circle_id, prev_circle_name, prev_fans) in prev_entries {
+                        if *prev_circle_id == member.circle_id {
+                            continue;
+                        }
                         let mut days_filled = 0;
 
                         // Only fill zeros before the first active day in current circle
@@ -1665,7 +2013,12 @@ async fn fetch_circle_members(
         }
     }
 
-    Ok(members)
+    let mut by_circle: HashMap<i64, Vec<CircleMemberFansMonthly>> = HashMap::new();
+    for member in members {
+        by_circle.entry(member.circle_id).or_default().push(member);
+    }
+
+    Ok(by_circle)
 }
 
 /// Add a viewer to the tasks queue for later fetching
@@ -1689,6 +2042,251 @@ async fn add_viewer_to_tasks(pool: &PgPool, viewer_id: i64) -> Result<(), AppErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bulk_test_state(db: PgPool) -> AppState {
+        AppState {
+            db,
+            search_client: reqwest::Client::new(),
+            search_url: String::new(),
+            oauth_redirect_base: String::new(),
+            task_notifier: crate::notify::TaskNotifier::new(),
+            redis_store: None,
+            user_writes_disabled: false,
+            simulator: None,
+        }
+    }
+
+    async fn send_bulk(
+        app: &Router,
+        key: Option<&str>,
+        body: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+
+        let mut request =
+            axum::http::Request::post(CIRCLE_BULK_PATH).header("content-type", "application/json");
+        if let Some(key) = key {
+            request = request.header("x-api-key", key);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn first_days(daily_fans: &serde_json::Value) -> Vec<i64> {
+        daily_fans.as_array().unwrap()[..3]
+            .iter()
+            .map(|fans| fans.as_i64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bulk_requires_a_granted_key_before_reading_the_body_or_database() {
+        use axum::http::StatusCode;
+
+        // Any database use fails fast: the pool points at a closed port.
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("circles-bulk-keys-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await.unwrap();
+        let file = root.join("allowed-keys.txt");
+        let state = bulk_test_state(db);
+        // Mounted beside the public circles router, as in main, so route conflicts show up here.
+        let app = Router::new()
+            .nest("/api/v4/circles", router())
+            .merge(bulk_router_with(state.clone(), file.clone(), 0))
+            .with_state(state);
+        const GRANTED: &str = "granted-circles-bulk-key-123456";
+
+        assert_eq!(
+            send_bulk(&app, None, "{}").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send_bulk(&app, Some("short"), "{}").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // No allow-list file means nobody is granted, and the response says it is unavailable.
+        assert_eq!(
+            send_bulk(&app, Some(GRANTED), "{}").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        tokio::fs::write(&file, format!("# circles bulk\r\n\r\n{GRANTED}\r\n"))
+            .await
+            .unwrap();
+        let (status, json) =
+            send_bulk(&app, Some("ungranted-circles-bulk-key-123456"), "not json").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["status"], 403);
+        // Only a granted key reaches the database lookup, which is unreachable here.
+        assert_eq!(
+            send_bulk(&app, Some(GRANTED), "not json").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CIRCLE_BULK_TEST_DATABASE_URL pointing to local PostgreSQL"]
+    async fn bulk_returns_requested_circles_with_members() -> anyhow::Result<()> {
+        use axum::http::StatusCode;
+
+        let database_url = std::env::var("CIRCLE_BULK_TEST_DATABASE_URL")?;
+        let url = url::Url::parse(&database_url)?;
+        anyhow::ensure!(
+            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+            "this check requires a local database"
+        );
+        // One connection, so the temporary tables below shadow the real ones in every query.
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await?;
+        sqlx::raw_sql(
+            r#"
+            CREATE TEMP TABLE api_keys (
+                id UUID PRIMARY KEY, user_id UUID NOT NULL, name TEXT NOT NULL,
+                key_hash TEXT NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE
+            );
+            CREATE TEMP TABLE circles (
+                circle_id BIGINT PRIMARY KEY, name TEXT NOT NULL, comment TEXT,
+                leader_viewer_id BIGINT, member_count INT, join_style INT, policy INT,
+                created_at TIMESTAMP, last_updated TIMESTAMP, monthly_rank INT,
+                monthly_point BIGINT, last_month_rank INT, last_month_point BIGINT,
+                archived BOOLEAN, yesterday_updated TIMESTAMP, yesterday_points BIGINT,
+                yesterday_rank INT, live_points BIGINT, live_rank INT, last_live_update TIMESTAMP
+            );
+            CREATE TEMP TABLE circle_live_ranks (
+                circle_id BIGINT, live_rank BIGINT, live_yesterday_rank BIGINT
+            );
+            CREATE TEMP TABLE trainer (account_id TEXT, name TEXT);
+            CREATE TEMP TABLE viewer_suspicion_scores (viewer_id BIGINT, suspicion_score INTEGER);
+            CREATE TEMP TABLE circle_member_fans_monthly (
+                id BIGSERIAL PRIMARY KEY, circle_id BIGINT NOT NULL, viewer_id BIGINT NOT NULL,
+                year INTEGER NOT NULL, month INTEGER NOT NULL, daily_fans BIGINT[] NOT NULL,
+                last_updated TIMESTAMP
+            );
+            CREATE TEMP TABLE circle_ranks_monthly_archive (
+                circle_id BIGINT, year INT, month INT, rank INT, total_points BIGINT,
+                member_count INT, circle_name TEXT, PRIMARY KEY (circle_id, year, month)
+            );
+            INSERT INTO circles (circle_id, name, leader_viewer_id, member_count, monthly_rank, monthly_point)
+            VALUES (1, 'Alpha', 10, 2, 50, 1000), (2, 'Beta', 20, 2, 700, 500);
+            INSERT INTO trainer VALUES ('10', 'Leader'), ('11', 'Mover');
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans) VALUES
+                (1, 10, 2026, 9, ARRAY[100, 200, 300]),
+                (1, 11, 2026, 9, ARRAY[0, 0, 70]),
+                (2, 11, 2026, 9, ARRAY[50, 60, 0]),
+                (2, 20, 2026, 9, ARRAY[5, 6, 7]);
+            INSERT INTO circle_ranks_monthly_archive VALUES
+                (1, 2026, 9, 3, 9000, 30, 'Alpha Old'),
+                (1, 2026, 8, 4, 8000, 29, 'Alpha Older');
+            "#,
+        )
+        .execute(&db)
+        .await?;
+        let key = format!("circles-bulk-db-test-{}", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO api_keys (id, user_id, name, key_hash) VALUES ($1, $2, 'bulk', $3)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(uuid::Uuid::new_v4())
+        .bind(api_key::hash_api_key(&key))
+        .execute(&db)
+        .await?;
+        let root = std::env::temp_dir().join(format!("circles-bulk-keys-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await?;
+        let file = root.join("allowed-keys.txt");
+        tokio::fs::write(&file, format!("{key}\n")).await?;
+        let state = bulk_test_state(db.clone());
+        let app = bulk_router_with(state.clone(), file, 4).with_state(state);
+
+        // Viewer 11 moved from Beta to Alpha on day 3 of a completed month.
+        let (status, json) = send_bulk(
+            &app,
+            Some(&key),
+            r#"{"circle_ids": [2, 999, 1, 2], "include_members": true, "year": 2026, "month": 9}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["not_found"], serde_json::json!([999]));
+        let circles = json["circles"].as_array().unwrap();
+        assert_eq!(circles.len(), 2);
+        let (beta, alpha) = (&circles[0], &circles[1]);
+        assert_eq!(
+            (beta["circle_id"].as_i64(), alpha["circle_id"].as_i64()),
+            (Some(2), Some(1))
+        );
+        // The archived month replaces the current figures, as on GET /api/v4/circles.
+        assert_eq!(alpha["name"], "Alpha Old");
+        assert_eq!(alpha["monthly_rank"], 3);
+        assert_eq!(alpha["monthly_point"], 9000);
+        assert_eq!(alpha["member_count"], 30);
+        assert_eq!(alpha["last_month_rank"], 4);
+        assert_eq!(beta["name"], "Beta");
+        assert!(beta["member_count"].is_null());
+        assert!(alpha["club_rank"].is_i64());
+
+        let alpha_members = alpha["members"].as_array().unwrap();
+        assert_eq!(alpha_members.len(), 2);
+        let mover = &alpha_members[1];
+        assert_eq!(mover["viewer_id"], 11);
+        assert_eq!(mover["trainer_name"], "Mover");
+        assert_eq!(first_days(&mover["daily_fans"]), [-50, -60, 70]);
+        assert_eq!(mover["previous_circle_id"], 2);
+        assert_eq!(mover["previous_circle_name"], "Beta");
+        let beta_members = beta["members"].as_array().unwrap();
+        assert_eq!(beta_members[0]["viewer_id"], 11);
+        assert_eq!(first_days(&beta_members[0]["daily_fans"]), [50, 60, 0]);
+        assert!(beta_members[0]["previous_circle_id"].is_null());
+        // The single-circle reader shares the batched code and agrees with it.
+        let single = fetch_circle_members(&db, 1, Some(2026), Some(9)).await?;
+        assert_eq!(serde_json::to_value(&single)?, alpha["members"]);
+
+        let (status, json) = send_bulk(&app, Some(&key), r#"{"circle_ids": [1]}"#).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let alpha = &json["circles"][0];
+        assert_eq!(alpha["name"], "Alpha");
+        assert_eq!(alpha["monthly_rank"], 50);
+        assert_eq!(alpha["monthly_point"], 1000);
+        assert!(alpha.get("members").is_none());
+
+        assert_eq!(
+            send_bulk(&app, Some(&key), r#"{"circle_ids": []}"#).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let too_many: Vec<i64> = (1..=31).collect();
+        let body = serde_json::json!({"circle_ids": too_many, "include_members": true}).to_string();
+        assert_eq!(
+            send_bulk(&app, Some(&key), &body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        // The fifth request in a minute exceeds this router's limit of four.
+        assert_eq!(
+            send_bulk(&app, Some(&key), r#"{"circle_ids": [1]}"#)
+                .await
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        tokio::fs::remove_dir_all(&root).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires CIRCLE_MEMBER_TEST_DATABASE_URL pointing to local PostgreSQL"]
@@ -1916,59 +2514,35 @@ mod tests {
 
     #[test]
     fn circle_responses_round_trip_through_cache_with_utc_timestamps() {
-        let ts = NaiveDate::from_ymd_opt(2026, 11, 28)
-            .expect("valid date")
-            .and_hms_opt(12, 34, 56)
-            .expect("valid time");
+        let timestamp = DateTime::parse_from_rfc3339("2026-11-28T12:34:56Z")
+            .expect("valid timestamp")
+            .naive_utc();
         let circle = Circle {
             circle_id: 42,
             name: "Cached Club".to_string(),
-            comment: Some("Hello".to_string()),
-            leader_viewer_id: Some(7),
+            comment: Some("Fast reads".to_string()),
+            leader_viewer_id: Some(9001),
             leader_name: Some("Leader".to_string()),
             member_count: Some(30),
             join_style: Some(1),
             policy: Some(2),
-            created_at: Some(ts),
-            last_updated: Some(ts),
+            created_at: Some(timestamp),
+            last_updated: Some(timestamp),
             monthly_rank: Some(1),
-            monthly_point: Some(1_000_000),
+            monthly_point: Some(100_000_000),
             last_month_rank: Some(2),
-            last_month_point: Some(900_000),
+            last_month_point: Some(95_000_000),
             archived: Some(false),
-            yesterday_updated: Some(ts),
-            yesterday_points: Some(950_000),
+            yesterday_updated: Some(timestamp),
+            yesterday_points: Some(98_000_000),
             yesterday_rank: Some(1),
-            live_points: Some(1_050_000),
+            live_points: Some(100_500_000),
             live_rank: Some(1),
-            last_live_update: Some(ts),
-        };
-        let member = CircleMemberFansMonthly {
-            id: 1,
-            circle_id: 42,
-            viewer_id: 7,
-            trainer_name: Some("Leader".to_string()),
-            shame_score: None,
-            year: 2026,
-            month: 11,
-            daily_fans: vec![100; 32],
-            last_updated: Some(ts),
-            previous_circle_id: None,
-            previous_circle_name: None,
-            next_month_start: None,
-        };
-        let detail = CircleResponse {
-            circle: circle.clone(),
-            members: vec![member],
-            club_rank: Some(11),
-            fans_to_next_tier: Some(0),
-            fans_to_lower_tier: Some(10_000),
-            yesterday_fans_to_next_tier: Some(0),
-            yesterday_fans_to_lower_tier: Some(5_000),
+            last_live_update: Some(timestamp),
         };
         let list = CircleListResponse {
             circles: vec![CircleWithRank {
-                circle,
+                circle: circle.clone(),
                 club_rank: Some(11),
             }],
             total: 1,
@@ -1976,17 +2550,47 @@ mod tests {
             limit: 100,
             total_pages: 1,
         };
+        let detail = CircleResponse {
+            circle,
+            members: vec![CircleMemberFansMonthly {
+                id: 1,
+                circle_id: 42,
+                viewer_id: 9001,
+                trainer_name: Some("Leader".to_string()),
+                shame_score: None,
+                year: 2026,
+                month: 11,
+                daily_fans: vec![1_000_000, 2_000_000],
+                last_updated: Some(timestamp),
+                previous_circle_id: None,
+                previous_circle_name: None,
+                next_month_start: None,
+            }],
+            club_rank: Some(11),
+            fans_to_next_tier: Some(0),
+            fans_to_lower_tier: Some(500_000),
+            yesterday_fans_to_next_tier: Some(0),
+            yesterday_fans_to_lower_tier: Some(400_000),
+        };
 
-        let detail_json = serde_json::to_string(&detail).expect("serialize detail");
-        assert!(detail_json.contains("2026-11-28T12:34:56Z"));
-        let decoded_detail: CircleResponse =
-            serde_json::from_str(&detail_json).expect("deserialize detail");
-        assert_eq!(decoded_detail.circle.last_updated, Some(ts));
-        assert_eq!(decoded_detail.members[0].last_updated, Some(ts));
+        let serialized = serde_json::to_string(&list).expect("serialize list");
+        assert!(serialized.contains("\"last_live_update\":\"2026-11-28T12:34:56Z\""));
 
-        let list_json = serde_json::to_string(&list).expect("serialize list");
-        let decoded_list: CircleListResponse =
-            serde_json::from_str(&list_json).expect("deserialize list");
-        assert_eq!(decoded_list.circles[0].circle.last_live_update, Some(ts));
+        let list_key = "test:circle:list:roundtrip";
+        let detail_key = "test:circle:detail:roundtrip";
+        let ttl = std::time::Duration::from_secs(60);
+        crate::cache::set(list_key, &list, ttl).expect("cache list");
+        crate::cache::set(detail_key, &detail, ttl).expect("cache detail");
+
+        let cached_list = crate::cache::get::<CircleListResponse>(list_key).expect("list cache hit");
+        assert_eq!(cached_list.circles.len(), 1);
+        assert_eq!(cached_list.circles[0].circle.last_live_update, Some(timestamp));
+
+        let cached_detail = crate::cache::get::<CircleResponse>(detail_key).expect("detail cache hit");
+        assert_eq!(cached_detail.circle.created_at, Some(timestamp));
+        assert_eq!(cached_detail.members[0].last_updated, Some(timestamp));
+
+        crate::cache::invalidate(list_key);
+        crate::cache::invalidate(detail_key);
     }
 }

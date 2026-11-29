@@ -472,6 +472,10 @@ pub async fn unified_search(
     State(state): State<AppState>,
     request: axum::extract::Request,
 ) -> Result<Json<SearchResponse<UnifiedAccountRecord>>> {
+    let shadow = request
+        .extensions()
+        .get::<crate::middleware::shadow::ShadowDecision>()
+        .cloned();
     let query_string = request.uri().query().unwrap_or("");
     let mut params = parse_search_params(query_string);
 
@@ -594,10 +598,18 @@ pub async fn unified_search(
     // Skip cache for trainer_id or trainer_name searches to ensure fresh results
     let use_cache = params.trainer_id.is_none() && params.trainer_name.is_none();
     if use_cache {
-        if let Some(cached) =
+        if let Some(mut cached) =
             crate::cache::get::<SearchResponse<UnifiedAccountRecord>>(&search_cache_key)
         {
             tracing::debug!("search cache hit");
+            if let Some(decision) = shadow.as_ref().filter(|d| d.active) {
+                crate::shadow_data::scramble_search_response(
+                    &mut cached,
+                    &decision.seed_key,
+                    query_string,
+                    params.trainer_id.as_deref(),
+                );
+            }
             return Ok(Json(cached));
         }
     }
@@ -620,7 +632,7 @@ pub async fn unified_search(
         };
     let svc_ms = t.elapsed().as_millis();
 
-    let response = match svc_body {
+    let mut response = match svc_body {
         Ok(svc_resp) => svc_resp,
         Err(e) => {
             tracing::warn!(
@@ -675,6 +687,16 @@ pub async fn unified_search(
                 cache_ttl.as_secs()
             );
         }
+    }
+
+    // Scramble only AFTER caching the real response so the cache is never poisoned.
+    if let Some(decision) = shadow.as_ref().filter(|d| d.active) {
+        crate::shadow_data::scramble_search_response(
+            &mut response,
+            &decision.seed_key,
+            query_string,
+            params.trainer_id.as_deref(),
+        );
     }
 
     Ok(Json(response))

@@ -62,6 +62,16 @@ pub struct GainsRankingsParams {
     pub query: Option<String>,
 }
 
+const RANKINGS_CACHE_TTL_SECONDS: u64 = 300;
+
+fn normalized_query_cache_part(query: &Option<String>) -> &str {
+    query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("_none_")
+}
+
 /// Create the rankings router
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -77,6 +87,7 @@ pub fn router() -> Router<AppState> {
 pub async fn get_monthly_rankings(
     Query(params): Query<MonthlyRankingsParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<MonthlyRankingsResponse>, AppError> {
     use chrono::{Datelike, Duration, FixedOffset, NaiveDate, Utc};
 
@@ -89,13 +100,6 @@ pub async fn get_monthly_rankings(
     let target_year = params.year.unwrap_or(now_jst.year());
     let target_month = params.month.unwrap_or(now_jst.month() as i32);
     let sort_by = params.sort_by.as_deref().unwrap_or("monthly_gain");
-    let query_key = params.query.as_deref().map(str::trim).unwrap_or("_none_");
-    let page_cache_key = format!(
-        "rank:monthly:page:{target_year}:{target_month}:{sort_by}:{page}:{limit}:{query_key}"
-    );
-    if let Some(cached) = crate::cache::get::<MonthlyRankingsResponse>(&page_cache_key) {
-        return Ok(Json(cached));
-    }
 
     // Route to the correct underlying table to avoid slow UNION ALL view.
     // The current matview covers the last 2 months (current + previous in JST).
@@ -123,6 +127,23 @@ pub async fn get_monthly_rankings(
 
     // Build search condition
     let (extra_condition, search_id, search_pattern) = parse_search_query(&params.query, "$3");
+    let query_cache_part = normalized_query_cache_part(&params.query);
+    let page_cache_key = format!(
+        "rank:monthly:page:{target_year}:{target_month}:{sort_by}:{page}:{limit}:{query_cache_part}"
+    );
+    if let Some(mut cached) = crate::cache::get::<MonthlyRankingsResponse>(&page_cache_key) {
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_monthly_rankings_response(
+                    &mut cached,
+                    &decision.seed_key,
+                    sort_by,
+                    search_id,
+                );
+            }
+        }
+        return Ok(Json(cached));
+    }
 
     let where_clause = format!(
         "r.year = $1 AND r.month = $2{}",
@@ -204,7 +225,7 @@ pub async fn get_monthly_rankings(
         0
     };
 
-    let response = MonthlyRankingsResponse {
+    let mut response = MonthlyRankingsResponse {
         rankings,
         total,
         page,
@@ -217,8 +238,19 @@ pub async fn get_monthly_rankings(
     let _ = crate::cache::set(
         &page_cache_key,
         &response,
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(RANKINGS_CACHE_TTL_SECONDS),
     );
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_monthly_rankings_response(
+                &mut response,
+                &decision.seed_key,
+                sort_by,
+                search_id,
+            );
+        }
+    }
 
     Ok(Json(response))
 }
@@ -229,16 +261,12 @@ pub async fn get_monthly_rankings(
 pub async fn get_alltime_rankings(
     Query(params): Query<AlltimeRankingsParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<AlltimeRankingsResponse>, AppError> {
     let page = params.page.unwrap_or(0);
     let limit = params.limit.unwrap_or(100).min(100);
     let offset = page * limit;
     let sort_by_str = params.sort_by.as_deref().unwrap_or("total_gain");
-    let query_key = params.query.as_deref().map(str::trim).unwrap_or("_none_");
-    let page_cache_key = format!("rank:alltime:page:{sort_by_str}:{page}:{limit}:{query_key}");
-    if let Some(cached) = crate::cache::get::<AlltimeRankingsResponse>(&page_cache_key) {
-        return Ok(Json(cached));
-    }
 
     let order_by = match sort_by_str {
         "total_fans" => "rank_total_fans ASC",
@@ -249,6 +277,23 @@ pub async fn get_alltime_rankings(
     };
 
     let (extra_condition, search_id, search_pattern) = parse_search_query(&params.query, "$1");
+    let query_cache_part = normalized_query_cache_part(&params.query);
+    let page_cache_key = format!(
+        "rank:alltime:page:{sort_by_str}:{page}:{limit}:{query_cache_part}"
+    );
+    if let Some(mut cached) = crate::cache::get::<AlltimeRankingsResponse>(&page_cache_key) {
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_alltime_rankings_response(
+                    &mut cached,
+                    &decision.seed_key,
+                    sort_by_str,
+                    search_id,
+                );
+            }
+        }
+        return Ok(Json(cached));
+    }
 
     let where_clause = if extra_condition.is_empty() {
         "TRUE".to_string()
@@ -312,7 +357,7 @@ pub async fn get_alltime_rankings(
         0
     };
 
-    let response = AlltimeRankingsResponse {
+    let mut response = AlltimeRankingsResponse {
         rankings,
         total,
         page,
@@ -323,8 +368,19 @@ pub async fn get_alltime_rankings(
     let _ = crate::cache::set(
         &page_cache_key,
         &response,
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(RANKINGS_CACHE_TTL_SECONDS),
     );
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_alltime_rankings_response(
+                &mut response,
+                &decision.seed_key,
+                sort_by_str,
+                search_id,
+            );
+        }
+    }
 
     Ok(Json(response))
 }
@@ -335,17 +391,13 @@ pub async fn get_alltime_rankings(
 pub async fn get_gains_rankings(
     Query(params): Query<GainsRankingsParams>,
     State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<GainsRankingsResponse>, AppError> {
     let page = params.page.unwrap_or(0);
     let limit = params.limit.unwrap_or(100).min(100);
     let offset = page * limit;
 
     let sort_by = params.sort_by.as_deref().unwrap_or("gain_30d");
-    let query_key = params.query.as_deref().map(str::trim).unwrap_or("_none_");
-    let page_cache_key = format!("rank:gains:page:{sort_by}:{page}:{limit}:{query_key}");
-    if let Some(cached) = crate::cache::get::<GainsRankingsResponse>(&page_cache_key) {
-        return Ok(Json(cached));
-    }
     let rank_column = match sort_by {
         "gain_3d" => "rank_3d",
         "gain_7d" => "rank_7d",
@@ -353,6 +405,22 @@ pub async fn get_gains_rankings(
     };
 
     let (extra_condition, search_id, search_pattern) = parse_search_query(&params.query, "$1");
+    let query_cache_part = normalized_query_cache_part(&params.query);
+    let page_cache_key = format!(
+        "rank:gains:page:{sort_by}:{page}:{limit}:{query_cache_part}"
+    );
+    if let Some(mut cached) = crate::cache::get::<GainsRankingsResponse>(&page_cache_key) {
+        if let Some(axum::Extension(decision)) = shadow.as_ref() {
+            if decision.active {
+                crate::shadow_data::scramble_gains_rankings_response(
+                    &mut cached,
+                    &decision.seed_key,
+                    search_id,
+                );
+            }
+        }
+        return Ok(Json(cached));
+    }
 
     let where_clause = if extra_condition.is_empty() {
         "TRUE".to_string()
@@ -414,7 +482,7 @@ pub async fn get_gains_rankings(
         0
     };
 
-    let response = GainsRankingsResponse {
+    let mut response = GainsRankingsResponse {
         rankings,
         total,
         page,
@@ -426,8 +494,18 @@ pub async fn get_gains_rankings(
     let _ = crate::cache::set(
         &page_cache_key,
         &response,
-        std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(RANKINGS_CACHE_TTL_SECONDS),
     );
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_gains_rankings_response(
+                &mut response,
+                &decision.seed_key,
+                search_id,
+            );
+        }
+    }
 
     Ok(Json(response))
 }
@@ -502,42 +580,38 @@ mod tests {
     #[test]
     fn rankings_responses_round_trip_through_cache() {
         let monthly = MonthlyRankingsResponse {
-            rankings: vec![],
-            total: 120,
+            rankings: vec![UserFanRankingMonthly {
+                viewer_id: 1,
+                trainer_name: Some("Trainer".to_string()),
+                shame_score: None,
+                year: 2026,
+                month: 11,
+                total_fans: 10_000_000,
+                monthly_gain: 2_000_000,
+                active_days: 28,
+                avg_daily: Some(71_428.5),
+                avg_3d: Some(80_000.0),
+                avg_7d: Some(75_000.0),
+                avg_monthly: Some(66_666.6),
+                rank: 1,
+                circle_id: Some(42),
+                circle_name: Some("Club".to_string()),
+                club_rank: Some(11),
+                club_rank_name: Some("SS".to_string()),
+                next_month_start: None,
+            }],
+            total: 1,
             page: 0,
             limit: 100,
-            total_pages: 2,
+            total_pages: 1,
             year: 2026,
             month: 11,
         };
-        let alltime = AlltimeRankingsResponse {
-            rankings: vec![],
-            total: 250,
-            page: 1,
-            limit: 100,
-            total_pages: 3,
-        };
-        let gains = GainsRankingsResponse {
-            rankings: vec![],
-            total: 50,
-            page: 0,
-            limit: 50,
-            total_pages: 1,
-            sort_by: "gain_30d".to_string(),
-        };
-
-        let decoded_monthly: MonthlyRankingsResponse =
-            serde_json::from_str(&serde_json::to_string(&monthly).expect("serialize monthly"))
-                .expect("deserialize monthly");
-        let decoded_alltime: AlltimeRankingsResponse =
-            serde_json::from_str(&serde_json::to_string(&alltime).expect("serialize alltime"))
-                .expect("deserialize alltime");
-        let decoded_gains: GainsRankingsResponse =
-            serde_json::from_str(&serde_json::to_string(&gains).expect("serialize gains"))
-                .expect("deserialize gains");
-
-        assert_eq!(decoded_monthly.total, 120);
-        assert_eq!(decoded_alltime.page, 1);
-        assert_eq!(decoded_gains.sort_by, "gain_30d");
+        let key = "test:rank:monthly:roundtrip";
+        crate::cache::set(key, &monthly, std::time::Duration::from_secs(60)).expect("cache set");
+        let cached = crate::cache::get::<MonthlyRankingsResponse>(key).expect("cache hit");
+        assert_eq!(cached.rankings.len(), 1);
+        assert_eq!(cached.rankings[0].viewer_id, 1);
+        crate::cache::invalidate(key);
     }
 }

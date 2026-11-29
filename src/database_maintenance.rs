@@ -2,17 +2,19 @@ use sqlx::{pool::PoolConnection, PgPool, Postgres};
 use tracing::{info, warn};
 
 #[derive(Clone, Copy, Debug)]
-struct RetentionConfig {
-    completed_task_hours: u64,
-    failed_task_days: u64,
-    task_attempt_hours: u64,
-    batch_size: i64,
-    max_batches_per_table: u64,
-    batch_delay_ms: u64,
-    interval_seconds: u64,
-    start_delay_seconds: u64,
-    statement_timeout_seconds: u64,
-    lock_timeout_seconds: u64,
+pub(crate) struct RetentionConfig {
+    pub(crate) completed_task_hours: u64,
+    pub(crate) failed_task_days: u64,
+    pub(crate) task_attempt_hours: u64,
+    pub(crate) client_usage_days: u64,
+    pub(crate) shadow_event_days: u64,
+    pub(crate) batch_size: i64,
+    pub(crate) max_batches_per_table: u64,
+    pub(crate) batch_delay_ms: u64,
+    pub(crate) interval_seconds: u64,
+    pub(crate) start_delay_seconds: u64,
+    pub(crate) statement_timeout_seconds: u64,
+    pub(crate) lock_timeout_seconds: u64,
 }
 
 impl RetentionConfig {
@@ -25,6 +27,8 @@ impl RetentionConfig {
             // Raw attempts are diagnostic telemetry. Aggregated health tables are the
             // durable representation; two days is enough for incident investigation.
             task_attempt_hours: env_u64("TASK_ATTEMPT_RETENTION_HOURS", 48).clamp(24, 24 * 30),
+            client_usage_days: env_u64("API_KEY_CLIENT_USAGE_RETENTION_DAYS", 90).clamp(7, 365),
+            shadow_event_days: env_u64("API_KEY_SHADOW_EVENTS_RETENTION_DAYS", 90).clamp(7, 365),
             // Hard caps keep an old server env file from restoring the original
             // aggressive 25k x 20 catch-up loop after this safety fix deploys.
             batch_size: env_u64("DATABASE_RETENTION_BATCH_SIZE", 5_000).clamp(1_000, 5_000) as i64,
@@ -48,11 +52,20 @@ struct RetentionStats {
     completed_tasks: u64,
     failed_tasks: u64,
     task_attempts: u64,
+    expired_shadowed_ips: u64,
+    client_usage_rows: u64,
+    shadow_events: u64,
+    baselines_updated: u64,
 }
 
 impl RetentionStats {
     fn total(&self) -> u64 {
-        self.completed_tasks + self.failed_tasks + self.task_attempts
+        self.completed_tasks
+            + self.failed_tasks
+            + self.task_attempts
+            + self.expired_shadowed_ips
+            + self.client_usage_rows
+            + self.shadow_events
     }
 }
 
@@ -80,12 +93,16 @@ pub(crate) async fn run_retention_task(pool: PgPool) {
 
     loop {
         match run_retention_cycle(&pool, config).await {
-            Ok(stats) if stats.total() > 0 => info!(
-                "Database retention deleted {} rows (completed_tasks={}, failed_tasks={}, task_attempts={})",
+            Ok(stats) if stats.total() > 0 || stats.baselines_updated > 0 => info!(
+                "Database retention deleted {} rows (completed_tasks={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}), updated {} api_key baselines",
                 stats.total(),
                 stats.completed_tasks,
                 stats.failed_tasks,
                 stats.task_attempts,
+                stats.expired_shadowed_ips,
+                stats.client_usage_rows,
+                stats.shadow_events,
+                stats.baselines_updated,
             ),
             Ok(_) => info!("Database retention found no expired rows"),
             Err(error) => warn!("Database retention cycle failed: {}", error),
@@ -117,6 +134,10 @@ async fn run_retention_cycle(
             completed_tasks: delete_completed_tasks(&mut conn, config).await?,
             failed_tasks: delete_failed_tasks(&mut conn, config).await?,
             task_attempts: delete_task_attempts(&mut conn, config).await?,
+            expired_shadowed_ips: delete_expired_shadowed_ips(&mut conn, config).await?,
+            client_usage_rows: delete_old_client_usage(&mut conn, config).await?,
+            shadow_events: delete_old_shadow_events(&mut conn, config).await?,
+            baselines_updated: refresh_api_key_baselines(&mut conn).await?,
         })
     }
     .await;
@@ -276,6 +297,199 @@ where
     Ok(total)
 }
 
+async fn table_exists(
+    conn: &mut PoolConnection<Postgres>,
+    table_name: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(table_name)
+        .fetch_one(&mut **conn)
+        .await
+}
+
+pub(crate) async fn delete_expired_shadowed_ips(
+    conn: &mut PoolConnection<Postgres>,
+    config: RetentionConfig,
+) -> Result<u64, sqlx::Error> {
+    if !table_exists(conn, "shadowed_ips").await? {
+        return Ok(0);
+    }
+
+    delete_in_batches(conn, config, |conn, batch_size| {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                WITH doomed AS (
+                    SELECT client_ip
+                    FROM shadowed_ips
+                    WHERE expires_at < NOW()
+                    ORDER BY expires_at
+                    LIMIT $1
+                    FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM shadowed_ips s
+                USING doomed
+                WHERE s.client_ip = doomed.client_ip
+                "#,
+            )
+            .bind(batch_size)
+            .execute(&mut **conn)
+            .await
+            .map(|result| result.rows_affected())
+        })
+    })
+    .await
+}
+
+pub(crate) async fn delete_old_client_usage(
+    conn: &mut PoolConnection<Postgres>,
+    config: RetentionConfig,
+) -> Result<u64, sqlx::Error> {
+    if !table_exists(conn, "api_key_client_usage").await? {
+        return Ok(0);
+    }
+
+    let retention_days = config.client_usage_days as i32;
+    delete_in_batches(conn, config, |conn, batch_size| {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                WITH doomed AS (
+                    SELECT api_key_id, date, client_ip, user_agent
+                    FROM api_key_client_usage
+                    WHERE date < CURRENT_DATE - $1::integer
+                    ORDER BY date
+                    LIMIT $2
+                    FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM api_key_client_usage u
+                USING doomed
+                WHERE u.api_key_id = doomed.api_key_id
+                  AND u.date = doomed.date
+                  AND u.client_ip = doomed.client_ip
+                  AND u.user_agent = doomed.user_agent
+                "#,
+            )
+            .bind(retention_days)
+            .bind(batch_size)
+            .execute(&mut **conn)
+            .await
+            .map(|result| result.rows_affected())
+        })
+    })
+    .await
+}
+
+pub(crate) async fn delete_old_shadow_events(
+    conn: &mut PoolConnection<Postgres>,
+    config: RetentionConfig,
+) -> Result<u64, sqlx::Error> {
+    if !table_exists(conn, "api_key_shadow_events").await? {
+        return Ok(0);
+    }
+
+    let retention_days = config.shadow_event_days as i64;
+    delete_in_batches(conn, config, |conn, batch_size| {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                WITH doomed AS (
+                    SELECT id
+                    FROM api_key_shadow_events
+                    WHERE created_at < NOW() - ($1::bigint * interval '1 day')
+                    ORDER BY created_at, id
+                    LIMIT $2
+                    FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM api_key_shadow_events e
+                USING doomed
+                WHERE e.id = doomed.id
+                "#,
+            )
+            .bind(retention_days)
+            .bind(batch_size)
+            .execute(&mut **conn)
+            .await
+            .map(|result| result.rows_affected())
+        })
+    })
+    .await
+}
+
+/// Refresh `api_keys.baseline_daily_requests` from the trailing 14-active-day
+/// median of clean (non-shadow) scrape-surface requests per user, skipping
+/// `CURRENT_DATE` and any day where `shadow_requests > 0` so a spike never
+/// inflates its own baseline.
+pub(crate) async fn refresh_api_key_baselines(
+    conn: &mut PoolConnection<Postgres>,
+) -> Result<u64, sqlx::Error> {
+    let has_columns: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_attribute
+            WHERE attrelid = to_regclass('api_keys')
+              AND attname = 'baseline_daily_requests'
+              AND NOT attisdropped
+        ) AND EXISTS (
+            SELECT 1
+            FROM pg_attribute
+            WHERE attrelid = to_regclass('api_key_usage')
+              AND attname = 'shadow_requests'
+              AND NOT attisdropped
+        )
+        "#,
+    )
+    .fetch_one(&mut **conn)
+    .await?;
+    if !has_columns {
+        return Ok(0);
+    }
+
+    let updated = sqlx::query(
+        r#"
+        WITH daily_user_scrape AS (
+            SELECT
+                k.user_id,
+                u.date,
+                SUM(u.requests)::BIGINT AS daily_reqs,
+                ROW_NUMBER() OVER (PARTITION BY k.user_id ORDER BY u.date DESC) AS rn
+            FROM api_key_usage u
+            JOIN api_keys k ON k.id = u.api_key_id
+            WHERE u.date < CURRENT_DATE
+              AND (
+                  (u.endpoint LIKE 'GET /api/v4/circles%' AND u.endpoint <> 'GET /api/v4/circles/rank-thresholds')
+                  OR u.endpoint LIKE 'GET /api/v4/rankings/%'
+                  OR u.endpoint LIKE 'GET /api/v4/user/profile%'
+                  OR u.endpoint LIKE 'GET /api/v3/search%'
+                  OR u.endpoint LIKE 'GET /api/v4/shame%'
+              )
+            GROUP BY k.user_id, u.date
+            HAVING SUM(u.shadow_requests) = 0
+        ),
+        user_medians AS (
+            SELECT
+                user_id,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY daily_reqs)::BIGINT AS median_daily
+            FROM daily_user_scrape
+            WHERE rn <= 14
+            GROUP BY user_id
+            HAVING COUNT(*) >= 7
+        )
+        UPDATE api_keys k
+        SET baseline_daily_requests = m.median_daily
+        FROM user_medians m
+        WHERE k.user_id = m.user_id
+          AND k.baseline_daily_requests IS DISTINCT FROM m.median_daily
+        "#,
+    )
+    .execute(&mut **conn)
+    .await?
+    .rows_affected();
+
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +500,8 @@ mod tests {
             completed_task_hours: 36,
             failed_task_days: 14,
             task_attempt_hours: 48,
+            client_usage_days: 90,
+            shadow_event_days: 90,
             batch_size: 5_000,
             max_batches_per_table: 2,
             batch_delay_ms: 2_000,
@@ -298,5 +514,7 @@ mod tests {
         assert!(config.completed_task_hours >= 24);
         assert!(config.batch_size <= 5_000);
         assert!(config.max_batches_per_table <= 2);
+        assert_eq!(config.client_usage_days, 90);
+        assert_eq!(config.shadow_event_days, 90);
     }
 }

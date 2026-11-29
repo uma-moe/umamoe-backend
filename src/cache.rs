@@ -1,6 +1,6 @@
 use dashmap::DashMap;
 use serde::Serialize;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Maximum number of cache entries before eviction kicks in
@@ -12,7 +12,7 @@ static CACHE: OnceLock<DashMap<String, CacheEntry>> = OnceLock::new();
 /// Cache entry with expiration and access tracking
 #[derive(Clone)]
 struct CacheEntry {
-    data: String,
+    data: Arc<str>,
     expires_at: Instant,
     last_accessed: Instant,
     #[allow(dead_code)]
@@ -27,24 +27,23 @@ fn get_cache() -> &'static DashMap<String, CacheEntry> {
 pub fn get<T: for<'de> serde::Deserialize<'de>>(key: &str) -> Option<T> {
     let cache = get_cache();
 
-    if let Some(mut entry) = cache.get_mut(key) {
+    let data = {
+        let mut entry = cache.get_mut(key)?;
         // Check if expired
-        if Instant::now() < entry.expires_at {
-            // Update last accessed time (for LRU tracking)
-            entry.last_accessed = Instant::now();
-
-            // Try to deserialize
-            if let Ok(data) = serde_json::from_str(&entry.data) {
-                return Some(data);
-            }
-        } else {
+        if Instant::now() >= entry.expires_at {
             // Remove expired entry
             drop(entry);
             cache.remove(key);
+            return None;
         }
-    }
 
-    None
+        // Update last accessed time (for LRU tracking)
+        entry.last_accessed = Instant::now();
+        entry.data.clone()
+    };
+
+    // Deserialize after releasing the shard lock so large payloads do not block other keys.
+    serde_json::from_str(&data).ok()
 }
 
 /// Set cached data with TTL (time to live)
@@ -61,7 +60,7 @@ pub fn set<T: Serialize>(key: &str, data: &T, ttl: Duration) -> Result<(), serde
     let now = Instant::now();
 
     let entry = CacheEntry {
-        data: json_data,
+        data: json_data.into(),
         expires_at: now + ttl,
         last_accessed: now,
         size_bytes,
@@ -178,18 +177,18 @@ mod tests {
     #[test]
     fn invalidate_prefix_keeps_unrelated_entries() {
         let ttl = Duration::from_secs(60);
-        set("test-prefix:circle:a", &1_i64, ttl).unwrap();
-        set("test-prefix:circle:b", &2_i64, ttl).unwrap();
-        set("test-prefix:other:c", &"pending", ttl).unwrap();
+        set("test-prefix:shame:hall:a", &1_i64, ttl).unwrap();
+        set("test-prefix:shame:hall:b", &2_i64, ttl).unwrap();
+        set("test-prefix:oauth_state:c", &"pending", ttl).unwrap();
 
-        invalidate_prefix("test-prefix:circle:");
+        invalidate_prefix("test-prefix:shame:");
 
-        assert_eq!(get::<i64>("test-prefix:circle:a"), None);
-        assert_eq!(get::<i64>("test-prefix:circle:b"), None);
+        assert_eq!(get::<i64>("test-prefix:shame:hall:a"), None);
+        assert_eq!(get::<i64>("test-prefix:shame:hall:b"), None);
         assert_eq!(
-            get::<String>("test-prefix:other:c").as_deref(),
+            get::<String>("test-prefix:oauth_state:c").as_deref(),
             Some("pending")
         );
-        invalidate("test-prefix:other:c");
+        invalidate("test-prefix:oauth_state:c");
     }
 }

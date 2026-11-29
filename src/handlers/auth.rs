@@ -1,9 +1,11 @@
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
+    http::HeaderMap,
     response::{Json, Redirect},
     routing::{delete, get, post},
     Json as AxumJson, Router,
 };
+use std::net::SocketAddr;
 use oauth2::{
     basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointNotSet, EndpointSet, RedirectUrl, Scope, TokenResponse, TokenUrl,
@@ -1166,6 +1168,8 @@ fn hash_api_key(key: &str) -> String {
 async fn create_api_key(
     user: AuthenticatedUser,
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Json(payload): Json<CreateApiKeyRequest>,
 ) -> Result<Json<CreateApiKeyResponse>, AppError> {
     let name = payload.name.trim().to_string();
@@ -1190,11 +1194,44 @@ async fn create_api_key(
     let raw_key = generate_api_key();
     let key_hash = hash_api_key(&raw_key);
     let key_prefix = raw_key[..14].to_string(); // "uma_k_" + first 8 random chars
+    let client_ip =
+        crate::middleware::turnstile::extract_client_ip(&headers, connect_info.map(|ci| ci.0));
+    let created_ip = crate::middleware::api_key::is_valid_taintable_ip(&client_ip)
+        .then_some(client_ip.as_str());
+
+    // Creation-time shadow inheritance:
+    // 1) Any existing key of this user (including revoked) has shadow_mode = TRUE
+    // 2) Creating IP is currently shadowed or in blocked networks
+    let (shadow_mode, shadow_reason, shadowed_at) = if state.user_writes_disabled {
+        (false, None, None)
+    } else {
+        let user_has_shadow = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM api_keys WHERE user_id = $1 AND shadow_mode = TRUE)",
+        )
+        .bind(user.user_id)
+        .fetch_one(&state.db)
+        .await?;
+
+        if user_has_shadow {
+            (
+                true,
+                Some("inherited_user_shadow"),
+                Some(chrono::Utc::now()),
+            )
+        } else if crate::middleware::shadow::is_ip_blocked_or_shadowed(&state, &client_ip).await {
+            (true, Some("inherited_ip_shadow"), Some(chrono::Utc::now()))
+        } else {
+            (false, None, None)
+        }
+    };
 
     let id = sqlx::query_scalar::<_, Uuid>(
         r#"
-        INSERT INTO api_keys (user_id, name, key_hash, key_prefix)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO api_keys (
+            user_id, name, key_hash, key_prefix, created_ip,
+            shadow_mode, shadow_reason, shadowed_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING id
         "#,
     )
@@ -1202,10 +1239,21 @@ async fn create_api_key(
     .bind(&name)
     .bind(&key_hash)
     .bind(&key_prefix)
+    .bind(created_ip)
+    .bind(shadow_mode)
+    .bind(shadow_reason)
+    .bind(shadowed_at)
     .fetch_one(&state.db)
     .await?;
 
-    info!("🔑 User {} created API key {} ({})", user.user_id, id, name);
+    if shadow_mode {
+        warn!(
+            "🕶️ User {} created API key {} ({}) with inherited shadow_mode (reason={:?}, ip={})",
+            user.user_id, id, name, shadow_reason, client_ip
+        );
+    } else {
+        info!("🔑 User {} created API key {} ({})", user.user_id, id, name);
+    }
 
     Ok(Json(CreateApiKeyResponse {
         id,
@@ -1245,6 +1293,7 @@ async fn revoke_api_key(
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("API key not found".into()));
     }
+    crate::middleware::api_key::forget_cached_api_key(key_id);
 
     info!("🔑 User {} revoked API key {}", user.user_id, key_id);
 

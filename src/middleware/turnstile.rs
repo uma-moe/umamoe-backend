@@ -63,6 +63,8 @@ struct BrowserAuthorization {
     subject: Option<String>,
     proof_source: Option<String>,
     issued_proof: Option<IssuedBrowserProof>,
+    api_key: Option<crate::middleware::api_key::ApiKeyRecord>,
+    raw_api_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,17 +221,51 @@ pub async fn api_protection_middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or("").to_string();
 
     if should_skip_api_protection(&method, &path) {
         return next.run(request).await;
     }
 
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ci| ci.0));
     let dry_run = api_protection_dry_run();
     if api_protection_bypassed() && !dry_run {
-        return next.run(request).await;
+        let raw_api_key = header_str(&headers, "X-API-Key")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+        let resolved_key = if let Some(raw_key) = raw_api_key.as_deref() {
+            crate::middleware::api_key::resolve_api_key_cached(&state.db, raw_key)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let decision = crate::middleware::shadow::evaluate_shadow_decision(
+            &state,
+            &headers,
+            &method,
+            &path,
+            &query,
+            &client_ip,
+            raw_api_key.as_deref(),
+            resolved_key.as_ref(),
+        )
+        .await;
+        request.extensions_mut().insert(decision.clone());
+        let mut response = next.run(request).await;
+        if decision.active {
+            crate::middleware::shadow::apply_shadow_no_cache_headers(&mut response);
+        }
+        response.extensions_mut().insert(decision);
+        if let Some(key) = resolved_key {
+            response
+                .extensions_mut()
+                .insert(crate::middleware::api_key::ResolvedApiKey(key));
+        }
+        return response;
     }
-
-    let client_ip = extract_client_ip(&headers, connect_info.map(|ci| ci.0));
 
     match authorize_browser_request(&state, &headers, &method, &path, &client_ip).await {
         Ok(authorization) => {
@@ -247,6 +283,19 @@ pub async fn api_protection_middleware(
                 request.extensions_mut().insert(TurnstileBrowser);
             }
 
+            let decision = crate::middleware::shadow::evaluate_shadow_decision(
+                &state,
+                &headers,
+                &method,
+                &path,
+                &query,
+                &client_ip,
+                authorization.raw_api_key.as_deref(),
+                authorization.api_key.as_ref(),
+            )
+            .await;
+            request.extensions_mut().insert(decision.clone());
+
             let mut response = next.run(request).await;
             if let Some(proof) = authorization.issued_proof.as_ref() {
                 if let Err(e) = attach_browser_proof(&mut response, proof) {
@@ -255,6 +304,15 @@ pub async fn api_protection_middleware(
                         client_ip, path, e
                     );
                 }
+            }
+            if decision.active {
+                crate::middleware::shadow::apply_shadow_no_cache_headers(&mut response);
+            }
+            response.extensions_mut().insert(decision);
+            if let Some(key) = authorization.api_key {
+                response
+                    .extensions_mut()
+                    .insert(crate::middleware::api_key::ResolvedApiKey(key));
             }
 
             response
@@ -268,7 +326,17 @@ pub async fn api_protection_middleware(
                     &client_ip,
                     response.status(),
                 );
-                return next.run(request).await;
+                let decision = crate::middleware::shadow::evaluate_shadow_decision(
+                    &state, &headers, &method, &path, &query, &client_ip, None, None,
+                )
+                .await;
+                request.extensions_mut().insert(decision.clone());
+                let mut inner = next.run(request).await;
+                if decision.active {
+                    crate::middleware::shadow::apply_shadow_no_cache_headers(&mut inner);
+                }
+                inner.extensions_mut().insert(decision);
+                return inner;
             }
 
             response
@@ -288,7 +356,7 @@ async fn authorize_browser_request(
             return Err(json_error(StatusCode::UNAUTHORIZED, "invalid_api_key"));
         }
 
-        match crate::middleware::api_key::resolve_api_key(&state.db, raw_key).await {
+        match crate::middleware::api_key::resolve_api_key_cached(&state.db, raw_key).await {
             Ok(Some(key)) => {
                 let limit = env_u32("API_KEY_REQUESTS_PER_MINUTE", 600);
                 if let Some(retry_after) = check_rate_limit(
@@ -305,6 +373,8 @@ async fn authorize_browser_request(
                     subject: Some(key.id.to_string()),
                     proof_source: None,
                     issued_proof: None,
+                    api_key: Some(key),
+                    raw_api_key: Some(raw_key.to_string()),
                 });
             }
             Ok(None) => {
@@ -353,6 +423,8 @@ async fn authorize_browser_request(
                     subject: Some(claims.sub),
                     proof_source: Some(claims.source),
                     issued_proof: None,
+                    api_key: None,
+                    raw_api_key: None,
                 });
             }
             Err(BrowserProofError::Invalid(e)) => {
@@ -402,6 +474,8 @@ async fn authorize_browser_request(
             subject: Some(issued_proof.subject.clone()),
             proof_source: Some(issued_proof.source.to_string()),
             issued_proof: Some(issued_proof),
+            api_key: None,
+            raw_api_key: None,
         });
     }
 
@@ -448,6 +522,8 @@ async fn authorize_browser_request(
                     subject: Some(issued_proof.subject.clone()),
                     proof_source: Some(issued_proof.source.to_string()),
                     issued_proof: Some(issued_proof),
+                    api_key: None,
+                    raw_api_key: None,
                 });
             }
             Ok(false) => {
@@ -501,6 +577,8 @@ async fn authorize_browser_request(
             subject: Some(issued_proof.subject.clone()),
             proof_source: Some(issued_proof.source.to_string()),
             issued_proof: Some(issued_proof),
+            api_key: None,
+            raw_api_key: None,
         });
     }
 
@@ -844,25 +922,12 @@ pub async fn verify_internal_credential(
             );
         }
 
-        match crate::middleware::api_key::resolve_api_key(&state.db, raw_key).await {
+        match crate::middleware::api_key::resolve_api_key_cached(&state.db, raw_key).await {
             Ok(Some(key)) => {
-                let mut usage_recorded = false;
-                if should_record_usage && !state.user_writes_disabled {
-                    match crate::middleware::api_key::record_api_key_usage(
-                        &state.db,
-                        &key,
-                        &context.endpoint,
-                    )
-                    .await
-                    {
-                        Ok(()) => usage_recorded = true,
-                        Err(error) => {
-                            warn!(
-                                "Internal credential verifier failed to record API key usage: {}",
-                                error
-                            );
-                        }
-                    }
+                let usage_recorded = should_record_usage && !state.user_writes_disabled;
+                if usage_recorded {
+                    // Written by the batched usage flush, off this request's path.
+                    crate::middleware::api_key::queue_api_key_usage(&key, &context.endpoint);
                 }
 
                 return (
@@ -1101,7 +1166,14 @@ async fn siteverify(
     client_ip: Option<String>,
     secret_key: &str,
 ) -> Result<TurnstileVerifyResponse, TurnstileError> {
-    let client = reqwest::Client::new();
+    // Reuse pooled TLS connections to Cloudflare instead of a fresh handshake per token.
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default()
+    });
     let verify_request = TurnstileVerifyRequest {
         secret: secret_key.to_string(),
         response: token.to_string(),
@@ -1583,7 +1655,7 @@ fn publift_site_check_networks() -> &'static [String] {
         .as_slice()
 }
 
-fn parse_network_list(value: &str) -> Vec<String> {
+pub(crate) fn parse_network_list(value: &str) -> Vec<String> {
     value
         .split(|character: char| character == ',' || character == ';' || character.is_whitespace())
         .map(str::trim)
@@ -1592,7 +1664,7 @@ fn parse_network_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn ip_matches_network(client_ip: IpAddr, network: &str) -> bool {
+pub(crate) fn ip_matches_network(client_ip: IpAddr, network: &str) -> bool {
     let Some((network_address, prefix_length)) = network.split_once('/') else {
         return network.parse::<IpAddr>().ok() == Some(client_ip);
     };
@@ -2056,7 +2128,7 @@ fn error_message(error: &'static str) -> Option<&'static str> {
     }
 }
 
-fn rate_limited(retry_after: u64) -> Response {
+pub(crate) fn rate_limited(retry_after: u64) -> Response {
     let mut response = json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
         response.headers_mut().insert(RETRY_AFTER, value);
