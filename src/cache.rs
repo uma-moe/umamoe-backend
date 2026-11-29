@@ -126,6 +126,12 @@ pub fn invalidate(key: &str) {
     cache.remove(key);
 }
 
+/// Clear every key that starts with `prefix`, leaving unrelated entries warm.
+pub fn invalidate_prefix(prefix: &str) {
+    let cache = get_cache();
+    cache.retain(|key, _| !key.starts_with(prefix));
+}
+
 /// Clear all cache
 #[allow(dead_code)]
 pub fn clear_all() {
@@ -163,4 +169,27 @@ pub struct CacheStats {
     pub entry_count: usize,
     pub total_size_bytes: usize,
     pub expired_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidate_prefix_keeps_unrelated_entries() {
+        let ttl = Duration::from_secs(60);
+        set("test-prefix:circle:a", &1_i64, ttl).unwrap();
+        set("test-prefix:circle:b", &2_i64, ttl).unwrap();
+        set("test-prefix:other:c", &"pending", ttl).unwrap();
+
+        invalidate_prefix("test-prefix:circle:");
+
+        assert_eq!(get::<i64>("test-prefix:circle:a"), None);
+        assert_eq!(get::<i64>("test-prefix:circle:b"), None);
+        assert_eq!(
+            get::<String>("test-prefix:other:c").as_deref(),
+            Some("pending")
+        );
+        invalidate("test-prefix:other:c");
+    }
 }

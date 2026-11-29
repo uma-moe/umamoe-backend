@@ -1177,6 +1177,7 @@ async fn refresh_circle_ranks_task(pool: PgPool) {
 
     loop {
         refresh_mat_view(&pool, "circle_live_ranks").await;
+        cache::invalidate_prefix("circle:");
         tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
     }
 }
@@ -1372,6 +1373,8 @@ async fn refresh_user_rankings_task(pool: PgPool) {
             gains_tick = 0;
             refresh_mat_view(&pool, "user_fan_rankings_gains").await;
         }
+
+        cache::invalidate_prefix("rank:");
 
         // Wait 1 hour AFTER completion, not from start
         tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;

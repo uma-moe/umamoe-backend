@@ -81,7 +81,7 @@ pub struct UserFanRankingGains {
 }
 
 /// Response for monthly rankings endpoint
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MonthlyRankingsResponse {
     pub rankings: Vec<UserFanRankingMonthly>,
     pub total: i64,
@@ -93,7 +93,7 @@ pub struct MonthlyRankingsResponse {
 }
 
 /// Response for all-time rankings endpoint
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AlltimeRankingsResponse {
     pub rankings: Vec<UserFanRankingAlltime>,
     pub total: i64,
@@ -103,7 +103,7 @@ pub struct AlltimeRankingsResponse {
 }
 
 /// Response for gains rankings endpoint
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct GainsRankingsResponse {
     pub rankings: Vec<UserFanRankingGains>,
     pub total: i64,

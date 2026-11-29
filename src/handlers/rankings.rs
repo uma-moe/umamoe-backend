@@ -89,6 +89,13 @@ pub async fn get_monthly_rankings(
     let target_year = params.year.unwrap_or(now_jst.year());
     let target_month = params.month.unwrap_or(now_jst.month() as i32);
     let sort_by = params.sort_by.as_deref().unwrap_or("monthly_gain");
+    let query_key = params.query.as_deref().map(str::trim).unwrap_or("_none_");
+    let page_cache_key = format!(
+        "rank:monthly:page:{target_year}:{target_month}:{sort_by}:{page}:{limit}:{query_key}"
+    );
+    if let Some(cached) = crate::cache::get::<MonthlyRankingsResponse>(&page_cache_key) {
+        return Ok(Json(cached));
+    }
 
     // Route to the correct underlying table to avoid slow UNION ALL view.
     // The current matview covers the last 2 months (current + previous in JST).
@@ -207,6 +214,12 @@ pub async fn get_monthly_rankings(
         month: target_month,
     };
 
+    let _ = crate::cache::set(
+        &page_cache_key,
+        &response,
+        std::time::Duration::from_secs(300),
+    );
+
     Ok(Json(response))
 }
 
@@ -221,6 +234,11 @@ pub async fn get_alltime_rankings(
     let limit = params.limit.unwrap_or(100).min(100);
     let offset = page * limit;
     let sort_by_str = params.sort_by.as_deref().unwrap_or("total_gain");
+    let query_key = params.query.as_deref().map(str::trim).unwrap_or("_none_");
+    let page_cache_key = format!("rank:alltime:page:{sort_by_str}:{page}:{limit}:{query_key}");
+    if let Some(cached) = crate::cache::get::<AlltimeRankingsResponse>(&page_cache_key) {
+        return Ok(Json(cached));
+    }
 
     let order_by = match sort_by_str {
         "total_fans" => "rank_total_fans ASC",
@@ -302,6 +320,12 @@ pub async fn get_alltime_rankings(
         total_pages,
     };
 
+    let _ = crate::cache::set(
+        &page_cache_key,
+        &response,
+        std::time::Duration::from_secs(300),
+    );
+
     Ok(Json(response))
 }
 
@@ -317,6 +341,11 @@ pub async fn get_gains_rankings(
     let offset = page * limit;
 
     let sort_by = params.sort_by.as_deref().unwrap_or("gain_30d");
+    let query_key = params.query.as_deref().map(str::trim).unwrap_or("_none_");
+    let page_cache_key = format!("rank:gains:page:{sort_by}:{page}:{limit}:{query_key}");
+    if let Some(cached) = crate::cache::get::<GainsRankingsResponse>(&page_cache_key) {
+        return Ok(Json(cached));
+    }
     let rank_column = match sort_by {
         "gain_3d" => "rank_3d",
         "gain_7d" => "rank_7d",
@@ -394,6 +423,12 @@ pub async fn get_gains_rankings(
         sort_by: sort_by.to_string(),
     };
 
+    let _ = crate::cache::set(
+        &page_cache_key,
+        &response,
+        std::time::Duration::from_secs(300),
+    );
+
     Ok(Json(response))
 }
 
@@ -458,4 +493,51 @@ fn bind_search_and_page<'q, T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> 
         query
     };
     q.bind(limit).bind(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rankings_responses_round_trip_through_cache() {
+        let monthly = MonthlyRankingsResponse {
+            rankings: vec![],
+            total: 120,
+            page: 0,
+            limit: 100,
+            total_pages: 2,
+            year: 2026,
+            month: 11,
+        };
+        let alltime = AlltimeRankingsResponse {
+            rankings: vec![],
+            total: 250,
+            page: 1,
+            limit: 100,
+            total_pages: 3,
+        };
+        let gains = GainsRankingsResponse {
+            rankings: vec![],
+            total: 50,
+            page: 0,
+            limit: 50,
+            total_pages: 1,
+            sort_by: "gain_30d".to_string(),
+        };
+
+        let decoded_monthly: MonthlyRankingsResponse =
+            serde_json::from_str(&serde_json::to_string(&monthly).expect("serialize monthly"))
+                .expect("deserialize monthly");
+        let decoded_alltime: AlltimeRankingsResponse =
+            serde_json::from_str(&serde_json::to_string(&alltime).expect("serialize alltime"))
+                .expect("deserialize alltime");
+        let decoded_gains: GainsRankingsResponse =
+            serde_json::from_str(&serde_json::to_string(&gains).expect("serialize gains"))
+                .expect("deserialize gains");
+
+        assert_eq!(decoded_monthly.total, 120);
+        assert_eq!(decoded_alltime.page, 1);
+        assert_eq!(decoded_gains.sort_by, "gain_30d");
+    }
 }

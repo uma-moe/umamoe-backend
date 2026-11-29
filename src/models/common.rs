@@ -133,10 +133,10 @@ pub mod naive_datetime_as_utc {
     }
 }
 
-// Custom serializer for Option<NaiveDateTime> that formats as UTC ISO 8601 with Z suffix
+// Custom serializer/deserializer for Option<NaiveDateTime> that formats as UTC ISO 8601 with Z suffix
 pub mod option_naive_datetime_as_utc {
-    use chrono::NaiveDateTime;
-    use serde::{self, Serializer};
+    use chrono::{DateTime, NaiveDateTime};
+    use serde::{self, Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S>(date: &Option<NaiveDateTime>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -149,5 +149,22 @@ pub mod option_naive_datetime_as_utc {
             }
             None => serializer.serialize_none(),
         }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<NaiveDateTime>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        let Some(value) = raw else {
+            return Ok(None);
+        };
+
+        DateTime::parse_from_rfc3339(&value)
+            .map(|dt| dt.naive_utc())
+            .or_else(|_| NaiveDateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M:%S%.f"))
+            .or_else(|_| NaiveDateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M:%S"))
+            .map(Some)
+            .map_err(serde::de::Error::custom)
     }
 }

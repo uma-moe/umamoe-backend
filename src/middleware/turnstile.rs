@@ -473,7 +473,7 @@ async fn authorize_browser_request(
 
     // Let the first browser page load bootstrap its proof on a safe read.
     if can_bootstrap_browser_read(&method, &headers) {
-        let limit = env_u32("API_BROWSER_BOOTSTRAP_READS_PER_MINUTE", 1);
+        let limit = bootstrap_reads_per_minute_limit();
         if let Some(retry_after) = check_rate_limit(
             format!("browser-bootstrap:{}", client_ip),
             limit,
@@ -1993,6 +1993,10 @@ fn warmup_burst_limit() -> u64 {
     env_u64("BROWSER_PROOF_WARMUP_BURST", 4)
 }
 
+fn bootstrap_reads_per_minute_limit() -> u32 {
+    env_u32("API_BROWSER_BOOTSTRAP_READS_PER_MINUTE", 6)
+}
+
 fn env_bool(name: &str) -> bool {
     std::env::var(name)
         .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
@@ -2121,5 +2125,10 @@ mod tests {
         assert!(is_supported_browser_proof_source(
             BROWSER_PROOF_SOURCE_TRUSTED_CRAWLER
         ));
+    }
+
+    #[test]
+    fn bootstrap_read_limit_covers_default_warmup_burst() {
+        assert!(u64::from(bootstrap_reads_per_minute_limit()) >= warmup_burst_limit());
     }
 }
