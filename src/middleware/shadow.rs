@@ -121,6 +121,15 @@ pub struct ShadowConfig {
     pub baseline_spike_alert_mult: f64,
     pub baseline_spike_shadow_mult: f64,
     pub alert_webhook_url: Option<String>,
+    /// Requests without an API key (website visitors with Turnstile or warmup proofs) are
+    /// never shadowed. These settings only control the observation alerts they can send,
+    /// set far above what one person can do in a browser.
+    pub web_alerts_enabled: bool,
+    pub web_archive_24h_alert: u64,
+    pub web_daily_request_alert: u64,
+    pub web_distinct_circles_7d_alert: u64,
+    pub web_search_24h_alert: u64,
+    pub web_distinct_profiles_24h_alert: u64,
 }
 
 impl Default for ShadowConfig {
@@ -153,6 +162,12 @@ impl Default for ShadowConfig {
             baseline_spike_alert_mult: 6.0,
             baseline_spike_shadow_mult: 10.0,
             alert_webhook_url: None,
+            web_alerts_enabled: true,
+            web_archive_24h_alert: 5_000,
+            web_daily_request_alert: 60_000,
+            web_distinct_circles_7d_alert: 15_000,
+            web_search_24h_alert: 10_000,
+            web_distinct_profiles_24h_alert: 10_000,
         }
     }
 }
@@ -213,6 +228,15 @@ impl ShadowConfig {
             baseline_spike_alert_mult: env_f64("SHADOW_BASELINE_SPIKE_ALERT_MULT", 6.0),
             baseline_spike_shadow_mult: env_f64("SHADOW_BASELINE_SPIKE_SHADOW_MULT", 10.0),
             alert_webhook_url: env_non_empty("SHADOW_ALERT_WEBHOOK_URL"),
+            web_alerts_enabled: env_bool_default("SHADOW_WEB_ALERTS_ENABLED", true),
+            web_archive_24h_alert: env_u64("SHADOW_WEB_ARCHIVE_CIRCLES_24H_ALERT", 5_000),
+            web_daily_request_alert: env_u64("SHADOW_WEB_DAILY_REQUEST_ALERT", 60_000),
+            web_distinct_circles_7d_alert: env_u64("SHADOW_WEB_DISTINCT_CIRCLES_7D_ALERT", 15_000),
+            web_search_24h_alert: env_u64("SHADOW_WEB_SEARCH_24H_ALERT", 10_000),
+            web_distinct_profiles_24h_alert: env_u64(
+                "SHADOW_WEB_DISTINCT_PROFILES_24H_ALERT",
+                10_000,
+            ),
         }
     }
 
@@ -852,6 +876,16 @@ pub async fn evaluate_shadow_decision_with_config(
         };
     }
 
+    // Shadow mode targets API-key scrapers only. A request without a resolved API key is a
+    // website visitor (Turnstile, warmup or trusted-crawler proof): it is never shadowed,
+    // never taints its IP and never writes to the database, whatever its IP or volume.
+    let Some(_) = api_key else {
+        return observe_unkeyed_request(
+            state, config, headers, method, path, query, client_ip, seed_key, now,
+        )
+        .await;
+    };
+
     // ── Gate 0: Whitelist Short-Circuit (CIRCLES_BULK_ALLOWED_KEYS_FILE) ────
     if let (Some(raw_key), Some(_key)) = (raw_api_key, api_key) {
         if is_key_whitelisted_for_shadow(&config.allowed_keys_file, raw_key).await {
@@ -1059,7 +1093,8 @@ pub async fn evaluate_shadow_decision_with_config(
     //   - If multiple accounts share the IP (ip_distinct_users >= 2): Probation (0.5x) to catch burner farms.
     //   - If a single Established key owns the IP: Established (1.5x) so Established grace is not capped at 1.0x.
     //   - Otherwise: Standard (1.0x).
-    // - Unkeyed: ip:{ip_hash} at Probation (0.5x).
+    // Requests without an API key never reach this point (see `observe_unkeyed_request`), so
+    // the ip:{ip_hash} counters only count API-key traffic, never website visitors on that IP.
     let mut subjects: Vec<(String, TrustTier, bool)> = Vec::with_capacity(2);
     if let Some(key) = api_key {
         subjects.push((format!("user:{}", key.user_id), user_tier, true));
@@ -1073,8 +1108,6 @@ pub async fn evaluate_shadow_decision_with_config(
             };
             subjects.push((ip_subject.clone(), ip_tier, false));
         }
-    } else {
-        subjects.push((ip_subject.clone(), TrustTier::Probation, false));
     }
 
     let mut tripped: Option<(&'static str, serde_json::Value, bool)> = None;
@@ -1379,6 +1412,138 @@ pub async fn evaluate_shadow_decision_with_config(
         api_key_id,
         whitelisted: false,
     }
+}
+
+/// Website visitors (no API key) only feed `web:{ip_hash}` counters, kept apart from the
+/// API-key `ip:` counters. Passing a threshold sends an "observe" alert at most once per rule
+/// and day. This never shadows the request, never taints the IP and never writes to the
+/// database, so a real person can never get decoy data, however much they browse.
+#[allow(clippy::too_many_arguments)]
+async fn observe_unkeyed_request(
+    state: &AppState,
+    config: &ShadowConfig,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    query: &str,
+    client_ip: &str,
+    seed_key: String,
+    now: DateTime<Utc>,
+) -> ShadowDecision {
+    let decision = ShadowDecision {
+        active: false,
+        seed_key,
+        reason: None,
+        api_key_id: None,
+        whitelisted: false,
+    };
+
+    if !config.web_alerts_enabled || config.alert_webhook_url.is_none() {
+        return decision;
+    }
+    let telemetry = extract_request_telemetry_at(method, path, query, now);
+    if !telemetry.is_scrape_surface {
+        return decision;
+    }
+
+    let redis = state.redis_store.as_ref();
+    let subject = format!("web:{}", hash_client_ip(client_ip));
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let week_str = now.format("%G-%V").to_string();
+
+    // (rule, metric name, count, alert threshold)
+    let mut readings: Vec<(&'static str, &'static str, u64, u64)> = Vec::with_capacity(3);
+
+    let req_key = shadow_redis_key(redis, "shadow:req24h", &format!("{subject}:{date_str}"));
+    readings.push((
+        "web_daily_volume_alert",
+        "req_24h",
+        incr_counter(redis, &req_key, 36 * 3600).await,
+        config.web_daily_request_alert,
+    ));
+
+    if let Some(arch_elem) = telemetry
+        .archive_element
+        .as_deref()
+        .filter(|_| telemetry.is_archive)
+    {
+        let arch_key = shadow_redis_key(redis, "shadow:arch", &format!("{subject}:{date_str}"));
+        readings.push((
+            "web_archive_sweep_alert",
+            "archive_24h",
+            pfadd_and_count(redis, &arch_key, arch_elem, 48 * 3600).await,
+            config.web_archive_24h_alert,
+        ));
+    }
+
+    match telemetry.route {
+        ScrapeRoute::CircleDetail => {
+            if let Some(circle_id) = telemetry.circle_id.as_deref() {
+                let key =
+                    shadow_redis_key(redis, "shadow:clubs7d", &format!("{subject}:{week_str}"));
+                readings.push((
+                    "web_clubs_7d_alert",
+                    "clubs_7d",
+                    pfadd_and_count(redis, &key, circle_id, 10 * 86_400).await,
+                    config.web_distinct_circles_7d_alert,
+                ));
+            }
+        }
+        ScrapeRoute::Search => {
+            let key = shadow_redis_key(redis, "shadow:search24h", &format!("{subject}:{date_str}"));
+            readings.push((
+                "web_search_24h_alert",
+                "search_24h",
+                incr_counter(redis, &key, 36 * 3600).await,
+                config.web_search_24h_alert,
+            ));
+        }
+        ScrapeRoute::UserProfile => {
+            if let Some(account_id) = telemetry.profile_account_id.as_deref() {
+                let key = shadow_redis_key(
+                    redis,
+                    "shadow:profiles24h",
+                    &format!("{subject}:{date_str}"),
+                );
+                readings.push((
+                    "web_profiles_24h_alert",
+                    "profiles_24h",
+                    pfadd_and_count(redis, &key, account_id, 36 * 3600).await,
+                    config.web_distinct_profiles_24h_alert,
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    for (rule, metric, count, alert_at) in readings {
+        if count > alert_at {
+            maybe_send_alert(AlertContext {
+                config,
+                redis,
+                subject: &subject,
+                rule,
+                action: "observe",
+                date_str: &date_str,
+                api_key: None,
+                client_ip,
+                user_agent,
+                path,
+                metrics: json!({
+                    "credential": "website",
+                    metric: count,
+                    "alert_threshold": alert_at,
+                }),
+            })
+            .await;
+        }
+    }
+
+    decision
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1705,6 +1870,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn website_visitors_without_api_key_are_never_shadowed() {
+        // No clearing of the shared local stores: other tests run in parallel, and the IPs
+        // used here are not used by any other test.
+        let state = lazy_state();
+        let mut config = ShadowConfig::default();
+        config.allowed_keys_file = PathBuf::from("nonexistent-allow-list-path-web-test");
+        config.blocked_networks_file = None;
+        // Every explicit trigger matches and every behavioral threshold is tiny.
+        config.header_secret = Some("secret-token".into());
+        config.blocked_networks = vec!["203.0.113.0/24".into()];
+        config.daily_request_alert = 1;
+        config.daily_request_threshold = 1;
+        config.archive_probation_alert = 1;
+        config.archive_probation_threshold = 1;
+        config.archive_alert = 1;
+        config.archive_threshold = 1;
+        config.distinct_circles_7d_alert = 1;
+        config.distinct_circles_7d_threshold = 1;
+        config.search_24h_alert = 1;
+        config.search_24h_threshold = 1;
+        config.distinct_profiles_24h_alert = 1;
+        config.distinct_profiles_24h_threshold = 1;
+        config.web_daily_request_alert = 1;
+        config.web_archive_24h_alert = 1;
+        // Lets the observation counters run; the alert POST to a closed port just fails.
+        config.alert_webhook_url = Some("http://127.0.0.1:1/shadow-web-test".into());
+
+        // A scraper's API key already tainted this IP.
+        let ip = "203.0.113.51";
+        api_key::mark_ip_shadowed_local(ip);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("User-Agent", HeaderValue::from_static("Atlas/1.0"));
+        headers.insert("X-Uma-Shadow", HeaderValue::from_static("secret-token"));
+
+        let now = DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        for (path, query) in [
+            ("/api/v4/circles", "circle_id=1&year=2025&month=1"),
+            ("/api/v4/circles", "circle_id=2&year=2025&month=2"),
+            ("/api/v4/circles", "circle_id=3"),
+            ("/api/v4/circles/list", "page=4&year=2025&month=3"),
+            ("/api/v4/rankings/monthly", "page=1&year=2025&month=3"),
+            ("/api/v3/search", "page=0"),
+            ("/api/v4/user/profile/123456789", ""),
+            ("/api/v4/user/profile/987654321", ""),
+        ] {
+            for _ in 0..3 {
+                let d = evaluate_shadow_decision_with_config(
+                    &state,
+                    &config,
+                    &headers,
+                    &Method::GET,
+                    path,
+                    query,
+                    ip,
+                    None,
+                    None,
+                    now,
+                )
+                .await;
+                assert!(
+                    !d.active,
+                    "{path}?{query} must not shadow a website visitor"
+                );
+                assert!(d.reason.is_none(), "{path}?{query} reported {:?}", d.reason);
+                assert!(d.api_key_id.is_none());
+            }
+        }
+
+        // An unresolved raw key (e.g. the bypass path failed to look it up) is treated the same.
+        let d = evaluate_shadow_decision_with_config(
+            &state,
+            &config,
+            &headers,
+            &Method::GET,
+            "/api/v4/circles",
+            "circle_id=9&year=2025&month=1",
+            ip,
+            Some("uma_k_unresolved_key_00000000000"),
+            None,
+            now,
+        )
+        .await;
+        assert!(!d.active);
+        assert!(d.reason.is_none());
+
+        // Website browsing must not fill the API-key ip: counters for that IP.
+        let api_ip = "198.51.100.200";
+        for i in 0..50 {
+            evaluate_shadow_decision_with_config(
+                &state,
+                &config,
+                &HeaderMap::new(),
+                &Method::GET,
+                "/api/v4/rankings/alltime",
+                &format!("page={i}"),
+                api_ip,
+                None,
+                None,
+                now,
+            )
+            .await;
+        }
+        let ip_req_key = shadow_redis_key(
+            None,
+            "shadow:req24h",
+            &format!("ip:{}:{}", hash_client_ip(api_ip), now.format("%Y-%m-%d")),
+        );
+        assert!(local_counters().get(&ip_req_key).is_none());
+        let web_req_key = shadow_redis_key(
+            None,
+            "shadow:req24h",
+            &format!("web:{}:{}", hash_client_ip(api_ip), now.format("%Y-%m-%d")),
+        );
+        assert_eq!(local_counters().get(&web_req_key).map(|e| e.0), Some(50));
+    }
+
+    #[tokio::test]
     async fn behavioral_gates_respect_trust_tiers_baseline_spike_and_dry_run() {
         clear_local_shadow_stores();
         api_key::clear_shadowed_ip_cache();
@@ -1813,6 +2099,7 @@ mod tests {
         dry_cfg.dry_run = true;
         let mut ua_headers = HeaderMap::new();
         ua_headers.insert("User-Agent", HeaderValue::from_static("Atlas/1.0"));
+        let dry_key = key_with(60, 30, 0, false);
         let dry_decision = evaluate_shadow_decision_with_config(
             &state,
             &dry_cfg,
@@ -1821,8 +2108,8 @@ mod tests {
             "/api/v4/circles",
             "circle_id=1",
             "203.0.113.99",
-            None,
-            None,
+            Some("uma_k_dry_run_key_000000000000000"),
+            Some(&dry_key),
             now,
         )
         .await;
