@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS companion_sync_prefs (
     sync_training_runs BOOLEAN NOT NULL DEFAULT TRUE,
     sync_replays BOOLEAN NOT NULL DEFAULT TRUE,
     sync_profile_live BOOLEAN NOT NULL DEFAULT TRUE,
+    sync_loh_results BOOLEAN NOT NULL DEFAULT TRUE,
+    sync_events BOOLEAN NOT NULL DEFAULT TRUE,
     allow_anon_aggregates BOOLEAN NOT NULL DEFAULT TRUE,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -165,3 +167,151 @@ CREATE TABLE IF NOT EXISTS automation_attestations (
     policy_version VARCHAR(32) NOT NULL,
     accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- League of Heroes (LoH) season & past results per trainer
+CREATE TABLE IF NOT EXISTS trainer_loh_results (
+    account_id VARCHAR(255) NOT NULL,
+    heroes_id INT NOT NULL,
+    region VARCHAR(16) NOT NULL DEFAULT 'global',
+    stage SMALLINT,
+    stage_step SMALLINT,
+    league_rank INT,
+    league_score INT NOT NULL DEFAULT 0,
+    ranking INT,
+    perfect_league_score INT,
+    is_finalist BOOLEAN NOT NULL DEFAULT FALSE,
+    hero_gauge INT,
+    hero_skill_id INT,
+    honor_chara_id INT,
+    team_name VARCHAR(255),
+    own_team_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    final_info_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_id, heroes_id)
+);
+
+-- League of Heroes per-character placement & race history
+CREATE TABLE IF NOT EXISTS trainer_loh_chara_stats (
+    account_id VARCHAR(255) NOT NULL,
+    heroes_id INT NOT NULL,
+    trained_chara_id BIGINT NOT NULL,
+    card_id INT,
+    running_style SMALLINT,
+    rank_count_1 INT NOT NULL DEFAULT 0,
+    rank_count_2 INT NOT NULL DEFAULT 0,
+    rank_count_3 INT NOT NULL DEFAULT 0,
+    rank_count_unplaced INT NOT NULL DEFAULT 0,
+    race_history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    trained_chara_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_id, heroes_id, trained_chara_id)
+);
+
+-- Crowdsourced League of Heroes cutoff borders (hourly buckets)
+CREATE TABLE IF NOT EXISTS loh_ranking_borders (
+    region VARCHAR(16) NOT NULL DEFAULT 'global',
+    heroes_id INT NOT NULL,
+    ranking_range_id INT NOT NULL,
+    observed_bucket TIMESTAMPTZ NOT NULL,
+    league_score INT NOT NULL,
+    sample_count INT NOT NULL DEFAULT 1,
+    observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (region, heroes_id, ranking_range_id, observed_bucket)
+);
+
+-- Crowdsourced League of Heroes Top-96 / leaderboard entries
+CREATE TABLE IF NOT EXISTS loh_ranking_entries (
+    region VARCHAR(16) NOT NULL DEFAULT 'global',
+    heroes_id INT NOT NULL,
+    viewer_id BIGINT NOT NULL,
+    snapshot_id BIGINT NOT NULL DEFAULT 0,
+    rank INT NOT NULL,
+    league_score INT NOT NULL,
+    team_name VARCHAR(255),
+    leader_chara_id INT,
+    leader_chara_dress_id INT,
+    team_member_array JSONB NOT NULL DEFAULT '[]'::jsonb,
+    honor_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    inspected_charas_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (region, heroes_id, viewer_id, snapshot_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_loh_ranking_entries_rank
+    ON loh_ranking_entries (region, heroes_id, rank ASC);
+
+-- Crowdsourced Team Trials (Team Stadium) cutoffs & active player volume estimates
+CREATE TABLE IF NOT EXISTS tt_cutoff_snapshots (
+    region VARCHAR(16) NOT NULL DEFAULT 'global',
+    term_id INT NOT NULL,
+    team_class SMALLINT NOT NULL CHECK (team_class BETWEEN 1 AND 6),
+    observed_bucket TIMESTAMPTZ NOT NULL,
+    promotion_rank INT NOT NULL DEFAULT 0,
+    keep_rank INT NOT NULL DEFAULT 0,
+    demotion_rank INT NOT NULL DEFAULT 0,
+    promotion_point INT NOT NULL DEFAULT 0,
+    keep_point INT NOT NULL DEFAULT 0,
+    demotion_point INT NOT NULL DEFAULT 0,
+    max_observed_rank INT NOT NULL DEFAULT 0,
+    estimated_class_players BIGINT,
+    sample_count INT NOT NULL DEFAULT 1,
+    observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (region, term_id, team_class, observed_bucket)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tt_cutoff_snapshots_term
+    ON tt_cutoff_snapshots (region, term_id DESC, team_class ASC, observed_bucket DESC);
+
+-- Deepened Champions Meeting per-character statistics
+CREATE TABLE IF NOT EXISTS trainer_cm_chara_stats (
+    account_id VARCHAR(255) NOT NULL,
+    cm_id INT NOT NULL,
+    trained_chara_id BIGINT NOT NULL,
+    card_id INT,
+    race_count INT NOT NULL DEFAULT 0,
+    win_count INT NOT NULL DEFAULT 0,
+    second_count INT NOT NULL DEFAULT 0,
+    third_count INT NOT NULL DEFAULT 0,
+    history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_id, cm_id, trained_chara_id)
+);
+
+-- Extensible multi-event storage (Training Challenge, Team Building, Masters Challenge, Racing Carnival, Story, Raid, Factor, Legend)
+CREATE TABLE IF NOT EXISTS trainer_event_records (
+    account_id VARCHAR(255) NOT NULL,
+    event_type VARCHAR(32) NOT NULL CHECK (event_type IN (
+        'training_challenge',
+        'team_building',
+        'ultimate_race',
+        'challenge_match',
+        'story_event',
+        'collect_raid',
+        'factor_research',
+        'legend_race'
+    )),
+    event_id INT NOT NULL,
+    score BIGINT,
+    rank INT,
+    win_count INT,
+    clear_count INT,
+    details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_id, event_type, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS event_ranking_snapshots (
+    region VARCHAR(16) NOT NULL DEFAULT 'global',
+    event_type VARCHAR(32) NOT NULL,
+    event_id INT NOT NULL,
+    board_key VARCHAR(64) NOT NULL DEFAULT 'overall',
+    viewer_id BIGINT NOT NULL,
+    rank INT NOT NULL,
+    score BIGINT NOT NULL DEFAULT 0,
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (region, event_type, event_id, board_key, viewer_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_ranking_snapshots_rank
+    ON event_ranking_snapshots (region, event_type, event_id, board_key, rank ASC);

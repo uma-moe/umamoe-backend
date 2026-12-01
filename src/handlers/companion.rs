@@ -6,7 +6,7 @@ use axum::{
 use chrono::Utc;
 use rand::{distributions::Alphanumeric, Rng};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -15,12 +15,16 @@ use crate::{
     middleware::auth::AuthenticatedUser,
     models::companion::{
         AchievementEntry, AnalyticsRollupEntry, AnalyticsRollupRow, AnalyticsSummaryResponse,
-        AutomationAttestationStatus, CmResultEntry, CompanionDeleteSummary, CompanionExportBundle,
-        CompanionR2Manifest, CompanionSyncPrefs, GachaListQuery, GachaListResponse, GachaPullEntry,
-        GachaSummary, IncludeLogQuery, IncludePayloadQuery, PublicReplayShareResponse,
+        AutomationAttestationStatus, CmCharaStatEntry, CmResultEntry, CompanionDeleteSummary,
+        CompanionExportBundle, CompanionR2Manifest, CompanionSyncPrefs, EventListQuery,
+        EventRankingEntry, EventRankingQuery, GachaListQuery, GachaListResponse, GachaPullEntry,
+        GachaSummary, IncludeLogQuery, IncludePayloadQuery, LohAccountResponse, LohBorderPoint,
+        LohCharaStatEntry, LohRankingEntry, LohResultEntry, PublicReplayShareResponse,
         PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
-        RecordAutomationAttestationRequest, ReplayListQuery, ReplayShareResponse, RunListQuery,
-        RunShareResponse, SupportRosterEntry, TrainingRunDetailResponse, TrainingRunRow,
+        RecordAutomationAttestationRequest, RegionQuery, ReplayListQuery, ReplayShareResponse,
+        RunListQuery, RunShareResponse, SupportRosterEntry, TrainerEventRecord,
+        TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary, TtCutoffRow,
+        TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse, TtVolumeTermSummary,
         UpdateCompanionSyncPrefsRequest, UpdateReplayShareRequest, UpdateRunShareRequest,
     },
     models::profile::ProfileVisibility,
@@ -33,7 +37,18 @@ pub fn public_router() -> Router<AppState> {
         .route("/shares/runs/:share_id", get(get_public_run_share))
         .route("/shares/replays/:share_id", get(get_public_replay_share))
         .route("/cm/:account_id", get(get_cm_results))
+        .route("/cm/:account_id/chara-stats", get(get_cm_chara_stats))
         .route("/achievements/:account_id", get(get_achievements))
+        .route("/loh/:account_id", get(get_loh_results))
+        .route("/loh/borders/:heroes_id", get(get_loh_borders))
+        .route("/loh/rankings/:heroes_id", get(get_loh_rankings))
+        .route("/tt/cutoffs", get(get_tt_cutoffs))
+        .route("/tt/volume", get(get_tt_volume))
+        .route("/events/:account_id", get(get_events))
+        .route(
+            "/events/rankings/:event_type/:event_id",
+            get(get_event_rankings),
+        )
 }
 
 pub fn protected_router() -> Router<AppState> {
@@ -242,6 +257,311 @@ async fn get_achievements(
     Ok(Json(rows))
 }
 
+async fn get_cm_chara_stats(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    auth_user: Option<AuthenticatedUser>,
+) -> Result<Json<Vec<CmCharaStatEntry>>, AppError> {
+    enforce_section_visibility(&state, auth_user.as_ref(), &account_id, "cm_results").await?;
+
+    let rows = sqlx::query_as::<_, CmCharaStatEntry>(
+        r#"
+        SELECT account_id, cm_id, trained_chara_id, card_id,
+               race_count, win_count, second_count, third_count, history_json, updated_at
+        FROM trainer_cm_chara_stats
+        WHERE account_id = $1
+        ORDER BY cm_id DESC, win_count DESC, trained_chara_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn get_loh_results(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    auth_user: Option<AuthenticatedUser>,
+) -> Result<Json<LohAccountResponse>, AppError> {
+    enforce_section_visibility(&state, auth_user.as_ref(), &account_id, "loh_results").await?;
+
+    let results = sqlx::query_as::<_, LohResultEntry>(
+        r#"
+        SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
+               league_score, ranking, perfect_league_score, is_finalist,
+               hero_gauge, hero_skill_id, honor_chara_id, team_name,
+               own_team_json, final_info_json, updated_at
+        FROM trainer_loh_results
+        WHERE account_id = $1
+        ORDER BY heroes_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let chara_stats = sqlx::query_as::<_, LohCharaStatEntry>(
+        r#"
+        SELECT account_id, heroes_id, trained_chara_id, card_id, running_style,
+               rank_count_1, rank_count_2, rank_count_3, rank_count_unplaced,
+               race_history_json, trained_chara_json, updated_at
+        FROM trainer_loh_chara_stats
+        WHERE account_id = $1
+        ORDER BY heroes_id DESC, rank_count_1 DESC, trained_chara_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(LohAccountResponse {
+        results,
+        chara_stats,
+    }))
+}
+
+async fn get_loh_borders(
+    State(state): State<AppState>,
+    Path(heroes_id): Path<i32>,
+    Query(query): Query<RegionQuery>,
+) -> Result<Json<Vec<LohBorderPoint>>, AppError> {
+    let region = normalize_region(query.region.as_deref())?;
+    let rows = sqlx::query_as::<_, LohBorderPoint>(
+        r#"
+        SELECT region, heroes_id, ranking_range_id, observed_bucket,
+               league_score, sample_count, observed_at
+        FROM loh_ranking_borders
+        WHERE region = $1 AND heroes_id = $2
+        ORDER BY observed_bucket ASC, ranking_range_id ASC
+        "#,
+    )
+    .bind(&region)
+    .bind(heroes_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn get_loh_rankings(
+    State(state): State<AppState>,
+    Path(heroes_id): Path<i32>,
+    Query(query): Query<RegionQuery>,
+) -> Result<Json<Vec<LohRankingEntry>>, AppError> {
+    let region = normalize_region(query.region.as_deref())?;
+    let limit = query.limit.unwrap_or(96).clamp(1, 500);
+    let rows = sqlx::query_as::<_, LohRankingEntry>(
+        r#"
+        SELECT region, heroes_id, viewer_id, snapshot_id, rank, league_score,
+               team_name, leader_chara_id, leader_chara_dress_id,
+               team_member_array, honor_data, inspected_charas_json, observed_at
+        FROM loh_ranking_entries
+        WHERE region = $1 AND heroes_id = $2
+        ORDER BY rank ASC, league_score DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(&region)
+    .bind(heroes_id)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn get_tt_cutoffs(
+    State(state): State<AppState>,
+    Query(query): Query<TtCutoffsQuery>,
+) -> Result<Json<TtCutoffsResponse>, AppError> {
+    let region = normalize_region(query.region.as_deref())?;
+    let resolved_term_id = match query.term_id {
+        Some(tid) => Some(tid),
+        None => sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT MAX(term_id) FROM tt_cutoff_snapshots WHERE region = $1",
+        )
+        .bind(&region)
+        .fetch_one(&state.db)
+        .await?,
+    };
+
+    let Some(term_id) = resolved_term_id else {
+        return Ok(Json(TtCutoffsResponse {
+            region,
+            term_id: None,
+            estimated_total_players: None,
+            classes: vec![],
+            history: vec![],
+        }));
+    };
+
+    let history = sqlx::query_as::<_, TtCutoffRow>(
+        r#"
+        SELECT region, term_id, team_class, observed_bucket,
+               promotion_rank, keep_rank, demotion_rank,
+               promotion_point, keep_point, demotion_point,
+               max_observed_rank, estimated_class_players, sample_count, observed_at
+        FROM tt_cutoff_snapshots
+        WHERE region = $1 AND term_id = $2
+        ORDER BY observed_bucket ASC, team_class ASC
+        "#,
+    )
+    .bind(&region)
+    .bind(term_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let latest_classes = sqlx::query_as::<_, TtCutoffRow>(
+        r#"
+        SELECT DISTINCT ON (team_class)
+               region, term_id, team_class, observed_bucket,
+               promotion_rank, keep_rank, demotion_rank,
+               promotion_point, keep_point, demotion_point,
+               max_observed_rank, estimated_class_players, sample_count, observed_at
+        FROM tt_cutoff_snapshots
+        WHERE region = $1 AND term_id = $2
+        ORDER BY team_class ASC, observed_bucket DESC
+        "#,
+    )
+    .bind(&region)
+    .bind(term_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let classes: Vec<TtClassCutoffSummary> = latest_classes
+        .into_iter()
+        .map(summary_from_tt_row)
+        .collect();
+    let estimated_total_players = sum_class_player_estimates(&classes);
+
+    Ok(Json(TtCutoffsResponse {
+        region,
+        term_id: Some(term_id),
+        estimated_total_players,
+        classes,
+        history,
+    }))
+}
+
+async fn get_tt_volume(
+    State(state): State<AppState>,
+    Query(query): Query<TtVolumeQuery>,
+) -> Result<Json<TtVolumeResponse>, AppError> {
+    let region = normalize_region(query.region.as_deref())?;
+    let limit = query.limit.unwrap_or(26).clamp(1, 104);
+
+    let rows = sqlx::query_as::<_, TtCutoffRow>(
+        r#"
+        WITH recent_terms AS (
+            SELECT DISTINCT term_id
+            FROM tt_cutoff_snapshots
+            WHERE region = $1
+            ORDER BY term_id DESC
+            LIMIT $2
+        )
+        SELECT DISTINCT ON (t.term_id, t.team_class)
+               t.region, t.term_id, t.team_class, t.observed_bucket,
+               t.promotion_rank, t.keep_rank, t.demotion_rank,
+               t.promotion_point, t.keep_point, t.demotion_point,
+               t.max_observed_rank, t.estimated_class_players, t.sample_count, t.observed_at
+        FROM tt_cutoff_snapshots t
+        INNER JOIN recent_terms rt ON rt.term_id = t.term_id
+        WHERE t.region = $1
+        ORDER BY t.term_id DESC, t.team_class ASC, t.observed_bucket DESC
+        "#,
+    )
+    .bind(&region)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut grouped: BTreeMap<i32, Vec<TtClassCutoffSummary>> = BTreeMap::new();
+    for row in rows {
+        grouped
+            .entry(row.term_id)
+            .or_default()
+            .push(summary_from_tt_row(row));
+    }
+
+    let terms = grouped
+        .into_iter()
+        .rev()
+        .map(|(term_id, classes)| {
+            let estimated_total_players = sum_class_player_estimates(&classes);
+            TtVolumeTermSummary {
+                term_id,
+                estimated_total_players,
+                classes,
+            }
+        })
+        .collect();
+
+    Ok(Json(TtVolumeResponse { region, terms }))
+}
+
+async fn get_events(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<EventListQuery>,
+    auth_user: Option<AuthenticatedUser>,
+) -> Result<Json<Vec<TrainerEventRecord>>, AppError> {
+    enforce_section_visibility(&state, auth_user.as_ref(), &account_id, "events").await?;
+
+    let rows = sqlx::query_as::<_, TrainerEventRecord>(
+        r#"
+        SELECT account_id, event_type, event_id, score, rank,
+               win_count, clear_count, details_json, updated_at
+        FROM trainer_event_records
+        WHERE account_id = $1
+          AND ($2::text IS NULL OR event_type = $2)
+        ORDER BY updated_at DESC, event_type ASC, event_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .bind(query.event_type)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn get_event_rankings(
+    State(state): State<AppState>,
+    Path((event_type, event_id)): Path<(String, i32)>,
+    Query(query): Query<EventRankingQuery>,
+) -> Result<Json<Vec<EventRankingEntry>>, AppError> {
+    let region = normalize_region(query.region.as_deref())?;
+    let board_key = query
+        .board_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("overall");
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+
+    let rows = sqlx::query_as::<_, EventRankingEntry>(
+        r#"
+        SELECT region, event_type, event_id, board_key, viewer_id,
+               rank, score, payload_json, observed_at
+        FROM event_ranking_snapshots
+        WHERE region = $1 AND event_type = $2 AND event_id = $3 AND board_key = $4
+        ORDER BY rank ASC, score DESC
+        LIMIT $5
+        "#,
+    )
+    .bind(&region)
+    .bind(&event_type)
+    .bind(event_id)
+    .bind(board_key)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
 // ── Authenticated Owner Endpoints ────────────────────────────────────────────
 
 async fn get_sync_prefs(
@@ -266,8 +586,8 @@ async fn update_sync_prefs(
         INSERT INTO companion_sync_prefs (
             account_id, sync_support_roster, sync_cm_results, sync_achievements,
             sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-            allow_anon_aggregates, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+            sync_loh_results, sync_events, allow_anon_aggregates, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
         ON CONFLICT (account_id) DO UPDATE SET
             sync_support_roster = EXCLUDED.sync_support_roster,
             sync_cm_results = EXCLUDED.sync_cm_results,
@@ -276,11 +596,13 @@ async fn update_sync_prefs(
             sync_training_runs = EXCLUDED.sync_training_runs,
             sync_replays = EXCLUDED.sync_replays,
             sync_profile_live = EXCLUDED.sync_profile_live,
+            sync_loh_results = EXCLUDED.sync_loh_results,
+            sync_events = EXCLUDED.sync_events,
             allow_anon_aggregates = EXCLUDED.allow_anon_aggregates,
             updated_at = NOW()
         RETURNING account_id, sync_support_roster, sync_cm_results, sync_achievements,
                   sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-                  allow_anon_aggregates, updated_at
+                  sync_loh_results, sync_events, allow_anon_aggregates, updated_at
         "#,
     )
     .bind(&account_id)
@@ -291,6 +613,8 @@ async fn update_sync_prefs(
     .bind(body.sync_training_runs)
     .bind(body.sync_replays)
     .bind(body.sync_profile_live)
+    .bind(body.sync_loh_results)
+    .bind(body.sync_events)
     .bind(body.allow_anon_aggregates)
     .fetch_one(&state.db)
     .await?;
@@ -1048,6 +1372,61 @@ async fn export_companion_data(
     .fetch_all(&state.db)
     .await?;
 
+    let loh_results = sqlx::query_as::<_, LohResultEntry>(
+        r#"
+        SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
+               league_score, ranking, perfect_league_score, is_finalist,
+               hero_gauge, hero_skill_id, honor_chara_id, team_name,
+               own_team_json, final_info_json, updated_at
+        FROM trainer_loh_results
+        WHERE account_id = $1
+        ORDER BY heroes_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let loh_chara_stats = sqlx::query_as::<_, LohCharaStatEntry>(
+        r#"
+        SELECT account_id, heroes_id, trained_chara_id, card_id, running_style,
+               rank_count_1, rank_count_2, rank_count_3, rank_count_unplaced,
+               race_history_json, trained_chara_json, updated_at
+        FROM trainer_loh_chara_stats
+        WHERE account_id = $1
+        ORDER BY heroes_id DESC, trained_chara_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let cm_chara_stats = sqlx::query_as::<_, CmCharaStatEntry>(
+        r#"
+        SELECT account_id, cm_id, trained_chara_id, card_id,
+               race_count, win_count, second_count, third_count, history_json, updated_at
+        FROM trainer_cm_chara_stats
+        WHERE account_id = $1
+        ORDER BY cm_id DESC, trained_chara_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let event_records = sqlx::query_as::<_, TrainerEventRecord>(
+        r#"
+        SELECT account_id, event_type, event_id, score, rank,
+               win_count, clear_count, details_json, updated_at
+        FROM trainer_event_records
+        WHERE account_id = $1
+        ORDER BY event_type ASC, event_id DESC
+        "#,
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
     let automation_attested = if let Ok(pepper) = attestation_pepper() {
         let hash = compute_account_hash(&pepper, &account_id);
         sqlx::query_scalar::<_, bool>(
@@ -1089,6 +1468,10 @@ async fn export_companion_data(
         training_runs,
         race_replays,
         analytics_rollup,
+        loh_results,
+        loh_chara_stats,
+        cm_chara_stats,
+        event_records,
         automation_attested,
         r2_objects: CompanionR2Manifest {
             runs_prefix: format!("u/{account_id}/"),
@@ -1128,11 +1511,15 @@ async fn delete_companion_data(
         "DELETE FROM companion_sync_prefs WHERE account_id = $1",
         "DELETE FROM trainer_support_roster WHERE account_id = $1",
         "DELETE FROM trainer_cm_results WHERE account_id = $1",
+        "DELETE FROM trainer_cm_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_achievements WHERE account_id = $1",
         "DELETE FROM trainer_gacha_pulls WHERE account_id = $1",
         "DELETE FROM training_runs WHERE account_id = $1",
         "DELETE FROM race_replays WHERE account_id = $1",
         "DELETE FROM trainer_run_analytics_rollup WHERE account_id = $1",
+        "DELETE FROM trainer_loh_results WHERE account_id = $1",
+        "DELETE FROM trainer_loh_chara_stats WHERE account_id = $1",
+        "DELETE FROM trainer_event_records WHERE account_id = $1",
     ] {
         let res = sqlx::query(sql).bind(&account_id).execute(&mut *tx).await?;
         deleted_postgres_rows += res.rows_affected();
@@ -1266,7 +1653,7 @@ async fn fetch_sync_prefs_or_default(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -1276,6 +1663,104 @@ async fn fetch_sync_prefs_or_default(
     .await?;
 
     Ok(row.unwrap_or_else(|| CompanionSyncPrefs::default_for(account_id)))
+}
+
+fn normalize_region(raw: Option<&str>) -> Result<String, AppError> {
+    let val = raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "global".to_string());
+    match val.as_str() {
+        "global" | "jp" => Ok(val),
+        _ => Err(AppError::BadRequest("region must be 'global' or 'jp'".into())),
+    }
+}
+
+/// Computes estimated active players in a Team Trials class using the exact
+/// `team_stadium_class` promotion and demotion ratios from `master.mdb` / `jp-master.mdb`.
+#[allow(dead_code)]
+pub fn estimate_tt_class_players(
+    region: &str,
+    team_class: i16,
+    promotion_rank: i32,
+    keep_rank: i32,
+    demotion_rank: i32,
+    observed_rank: Option<i32>,
+) -> Option<i64> {
+    let (up_pct, down_pct) = match (region, team_class) {
+        (_, 1) => (100u32, 0u32),
+        (_, 2) => (90, 0),
+        (_, 3) => (80, 0),
+        (_, 4) => (60, 15),
+        ("jp", 5) => (28, 30),
+        (_, 5) => (30, 30),
+        ("jp", 6) => (0, 57),
+        (_, 6) => (0, 60),
+        _ => return None,
+    };
+
+    let mut estimates = Vec::new();
+    if up_pct > 0 && promotion_rank > 0 {
+        estimates.push(((promotion_rank as f64) / (up_pct as f64 / 100.0)).round() as i64);
+    }
+    if down_pct > 0 && keep_rank > 0 {
+        let keep_pct = 100 - down_pct;
+        if keep_pct > 0 {
+            estimates.push(((keep_rank as f64) / (keep_pct as f64 / 100.0)).round() as i64);
+        }
+    }
+
+    let floor = [
+        observed_rank.unwrap_or(0),
+        promotion_rank,
+        keep_rank,
+        demotion_rank,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0)
+    .max(0) as i64;
+
+    if estimates.is_empty() {
+        (floor > 0).then_some(floor)
+    } else {
+        let avg = (estimates.iter().sum::<i64>() as f64 / estimates.len() as f64).round() as i64;
+        Some(avg.max(floor))
+    }
+}
+
+fn summary_from_tt_row(row: TtCutoffRow) -> TtClassCutoffSummary {
+    let estimated_class_players = row.estimated_class_players.or_else(|| {
+        estimate_tt_class_players(
+            &row.region,
+            row.team_class,
+            row.promotion_rank,
+            row.keep_rank,
+            row.demotion_rank,
+            Some(row.max_observed_rank),
+        )
+    });
+    TtClassCutoffSummary {
+        team_class: row.team_class,
+        promotion_rank: row.promotion_rank,
+        keep_rank: row.keep_rank,
+        demotion_rank: row.demotion_rank,
+        promotion_point: row.promotion_point,
+        keep_point: row.keep_point,
+        demotion_point: row.demotion_point,
+        max_observed_rank: row.max_observed_rank,
+        estimated_class_players,
+        sample_count: row.sample_count,
+        observed_at: row.observed_at,
+    }
+}
+
+fn sum_class_player_estimates(classes: &[TtClassCutoffSummary]) -> Option<i64> {
+    let vals: Vec<i64> = classes
+        .iter()
+        .filter_map(|c| c.estimated_class_players)
+        .collect();
+    (!vals.is_empty()).then(|| vals.into_iter().sum())
 }
 
 async fn fetch_owned_run(
@@ -1606,5 +2091,29 @@ mod tests {
         let extracted = extract_run_from_archive_jsonl(&jsonl, target_id).unwrap();
         assert_eq!(extracted["turns"], serde_json::json!([9, 10]));
         assert!(extract_run_from_archive_jsonl(&jsonl, Uuid::nil()).is_none());
+    }
+
+    #[test]
+    fn tt_player_volume_uses_global_and_jp_class_ratios() {
+        // Class 6 Global: 40% retention -> keep_rank 4000 implies 10000 players
+        assert_eq!(
+            estimate_tt_class_players("global", 6, 0, 4000, 4001, Some(3900)),
+            Some(10_000)
+        );
+        // Class 6 JP: 43% retention -> keep_rank 4300 implies 10000 players
+        assert_eq!(
+            estimate_tt_class_players("jp", 6, 0, 4300, 4301, None),
+            Some(10_000)
+        );
+        // Class 5 Global: avg(3000/0.30, 7000/0.70) = 10000
+        assert_eq!(
+            estimate_tt_class_players("global", 5, 3000, 7000, 7001, None),
+            Some(10_000)
+        );
+        // Floors estimate by observed rank when observed rank exceeds ratio estimate
+        assert_eq!(
+            estimate_tt_class_players("global", 6, 0, 100, 101, Some(900)),
+            Some(900)
+        );
     }
 }

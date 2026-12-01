@@ -11,7 +11,9 @@ use crate::borrow_key;
 use crate::club_rank::{monthly_club_rank_joins, monthly_club_rank_selects};
 use crate::errors::AppError;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::models::companion::{AchievementEntry, CmResultEntry, ProfileCompanionSummary};
+use crate::models::companion::{
+    AchievementEntry, CmResultEntry, LohResultEntry, ProfileCompanionSummary,
+};
 use crate::models::profile::{
     BorrowStats, CircleHistoryEntry, CircleInfo, FanHistory, ProfileResponse, ProfileVisibility,
     TeamStadiumMember, TrainerInfo, VeteranCharacter,
@@ -420,6 +422,27 @@ pub async fn get_profile(
         summary
     };
 
+    let loh_results = if !is_owner && hidden.iter().any(|s| s == "loh_results") {
+        None
+    } else {
+        let rows = sqlx::query_as::<_, LohResultEntry>(
+            r#"
+            SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
+                   league_score, ranking, perfect_league_score, is_finalist,
+                   hero_gauge, hero_skill_id, honor_chara_id, team_name,
+                   own_team_json, final_info_json, updated_at
+            FROM trainer_loh_results
+            WHERE account_id = $1
+            ORDER BY heroes_id DESC
+            LIMIT 25
+            "#,
+        )
+        .bind(&account_id)
+        .fetch_all(&state.db)
+        .await?;
+        (!rows.is_empty()).then_some(rows)
+    };
+
     let mut response = ProfileResponse {
         trainer,
         circle,
@@ -437,6 +460,7 @@ pub async fn get_profile(
         cm_results,
         achievements,
         companion_summary,
+        loh_results,
     };
 
     if let Some(axum::Extension(decision)) = shadow.as_ref() {

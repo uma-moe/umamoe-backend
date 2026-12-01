@@ -13,6 +13,8 @@ pub struct CompanionSyncPrefs {
     pub sync_training_runs: bool,
     pub sync_replays: bool,
     pub sync_profile_live: bool,
+    pub sync_loh_results: bool,
+    pub sync_events: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -28,10 +30,16 @@ impl CompanionSyncPrefs {
             sync_training_runs: true,
             sync_replays: true,
             sync_profile_live: true,
+            sync_loh_results: true,
+            sync_events: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +51,10 @@ pub struct UpdateCompanionSyncPrefsRequest {
     pub sync_training_runs: bool,
     pub sync_replays: bool,
     pub sync_profile_live: bool,
+    #[serde(default = "default_true")]
+    pub sync_loh_results: bool,
+    #[serde(default = "default_true")]
+    pub sync_events: bool,
     pub allow_anon_aggregates: bool,
 }
 
@@ -358,6 +370,10 @@ pub struct CompanionExportBundle {
     pub training_runs: Vec<TrainingRunRow>,
     pub race_replays: Vec<RaceReplayRow>,
     pub analytics_rollup: Vec<AnalyticsRollupRow>,
+    pub loh_results: Vec<LohResultEntry>,
+    pub loh_chara_stats: Vec<LohCharaStatEntry>,
+    pub cm_chara_stats: Vec<CmCharaStatEntry>,
+    pub event_records: Vec<TrainerEventRecord>,
     pub automation_attested: bool,
     pub r2_objects: CompanionR2Manifest,
 }
@@ -377,4 +393,200 @@ pub struct CompanionDeleteSummary {
     pub deleted_postgres_rows: u64,
     pub deleted_r2_objects: usize,
     pub r2_cleanup_performed: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RegionQuery {
+    pub region: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TtCutoffsQuery {
+    pub region: Option<String>,
+    pub term_id: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TtVolumeQuery {
+    pub region: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct EventListQuery {
+    pub event_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct EventRankingQuery {
+    pub region: Option<String>,
+    pub board_key: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct LohResultEntry {
+    pub account_id: String,
+    pub heroes_id: i32,
+    pub region: String,
+    pub stage: Option<i16>,
+    pub stage_step: Option<i16>,
+    pub league_rank: Option<i32>,
+    pub league_score: i32,
+    pub ranking: Option<i32>,
+    pub perfect_league_score: Option<i32>,
+    pub is_finalist: bool,
+    pub hero_gauge: Option<i32>,
+    pub hero_skill_id: Option<i32>,
+    pub honor_chara_id: Option<i32>,
+    pub team_name: Option<String>,
+    pub own_team_json: serde_json::Value,
+    pub final_info_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct LohCharaStatEntry {
+    pub account_id: String,
+    pub heroes_id: i32,
+    pub trained_chara_id: i64,
+    pub card_id: Option<i32>,
+    pub running_style: Option<i16>,
+    pub rank_count_1: i32,
+    pub rank_count_2: i32,
+    pub rank_count_3: i32,
+    pub rank_count_unplaced: i32,
+    pub race_history_json: serde_json::Value,
+    pub trained_chara_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LohAccountResponse {
+    pub results: Vec<LohResultEntry>,
+    pub chara_stats: Vec<LohCharaStatEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct LohBorderPoint {
+    pub region: String,
+    pub heroes_id: i32,
+    pub ranking_range_id: i32,
+    pub observed_bucket: DateTime<Utc>,
+    pub league_score: i32,
+    pub sample_count: i32,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct LohRankingEntry {
+    pub region: String,
+    pub heroes_id: i32,
+    pub viewer_id: i64,
+    pub snapshot_id: i64,
+    pub rank: i32,
+    pub league_score: i32,
+    pub team_name: Option<String>,
+    pub leader_chara_id: Option<i32>,
+    pub leader_chara_dress_id: Option<i32>,
+    pub team_member_array: serde_json::Value,
+    pub honor_data: serde_json::Value,
+    pub inspected_charas_json: serde_json::Value,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct TtCutoffRow {
+    pub region: String,
+    pub term_id: i32,
+    pub team_class: i16,
+    pub observed_bucket: DateTime<Utc>,
+    pub promotion_rank: i32,
+    pub keep_rank: i32,
+    pub demotion_rank: i32,
+    pub promotion_point: i32,
+    pub keep_point: i32,
+    pub demotion_point: i32,
+    pub max_observed_rank: i32,
+    pub estimated_class_players: Option<i64>,
+    pub sample_count: i32,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TtClassCutoffSummary {
+    pub team_class: i16,
+    pub promotion_rank: i32,
+    pub keep_rank: i32,
+    pub demotion_rank: i32,
+    pub promotion_point: i32,
+    pub keep_point: i32,
+    pub demotion_point: i32,
+    pub max_observed_rank: i32,
+    pub estimated_class_players: Option<i64>,
+    pub sample_count: i32,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TtCutoffsResponse {
+    pub region: String,
+    pub term_id: Option<i32>,
+    pub estimated_total_players: Option<i64>,
+    pub classes: Vec<TtClassCutoffSummary>,
+    pub history: Vec<TtCutoffRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TtVolumeTermSummary {
+    pub term_id: i32,
+    pub estimated_total_players: Option<i64>,
+    pub classes: Vec<TtClassCutoffSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TtVolumeResponse {
+    pub region: String,
+    pub terms: Vec<TtVolumeTermSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CmCharaStatEntry {
+    pub account_id: String,
+    pub cm_id: i32,
+    pub trained_chara_id: i64,
+    pub card_id: Option<i32>,
+    pub race_count: i32,
+    pub win_count: i32,
+    pub second_count: i32,
+    pub third_count: i32,
+    pub history_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct TrainerEventRecord {
+    pub account_id: String,
+    pub event_type: String,
+    pub event_id: i32,
+    pub score: Option<i64>,
+    pub rank: Option<i32>,
+    pub win_count: Option<i32>,
+    pub clear_count: Option<i32>,
+    pub details_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct EventRankingEntry {
+    pub region: String,
+    pub event_type: String,
+    pub event_id: i32,
+    pub board_key: String,
+    pub viewer_id: i64,
+    pub rank: i32,
+    pub score: i64,
+    pub payload_json: serde_json::Value,
+    pub observed_at: DateTime<Utc>,
 }
