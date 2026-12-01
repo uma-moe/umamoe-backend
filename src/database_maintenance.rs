@@ -8,6 +8,7 @@ pub(crate) struct RetentionConfig {
     pub(crate) task_attempt_hours: u64,
     pub(crate) client_usage_days: u64,
     pub(crate) shadow_event_days: u64,
+    pub(crate) worker_instance_stale_days: u64,
     pub(crate) batch_size: i64,
     pub(crate) max_batches_per_table: u64,
     pub(crate) batch_delay_ms: u64,
@@ -29,14 +30,15 @@ impl RetentionConfig {
             task_attempt_hours: env_u64("TASK_ATTEMPT_RETENTION_HOURS", 48).clamp(24, 24 * 30),
             client_usage_days: env_u64("API_KEY_CLIENT_USAGE_RETENTION_DAYS", 90).clamp(7, 365),
             shadow_event_days: env_u64("API_KEY_SHADOW_EVENTS_RETENTION_DAYS", 90).clamp(7, 365),
-            // Hard caps keep an old server env file from restoring the original
-            // aggressive 25k x 20 catch-up loop after this safety fix deploys.
-            batch_size: env_u64("DATABASE_RETENTION_BATCH_SIZE", 5_000).clamp(1_000, 5_000) as i64,
-            max_batches_per_table: env_u64("DATABASE_RETENTION_MAX_BATCHES", 2).clamp(1, 2),
-            batch_delay_ms: env_u64("DATABASE_RETENTION_BATCH_DELAY_MILLISECONDS", 2_000)
-                .clamp(250, 30_000),
-            interval_seconds: env_u64("DATABASE_RETENTION_INTERVAL_SECONDS", 15 * 60)
-                .clamp(60, 24 * 60 * 60),
+            worker_instance_stale_days: env_u64("WORKER_INSTANCE_RETENTION_DAYS", 7).clamp(1, 90),
+            // Paced small-batch ceilings that still outpace >1.3M/day task completion.
+            batch_size: env_u64("DATABASE_RETENTION_BATCH_SIZE", 5_000).clamp(1_000, 10_000)
+                as i64,
+            max_batches_per_table: env_u64("DATABASE_RETENTION_MAX_BATCHES", 5).clamp(1, 20),
+            batch_delay_ms: env_u64("DATABASE_RETENTION_BATCH_DELAY_MILLISECONDS", 1_000)
+                .clamp(100, 30_000),
+            interval_seconds: env_u64("DATABASE_RETENTION_INTERVAL_SECONDS", 3 * 60)
+                .clamp(30, 24 * 60 * 60),
             start_delay_seconds: env_u64("DATABASE_RETENTION_START_DELAY_SECONDS", 5 * 60)
                 .clamp(5, 24 * 60 * 60),
             statement_timeout_seconds: env_u64("DATABASE_RETENTION_STATEMENT_TIMEOUT_SECONDS", 30)
@@ -55,6 +57,7 @@ struct RetentionStats {
     expired_shadowed_ips: u64,
     client_usage_rows: u64,
     shadow_events: u64,
+    stale_worker_instances: u64,
     baselines_updated: u64,
 }
 
@@ -66,6 +69,7 @@ impl RetentionStats {
             + self.expired_shadowed_ips
             + self.client_usage_rows
             + self.shadow_events
+            + self.stale_worker_instances
     }
 }
 
@@ -94,7 +98,7 @@ pub(crate) async fn run_retention_task(pool: PgPool) {
     loop {
         match run_retention_cycle(&pool, config).await {
             Ok(stats) if stats.total() > 0 || stats.baselines_updated > 0 => info!(
-                "Database retention deleted {} rows (completed_tasks={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}), updated {} api_key baselines",
+                "Database retention deleted {} rows (completed_tasks={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}, stale_worker_instances={}), updated {} api_key baselines",
                 stats.total(),
                 stats.completed_tasks,
                 stats.failed_tasks,
@@ -102,6 +106,7 @@ pub(crate) async fn run_retention_task(pool: PgPool) {
                 stats.expired_shadowed_ips,
                 stats.client_usage_rows,
                 stats.shadow_events,
+                stats.stale_worker_instances,
                 stats.baselines_updated,
             ),
             Ok(_) => info!("Database retention found no expired rows"),
@@ -137,6 +142,7 @@ async fn run_retention_cycle(
             expired_shadowed_ips: delete_expired_shadowed_ips(&mut conn, config).await?,
             client_usage_rows: delete_old_client_usage(&mut conn, config).await?,
             shadow_events: delete_old_shadow_events(&mut conn, config).await?,
+            stale_worker_instances: delete_stale_worker_instances(&mut conn, config).await?,
             baselines_updated: refresh_api_key_baselines(&mut conn).await?,
         })
     }
@@ -416,6 +422,42 @@ pub(crate) async fn delete_old_shadow_events(
     .await
 }
 
+pub(crate) async fn delete_stale_worker_instances(
+    conn: &mut PoolConnection<Postgres>,
+    config: RetentionConfig,
+) -> Result<u64, sqlx::Error> {
+    if !table_exists(conn, "worker_instances").await? {
+        return Ok(0);
+    }
+
+    let retention_days = config.worker_instance_stale_days as i64;
+    delete_in_batches(conn, config, |conn, batch_size| {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                WITH doomed AS (
+                    SELECT instance_id
+                    FROM worker_instances
+                    WHERE last_heartbeat_at < CURRENT_TIMESTAMP - ($1::bigint * interval '1 day')
+                    ORDER BY last_heartbeat_at, instance_id
+                    LIMIT $2
+                    FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM worker_instances w
+                USING doomed
+                WHERE w.instance_id = doomed.instance_id
+                "#,
+            )
+            .bind(retention_days)
+            .bind(batch_size)
+            .execute(&mut **conn)
+            .await
+            .map(|result| result.rows_affected())
+        })
+    })
+    .await
+}
+
 /// Refresh `api_keys.baseline_daily_requests` from the trailing 14-active-day
 /// median of clean (non-shadow) scrape-surface requests per user, skipping
 /// `CURRENT_DATE` and any day where `shadow_requests > 0` so a spike never
@@ -496,25 +538,21 @@ mod tests {
 
     #[test]
     fn retention_defaults_preserve_the_rolling_day_metric() {
-        let config = RetentionConfig {
-            completed_task_hours: 36,
-            failed_task_days: 14,
-            task_attempt_hours: 48,
-            client_usage_days: 90,
-            shadow_event_days: 90,
-            batch_size: 5_000,
-            max_batches_per_table: 2,
-            batch_delay_ms: 2_000,
-            interval_seconds: 15 * 60,
-            start_delay_seconds: 5 * 60,
-            statement_timeout_seconds: 30,
-            lock_timeout_seconds: 2,
-        };
+        let config = RetentionConfig::from_env();
 
         assert!(config.completed_task_hours >= 24);
-        assert!(config.batch_size <= 5_000);
-        assert!(config.max_batches_per_table <= 2);
+        assert!(config.batch_size <= 10_000);
+        assert!(config.max_batches_per_table <= 20);
         assert_eq!(config.client_usage_days, 90);
         assert_eq!(config.shadow_event_days, 90);
+        assert_eq!(config.worker_instance_stale_days, 7);
+
+        let rows_per_cycle = (config.batch_size as u64) * config.max_batches_per_table;
+        let cycles_per_day = (24 * 60 * 60) / config.interval_seconds;
+        let daily_capacity = rows_per_cycle * cycles_per_day;
+        assert!(
+            daily_capacity >= 1_500_000,
+            "default retention capacity ({daily_capacity}/day) must outpace task churn"
+        );
     }
 }
