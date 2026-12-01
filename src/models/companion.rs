@@ -1,0 +1,380 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CompanionSyncPrefs {
+    pub account_id: String,
+    pub sync_support_roster: bool,
+    pub sync_cm_results: bool,
+    pub sync_achievements: bool,
+    pub sync_gacha_pulls: bool,
+    pub sync_training_runs: bool,
+    pub sync_replays: bool,
+    pub sync_profile_live: bool,
+    pub allow_anon_aggregates: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl CompanionSyncPrefs {
+    pub fn default_for(account_id: &str) -> Self {
+        Self {
+            account_id: account_id.to_string(),
+            sync_support_roster: true,
+            sync_cm_results: true,
+            sync_achievements: true,
+            sync_gacha_pulls: true,
+            sync_training_runs: true,
+            sync_replays: true,
+            sync_profile_live: true,
+            allow_anon_aggregates: true,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateCompanionSyncPrefsRequest {
+    pub sync_support_roster: bool,
+    pub sync_cm_results: bool,
+    pub sync_achievements: bool,
+    pub sync_gacha_pulls: bool,
+    pub sync_training_runs: bool,
+    pub sync_replays: bool,
+    pub sync_profile_live: bool,
+    pub allow_anon_aggregates: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SupportRosterEntry {
+    pub account_id: String,
+    pub support_card_id: i32,
+    pub limit_break: i16,
+    pub level: i16,
+    pub experience: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CmResultEntry {
+    pub account_id: String,
+    pub cm_id: i32,
+    pub round_no: i16,
+    pub league: String,
+    pub group_id: Option<String>,
+    pub wins: i16,
+    pub losses: i16,
+    pub final_rank: Option<i16>,
+    pub team_json: serde_json::Value,
+    pub recorded_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AchievementEntry {
+    pub account_id: String,
+    pub kind: String,
+    pub item_id: i32,
+    pub meta_json: serde_json::Value,
+    pub unlocked_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct GachaPullEntry {
+    pub account_id: String,
+    pub pull_uid: String,
+    pub banner_id: i32,
+    pub gacha_type: String,
+    pub rarity: i16,
+    pub item_id: i32,
+    pub is_pickup: bool,
+    pub is_free: bool,
+    pub pity_count: Option<i32>,
+    pub pulled_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct GachaListQuery {
+    pub banner_id: Option<i32>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GachaSummary {
+    pub total_pulls: i64,
+    pub ssr_or_3star_pulls: i64,
+    pub sr_or_2star_pulls: i64,
+    pub pickup_pulls: i64,
+    pub free_pulls: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GachaListResponse {
+    pub account_id: String,
+    pub summary: GachaSummary,
+    pub pulls: Vec<GachaPullEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct TrainingRunRow {
+    pub run_id: Uuid,
+    pub account_id: String,
+    pub trained_chara_id: Option<i64>,
+    pub card_id: Option<i32>,
+    pub scenario_id: i32,
+    pub run_mode: String,
+    pub has_turn_log: bool,
+    pub r2_key: Option<String>,
+    pub r2_archived_key: Option<String>,
+    pub r2_size_bytes: Option<i64>,
+    pub rank_score: Option<i64>,
+    pub luck_score: Option<f64>,
+    pub final_stats: serde_json::Value,
+    pub deck: serde_json::Value,
+    pub parents: serde_json::Value,
+    pub sparks: serde_json::Value,
+    pub summary_metrics: serde_json::Value,
+    pub share_id: Option<String>,
+    pub visibility: String,
+    pub share_scope: String,
+    pub redact_trainer: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RunListQuery {
+    pub scenario_id: Option<i32>,
+    pub run_mode: Option<String>,
+    pub visibility: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct IncludeLogQuery {
+    pub include_log: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrainingRunDetailResponse {
+    #[serde(flatten)]
+    pub run: TrainingRunRow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_log: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_cdn_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRunShareRequest {
+    pub visibility: String,
+    #[serde(default)]
+    pub share_scope: Option<String>,
+    #[serde(default)]
+    pub redact_trainer: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunShareResponse {
+    pub run_id: Uuid,
+    pub visibility: String,
+    pub share_scope: String,
+    pub redact_trainer: bool,
+    pub share_id: Option<String>,
+    pub share_cdn_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct RaceReplayRow {
+    pub replay_id: Uuid,
+    pub account_id: String,
+    pub race_kind: String,
+    pub race_id: Option<i64>,
+    pub cm_id: Option<i32>,
+    pub r2_key: String,
+    pub r2_size_bytes: Option<i64>,
+    pub summary: serde_json::Value,
+    pub share_id: Option<String>,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub recorded_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ReplayListQuery {
+    pub race_kind: Option<String>,
+    pub cm_id: Option<i32>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct IncludePayloadQuery {
+    pub include_payload: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RaceReplayDetailResponse {
+    #[serde(flatten)]
+    pub replay: RaceReplayRow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_cdn_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateReplayShareRequest {
+    pub visibility: String,
+    #[serde(default)]
+    pub redact_trainer: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplayShareResponse {
+    pub replay_id: Uuid,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub share_id: Option<String>,
+    pub share_cdn_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicRunShareResponse {
+    pub share_id: String,
+    pub run_id: Uuid,
+    pub account_id: Option<String>,
+    pub trained_chara_id: Option<i64>,
+    pub card_id: Option<i32>,
+    pub scenario_id: i32,
+    pub run_mode: String,
+    pub has_turn_log: bool,
+    pub visibility: String,
+    pub share_scope: String,
+    pub redact_trainer: bool,
+    pub rank_score: Option<i64>,
+    pub luck_score: Option<f64>,
+    pub final_stats: serde_json::Value,
+    pub deck: serde_json::Value,
+    pub parents: serde_json::Value,
+    pub sparks: serde_json::Value,
+    pub summary_metrics: serde_json::Value,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub cdn_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_log: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicReplayShareResponse {
+    pub share_id: String,
+    pub replay_id: Uuid,
+    pub account_id: Option<String>,
+    pub race_kind: String,
+    pub race_id: Option<i64>,
+    pub cm_id: Option<i32>,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub summary: serde_json::Value,
+    pub recorded_at: DateTime<Utc>,
+    pub cdn_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AnalyticsRollupRow {
+    pub account_id: String,
+    pub scenario_id: i32,
+    pub run_mode: String,
+    pub run_count: i64,
+    pub best_rank_score: i64,
+    pub rank_score_sum: i64,
+    pub total_sparks_3star: i64,
+    pub luck_score_sum: f64,
+    pub luck_score_count: i64,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AnalyticsRollupEntry {
+    pub scenario_id: i32,
+    pub run_mode: String,
+    pub run_count: i64,
+    pub best_rank_score: i64,
+    pub avg_rank_score: f64,
+    pub total_sparks_3star: i64,
+    pub avg_luck_score: Option<f64>,
+    pub last_run_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AnalyticsSummaryResponse {
+    pub account_id: String,
+    pub manual: Vec<AnalyticsRollupEntry>,
+    pub independent: Vec<AnalyticsRollupEntry>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct ProfileCompanionSummary {
+    pub manual_runs: i64,
+    pub independent_runs: i64,
+    pub best_manual_rank_score: Option<i64>,
+    pub total_sparks_3star: i64,
+    pub last_run_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AutomationAttestationStatus {
+    pub attested: bool,
+    pub policy_version: Option<String>,
+    pub accepted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordAutomationAttestationRequest {
+    pub policy_version: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompanionExportBundle {
+    pub account_id: String,
+    pub exported_at: DateTime<Utc>,
+    pub prefs: CompanionSyncPrefs,
+    pub support_roster: Vec<SupportRosterEntry>,
+    pub cm_results: Vec<CmResultEntry>,
+    pub achievements: Vec<AchievementEntry>,
+    pub gacha_pulls: Vec<GachaPullEntry>,
+    pub training_runs: Vec<TrainingRunRow>,
+    pub race_replays: Vec<RaceReplayRow>,
+    pub analytics_rollup: Vec<AnalyticsRollupRow>,
+    pub automation_attested: bool,
+    pub r2_objects: CompanionR2Manifest,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompanionR2Manifest {
+    pub runs_prefix: String,
+    pub replays_prefix: String,
+    pub raw_run_keys: Vec<String>,
+    pub archived_run_keys: Vec<String>,
+    pub replay_keys: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompanionDeleteSummary {
+    pub account_id: String,
+    pub deleted_postgres_rows: u64,
+    pub deleted_r2_objects: usize,
+    pub r2_cleanup_performed: bool,
+}

@@ -11,6 +11,7 @@ use crate::borrow_key;
 use crate::club_rank::{monthly_club_rank_joins, monthly_club_rank_selects};
 use crate::errors::AppError;
 use crate::middleware::auth::AuthenticatedUser;
+use crate::models::companion::{AchievementEntry, CmResultEntry, ProfileCompanionSummary};
 use crate::models::profile::{
     BorrowStats, CircleHistoryEntry, CircleInfo, FanHistory, ProfileResponse, ProfileVisibility,
     TeamStadiumMember, TrainerInfo, VeteranCharacter,
@@ -360,6 +361,65 @@ pub async fn get_profile(
         veterans
     };
 
+    let cm_results = if !is_owner && hidden.iter().any(|s| s == "cm_results") {
+        None
+    } else {
+        let rows = sqlx::query_as::<_, CmResultEntry>(
+            r#"
+            SELECT account_id, cm_id, round_no, league, group_id,
+                   wins, losses, final_rank, team_json, recorded_at, updated_at
+            FROM trainer_cm_results
+            WHERE account_id = $1
+            ORDER BY cm_id DESC, round_no DESC
+            LIMIT 50
+            "#,
+        )
+        .bind(&account_id)
+        .fetch_all(&state.db)
+        .await?;
+        (!rows.is_empty()).then_some(rows)
+    };
+
+    let achievements = if !is_owner && hidden.iter().any(|s| s == "achievements") {
+        None
+    } else {
+        let rows = sqlx::query_as::<_, AchievementEntry>(
+            r#"
+            SELECT account_id, kind, item_id, meta_json, unlocked_at, updated_at
+            FROM trainer_achievements
+            WHERE account_id = $1
+            ORDER BY kind ASC, unlocked_at DESC NULLS LAST, item_id ASC
+            LIMIT 200
+            "#,
+        )
+        .bind(&account_id)
+        .fetch_all(&state.db)
+        .await?;
+        (!rows.is_empty()).then_some(rows)
+    };
+
+    let companion_summary = if !is_owner && hidden.iter().any(|s| s == "companion_summary") {
+        None
+    } else {
+        let summary = sqlx::query_as::<_, ProfileCompanionSummary>(
+            r#"
+            SELECT
+                COALESCE(SUM(run_count) FILTER (WHERE run_mode = 'manual'), 0)::bigint AS manual_runs,
+                COALESCE(SUM(run_count) FILTER (WHERE run_mode = 'independent'), 0)::bigint AS independent_runs,
+                MAX(best_rank_score) FILTER (WHERE run_mode = 'manual') AS best_manual_rank_score,
+                COALESCE(SUM(total_sparks_3star), 0)::bigint AS total_sparks_3star,
+                MAX(last_run_at) AS last_run_at
+            FROM trainer_run_analytics_rollup
+            WHERE account_id = $1
+            HAVING COUNT(*) > 0
+            "#,
+        )
+        .bind(&account_id)
+        .fetch_optional(&state.db)
+        .await?;
+        summary
+    };
+
     let mut response = ProfileResponse {
         trainer,
         circle,
@@ -374,6 +434,9 @@ pub async fn get_profile(
         borrow_stats,
         team_stadium,
         veterans,
+        cm_results,
+        achievements,
+        companion_summary,
     };
 
     if let Some(axum::Extension(decision)) = shadow.as_ref() {
