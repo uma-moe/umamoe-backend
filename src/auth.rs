@@ -45,14 +45,30 @@ pub struct Claims {
 /// Create a signed JWT for the given user. Expires in 7 days.
 pub fn create_token(user_id: Uuid) -> jsonwebtoken::errors::Result<String> {
     let now = chrono::Utc::now().timestamp() as usize;
-    let claims = Claims {
+
+    sign(&Claims {
         sub: user_id,
         exp: now + 7 * 24 * 3600,
         iat: now,
-    };
+    })
+}
+
+/// A correctly signed JWT that expired an hour ago, for tests of expired sessions.
+#[cfg(test)]
+pub fn create_expired_token(user_id: Uuid) -> jsonwebtoken::errors::Result<String> {
+    let now = chrono::Utc::now().timestamp() as usize;
+
+    sign(&Claims {
+        sub: user_id,
+        exp: now - 3600,
+        iat: now - 7200,
+    })
+}
+
+fn sign(claims: &Claims) -> jsonwebtoken::errors::Result<String> {
     encode(
         &Header::default(),
-        &claims,
+        claims,
         &EncodingKey::from_secret(secret()?.as_bytes()),
     )
 }

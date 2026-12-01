@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use jsonwebtoken::errors::ErrorKind;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -34,17 +35,29 @@ impl IntoResponse for AuthRejection {
     }
 }
 
+/// Why a request carries no usable `Authorization: Bearer <jwt>` session.
+enum BearerError {
+    Missing,
+    Expired,
+    Invalid,
+}
+
 /// The user a valid `Authorization: Bearer <jwt>` header was issued to.
-fn bearer_user_id(parts: &Parts) -> Option<Uuid> {
-    let header = parts
+fn bearer_user_id(parts: &Parts) -> Result<Uuid, BearerError> {
+    let token = parts
         .headers
         .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())?;
-    let token = header.strip_prefix("Bearer ")?;
+        .and_then(|v| v.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .ok_or(BearerError::Missing)?;
 
-    crate::auth::verify_token(token)
-        .ok()
-        .map(|claims| claims.sub)
+    match crate::auth::verify_token(token) {
+        Ok(claims) => Ok(claims.sub),
+        Err(error) if matches!(error.kind(), ErrorKind::ExpiredSignature) => {
+            Err(BearerError::Expired)
+        }
+        Err(_) => Err(BearerError::Invalid),
+    }
 }
 
 #[async_trait]
@@ -56,7 +69,7 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         // 1) Try JWT from Authorization header
-        if let Some(user_id) = bearer_user_id(parts) {
+        if let Ok(user_id) = bearer_user_id(parts) {
             return Ok(AuthenticatedUser { user_id });
         }
 
@@ -103,12 +116,22 @@ impl<S: Send + Sync> FromRequestParts<S> for SessionUser {
     type Rejection = AuthRejection;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let user_id = bearer_user_id(parts).ok_or_else(|| AuthRejection {
-            message: "This action needs a signed-in session (Authorization: Bearer <jwt>); API keys are not accepted".into(),
+        let user_id = bearer_user_id(parts).map_err(|error| AuthRejection {
+            message: session_rejection_message(&error).into(),
             status: StatusCode::UNAUTHORIZED,
         })?;
 
         Ok(SessionUser { user_id })
+    }
+}
+
+fn session_rejection_message(error: &BearerError) -> &'static str {
+    match error {
+        BearerError::Missing => {
+            "Sign in to continue. This action needs your session token (Authorization: Bearer <jwt>) and does not accept API keys."
+        }
+        BearerError::Expired => "Your session has expired. Sign in again.",
+        BearerError::Invalid => "Your session is not valid. Sign in again.",
     }
 }
 

@@ -7,19 +7,25 @@
 use axum::{extract::State, response::Json};
 use serde_json::json;
 use sqlx::PgPool;
-use tracing::info;
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::middleware::auth::SessionUser;
 use crate::AppState;
 
+const DELETION_FAILED_MESSAGE: &str = "Your account could not be deleted. Please try again.";
+
 /// `DELETE /api/auth/me`: permanently deletes the signed-in account.
+///
+/// Only the session token of the account itself is accepted (`SessionUser`), never an API key.
 pub async fn delete_account(
     user: SessionUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let deleted = delete_user_account(&state.db, user.user_id).await?;
+    let deleted = delete_user_account(&state.db, user.user_id)
+        .await
+        .map_err(|cause| deletion_failure(user.user_id, cause))?;
     crate::middleware::api_key::forget_cached_user_api_keys(user.user_id);
 
     if !deleted {
@@ -29,6 +35,19 @@ pub async fn delete_account(
     info!("🗑️ User {} deleted their account", user.user_id);
 
     Ok(Json(json!({ "status": "deleted" })))
+}
+
+/// The reply for a deletion that did not go through. The transaction rolled back, so the
+/// account is unchanged and the request can be repeated.
+fn deletion_failure(user_id: Uuid, cause: sqlx::Error) -> AppError {
+    // A busy pool keeps its own retry-shortly reply.
+    if matches!(cause, sqlx::Error::PoolTimedOut) {
+        return AppError::Database(cause);
+    }
+
+    error!("Account deletion failed for user {}: {:?}", user_id, cause);
+
+    AppError::DatabaseError(DELETION_FAILED_MESSAGE.into())
 }
 
 /// Deletes the user and everything stored for them in one transaction.
@@ -106,8 +125,10 @@ mod tests {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
+        response::IntoResponse,
         Router,
     };
+    use serde_json::Value;
     use tower::ServiceExt;
 
     const SOLELY_OWNED_ACCOUNT: &str = "111111111111";
@@ -141,32 +162,111 @@ mod tests {
             .unwrap()
     }
 
-    async fn send_delete(app: Router, header: Option<(&str, String)>) -> StatusCode {
+    struct Reply {
+        status: StatusCode,
+        body: Value,
+    }
+
+    impl Reply {
+        async fn of(response: axum::response::Response) -> Self {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+
+            Reply {
+                status,
+                body: serde_json::from_slice(&bytes).unwrap(),
+            }
+        }
+
+        fn error(&self) -> &str {
+            self.body["error"].as_str().unwrap_or_default()
+        }
+    }
+
+    async fn send_delete(app: Router, header: Option<(&str, String)>) -> Reply {
         let mut request = Request::builder().method("DELETE").uri("/api/auth/me");
         if let Some((name, value)) = header {
             request = request.header(name, value);
         }
 
-        app.oneshot(request.body(Body::empty()).unwrap())
+        let response = app
+            .oneshot(request.body(Body::empty()).unwrap())
             .await
-            .unwrap()
-            .status()
+            .unwrap();
+
+        Reply::of(response).await
+    }
+
+    fn bearer(token: String) -> Option<(&'static str, String)> {
+        Some(("Authorization", format!("Bearer {token}")))
+    }
+
+    fn use_test_secret() {
+        crate::auth::init("account-deletion-test-secret".into());
     }
 
     #[tokio::test]
     async fn signed_out_requests_are_refused() {
-        let status = send_delete(app(unreachable_db()), None).await;
+        let reply = send_delete(app(unreachable_db()), None).await;
 
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.body["status"], 401);
+        assert!(reply.error().starts_with("Sign in to continue."));
     }
 
     #[tokio::test]
     async fn api_keys_cannot_delete_an_account() {
         let api_key = ("X-API-Key", "uma_k_0123456789abcdef".to_string());
 
-        let status = send_delete(app(unreachable_db()), Some(api_key)).await;
+        let reply = send_delete(app(unreachable_db()), Some(api_key)).await;
 
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert!(reply.error().contains("does not accept API keys"));
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_are_refused() {
+        use_test_secret();
+        let expired = crate::auth::create_expired_token(Uuid::new_v4()).unwrap();
+
+        let reply = send_delete(app(unreachable_db()), bearer(expired)).await;
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.error(), "Your session has expired. Sign in again.");
+    }
+
+    #[tokio::test]
+    async fn tampered_sessions_are_refused() {
+        use_test_secret();
+        let mut tampered = crate::auth::create_token(Uuid::new_v4()).unwrap();
+        tampered.push('x');
+
+        let reply = send_delete(app(unreachable_db()), bearer(tampered)).await;
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(reply.error(), "Your session is not valid. Sign in again.");
+    }
+
+    #[tokio::test]
+    async fn a_failed_deletion_says_so_without_database_details() {
+        let cause = sqlx::Error::Protocol("relation users does not exist".into());
+
+        let reply = Reply::of(deletion_failure(Uuid::new_v4(), cause).into_response()).await;
+
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.error(), DELETION_FAILED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn a_busy_database_asks_to_retry_shortly() {
+        let busy = deletion_failure(Uuid::new_v4(), sqlx::Error::PoolTimedOut);
+
+        let reply = Reply::of(busy.into_response()).await;
+
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reply.error().contains("retry shortly"));
     }
 
     /// The real migrations, so the test exercises the foreign keys production has.
@@ -339,9 +439,14 @@ mod tests {
         "carat_plan_shares",
     ];
 
-    async fn deletion_removes_only_the_account_and_its_own_data(db: &PgPool) -> anyhow::Result<()> {
-        create_account_tables(db).await?;
+    #[derive(Clone, Copy)]
+    struct SeededAccounts {
+        leaving: Uuid,
+        bystander: Uuid,
+        leaving_key: Uuid,
+    }
 
+    async fn seed_accounts(db: &PgPool) -> anyhow::Result<SeededAccounts> {
         let leaving = insert_user(db, "leaving").await?;
         let bystander = insert_user(db, "bystander").await?;
 
@@ -378,17 +483,59 @@ mod tests {
         .execute(db)
         .await?;
 
-        crate::auth::init("account-deletion-test-secret".into());
-        let session = (
-            "Authorization",
-            format!("Bearer {}", crate::auth::create_token(leaving)?),
-        );
+        Ok(SeededAccounts {
+            leaving,
+            bystander,
+            leaving_key,
+        })
+    }
 
-        let first_status = send_delete(app(db.clone()), Some(session.clone())).await;
-        let repeated_status = send_delete(app(db.clone()), Some(session)).await;
+    /// A statement late in the transaction fails, after the veteran uploads were removed.
+    async fn a_failed_deletion_removes_nothing(
+        db: &PgPool,
+        accounts: SeededAccounts,
+    ) -> anyhow::Result<()> {
+        let session = bearer(crate::auth::create_token(accounts.leaving)?);
+        sqlx::raw_sql("ALTER TABLE shadowed_ips RENAME TO shadowed_ips_unavailable")
+            .execute(db)
+            .await?;
 
-        assert_eq!(first_status, StatusCode::OK);
-        assert_eq!(repeated_status, StatusCode::NOT_FOUND);
+        let reply = send_delete(app(db.clone()), session).await;
+
+        sqlx::raw_sql("ALTER TABLE shadowed_ips_unavailable RENAME TO shadowed_ips")
+            .execute(db)
+            .await?;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.error(), DELETION_FAILED_MESSAGE);
+
+        for table in USER_OWNED_TABLES {
+            let rows_kept = rows_for_user(db, table, accounts.leaving).await?;
+            assert!(rows_kept > 0, "{table}");
+        }
+        assert_eq!(account_ids_in(db, "veteran_characters").await?.len(), 4);
+        assert_eq!(account_ids_in(db, "veteran_pins").await?.len(), 4);
+
+        Ok(())
+    }
+
+    async fn deletion_removes_only_the_account_and_its_own_data(
+        db: &PgPool,
+        accounts: SeededAccounts,
+    ) -> anyhow::Result<()> {
+        let SeededAccounts {
+            leaving,
+            bystander,
+            leaving_key,
+        } = accounts;
+        let session = bearer(crate::auth::create_token(leaving)?);
+
+        let first = send_delete(app(db.clone()), session.clone()).await;
+        let repeated = send_delete(app(db.clone()), session).await;
+
+        assert_eq!(first.status, StatusCode::OK);
+        assert_eq!(first.body["status"], "deleted");
+        assert_eq!(repeated.status, StatusCode::NOT_FOUND);
+        assert_eq!(repeated.error(), "User not found");
 
         let users_left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM users")
             .fetch_all(db)
@@ -466,7 +613,15 @@ mod tests {
         .execute(&db)
         .await?;
 
-        let test_result = deletion_removes_only_the_account_and_its_own_data(&db).await;
+        let test_result = async {
+            use_test_secret();
+            create_account_tables(&db).await?;
+            let accounts = seed_accounts(&db).await?;
+
+            a_failed_deletion_removes_nothing(&db, accounts).await?;
+            deletion_removes_only_the_account_and_its_own_data(&db, accounts).await
+        }
+        .await;
 
         sqlx::raw_sql(&format!("DROP SCHEMA {test_schema} CASCADE"))
             .execute(&db)
