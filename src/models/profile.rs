@@ -25,6 +25,8 @@ pub struct ProfileResponse {
     pub achievements: Option<Vec<super::companion::AchievementEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion_summary: Option<super::companion::ProfileCompanionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loh_results: Option<Vec<super::companion::LohResultEntry>>,
 }
 
 #[derive(Debug, Serialize, FromRow)]
