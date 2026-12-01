@@ -6,7 +6,7 @@
 
 use axum::{extract::State, response::Json};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -54,12 +54,22 @@ fn deletion_failure(user_id: Uuid, cause: sqlx::Error) -> AppError {
 /// Returns `false` when the user no longer exists.
 pub(crate) async fn delete_user_account(db: &PgPool, user_id: Uuid) -> Result<bool, sqlx::Error> {
     let mut tx = db.begin().await?;
+    let deleted = delete_user_in(&mut tx, user_id).await?;
+    tx.commit().await?;
 
+    Ok(deleted)
+}
+
+/// The deletion as part of a transaction the caller commits.
+pub(crate) async fn delete_user_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<bool, sqlx::Error> {
     // Holding the row keeps requests still in flight from adding data under the account.
     let user_exists =
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
             .bind(user_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
             .is_some();
 
@@ -86,35 +96,33 @@ pub(crate) async fn delete_user_account(db: &PgPool, user_id: Uuid) -> Result<bo
         "#,
     )
     .bind(user_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
 
     if !solely_owned_account_ids.is_empty() {
         sqlx::query("DELETE FROM veteran_pins WHERE account_id = ANY($1)")
             .bind(&solely_owned_account_ids)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
 
         sqlx::query("DELETE FROM veteran_characters WHERE account_id = ANY($1)")
             .bind(&solely_owned_account_ids)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
 
     // An abuse record keeps its IP until it expires, but no longer points at the account.
     sqlx::query("UPDATE shadowed_ips SET source_user_id = NULL WHERE source_user_id = $1")
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     // Identities, linked accounts, API keys and their usage, bookmarks, saved partners and
     // carat planner data all reference users(id) with ON DELETE CASCADE.
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-
-    tx.commit().await?;
 
     Ok(true)
 }
@@ -122,94 +130,24 @@ pub(crate) async fn delete_user_account(db: &PgPool, user_id: Uuid) -> Result<bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-        response::IntoResponse,
-        Router,
+    use crate::handlers::test_support::{
+        add_login, auth_app, bearer, insert_user, send, session_of, unreachable_db,
+        use_test_secret, Header, Reply, TestSchema,
     };
-    use serde_json::Value;
-    use tower::ServiceExt;
+    use axum::{http::StatusCode, response::IntoResponse, Router};
 
     const SOLELY_OWNED_ACCOUNT: &str = "111111111111";
     const PENDING_ACCOUNT: &str = "222222222222";
     const SHARED_ACCOUNT: &str = "333333333333";
     const BYSTANDER_ACCOUNT: &str = "444444444444";
 
-    fn state_with(db: PgPool) -> AppState {
-        AppState {
-            db,
-            search_client: reqwest::Client::new(),
-            search_url: String::new(),
-            oauth_redirect_base: String::new(),
-            task_notifier: crate::notify::TaskNotifier::new(),
-            redis_store: None,
-            user_writes_disabled: false,
-            simulator: None,
-        }
-    }
-
-    /// The auth router as `main` mounts it, so the test also covers the route's registration.
-    fn app(db: PgPool) -> Router {
-        Router::new()
-            .nest("/api/auth", crate::handlers::auth::authenticated_router())
-            .with_state(state_with(db))
-    }
-
-    fn unreachable_db() -> PgPool {
-        sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-            .unwrap()
-    }
-
-    struct Reply {
-        status: StatusCode,
-        body: Value,
-    }
-
-    impl Reply {
-        async fn of(response: axum::response::Response) -> Self {
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-
-            Reply {
-                status,
-                body: serde_json::from_slice(&bytes).unwrap(),
-            }
-        }
-
-        fn error(&self) -> &str {
-            self.body["error"].as_str().unwrap_or_default()
-        }
-    }
-
-    async fn send_delete(app: Router, header: Option<(&str, String)>) -> Reply {
-        let mut request = Request::builder().method("DELETE").uri("/api/auth/me");
-        if let Some((name, value)) = header {
-            request = request.header(name, value);
-        }
-
-        let response = app
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-
-        Reply::of(response).await
-    }
-
-    fn bearer(token: String) -> Option<(&'static str, String)> {
-        Some(("Authorization", format!("Bearer {token}")))
-    }
-
-    fn use_test_secret() {
-        crate::auth::init("account-deletion-test-secret".into());
+    async fn send_delete(app: Router, header: Option<Header>) -> Reply {
+        send(app, "DELETE", "/api/auth/me", header, None).await
     }
 
     #[tokio::test]
     async fn signed_out_requests_are_refused() {
-        let reply = send_delete(app(unreachable_db()), None).await;
+        let reply = send_delete(auth_app(unreachable_db()), None).await;
 
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         assert_eq!(reply.body["status"], 401);
@@ -220,7 +158,7 @@ mod tests {
     async fn api_keys_cannot_delete_an_account() {
         let api_key = ("X-API-Key", "uma_k_0123456789abcdef".to_string());
 
-        let reply = send_delete(app(unreachable_db()), Some(api_key)).await;
+        let reply = send_delete(auth_app(unreachable_db()), Some(api_key)).await;
 
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         assert!(reply.error().contains("does not accept API keys"));
@@ -231,7 +169,7 @@ mod tests {
         use_test_secret();
         let expired = crate::auth::create_expired_token(Uuid::new_v4()).unwrap();
 
-        let reply = send_delete(app(unreachable_db()), bearer(expired)).await;
+        let reply = send_delete(auth_app(unreachable_db()), bearer(expired)).await;
 
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         assert_eq!(reply.error(), "Your session has expired. Sign in again.");
@@ -243,7 +181,7 @@ mod tests {
         let mut tampered = crate::auth::create_token(Uuid::new_v4()).unwrap();
         tampered.push('x');
 
-        let reply = send_delete(app(unreachable_db()), bearer(tampered)).await;
+        let reply = send_delete(auth_app(unreachable_db()), bearer(tampered)).await;
 
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         assert_eq!(reply.error(), "Your session is not valid. Sign in again.");
@@ -269,49 +207,10 @@ mod tests {
         assert!(reply.error().contains("retry shortly"));
     }
 
-    /// The real migrations, so the test exercises the foreign keys production has.
-    async fn create_account_tables(db: &PgPool) -> anyhow::Result<()> {
-        let partner_table = include_str!(
-            "../../migrations/20260420000000_add_partner_inheritance.sql"
-        )
-        .split("-- ---------------------------------------------------------------------------")
-        .next()
-        .unwrap();
-
-        for migration in [
-            include_str!("../../migrations/20260309000000_add_user_accounts.sql"),
-            include_str!("../../migrations/20260309000001_add_user_identities.sql"),
-            include_str!("../../migrations/20260311000001_add_api_keys.sql"),
-            include_str!("../../migrations/20260311000002_add_api_key_usage.sql"),
-            include_str!("../../migrations/20260312000000_profile_privacy.sql"),
-            include_str!("../../migrations/20260316000000_add_veteran_characters.sql"),
-            include_str!("../../migrations/20260321000001_add_veteran_pins.sql"),
-            include_str!("../../migrations/20260419000000_add_user_bookmarks.sql"),
-            partner_table,
-            include_str!("../../migrations/20260819000000_add_carat_planner_storage.sql"),
-            include_str!("../../migrations/20261128000000_add_api_key_shadow_mode.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(db).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn insert_user(db: &PgPool, name: &str) -> anyhow::Result<Uuid> {
-        let user_id: Uuid =
-            sqlx::query_scalar("INSERT INTO users (display_name) VALUES ($1) RETURNING id")
-                .bind(name)
-                .fetch_one(db)
-                .await?;
-
-        sqlx::query(
-            "INSERT INTO user_identities (user_id, provider, provider_user_id, email) \
-             VALUES ($1, 'google', $2, 'hashed-email')",
-        )
-        .bind(user_id)
-        .bind(format!("google-{name}"))
-        .execute(db)
-        .await?;
+    /// A user with a login and a row in every table that stores data for an account.
+    async fn insert_user_with_saved_data(db: &PgPool, name: &str) -> anyhow::Result<Uuid> {
+        let user_id = insert_user(db, name).await?;
+        add_login(db, user_id, "google", &format!("google-{name}")).await?;
 
         sqlx::query("INSERT INTO user_bookmarks (user_id, inheritance_id) VALUES ($1, 7)")
             .bind(user_id)
@@ -447,8 +346,8 @@ mod tests {
     }
 
     async fn seed_accounts(db: &PgPool) -> anyhow::Result<SeededAccounts> {
-        let leaving = insert_user(db, "leaving").await?;
-        let bystander = insert_user(db, "bystander").await?;
+        let leaving = insert_user_with_saved_data(db, "leaving").await?;
+        let bystander = insert_user_with_saved_data(db, "bystander").await?;
 
         link_account(db, leaving, SOLELY_OWNED_ACCOUNT, "verified").await?;
         link_account(db, leaving, PENDING_ACCOUNT, "pending").await?;
@@ -495,12 +394,12 @@ mod tests {
         db: &PgPool,
         accounts: SeededAccounts,
     ) -> anyhow::Result<()> {
-        let session = bearer(crate::auth::create_token(accounts.leaving)?);
+        let session = session_of(accounts.leaving);
         sqlx::raw_sql("ALTER TABLE shadowed_ips RENAME TO shadowed_ips_unavailable")
             .execute(db)
             .await?;
 
-        let reply = send_delete(app(db.clone()), session).await;
+        let reply = send_delete(auth_app(db.clone()), session).await;
 
         sqlx::raw_sql("ALTER TABLE shadowed_ips_unavailable RENAME TO shadowed_ips")
             .execute(db)
@@ -527,10 +426,10 @@ mod tests {
             bystander,
             leaving_key,
         } = accounts;
-        let session = bearer(crate::auth::create_token(leaving)?);
+        let session = session_of(leaving);
 
-        let first = send_delete(app(db.clone()), session.clone()).await;
-        let repeated = send_delete(app(db.clone()), session).await;
+        let first = send_delete(auth_app(db.clone()), session.clone()).await;
+        let repeated = send_delete(auth_app(db.clone()), session).await;
 
         assert_eq!(first.status, StatusCode::OK);
         assert_eq!(first.body["status"], "deleted");
@@ -592,30 +491,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires ACCOUNT_DELETION_TEST_DATABASE_URL pointing to local PostgreSQL"]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL pointing to local PostgreSQL"]
     async fn deleting_an_account_leaves_other_users_and_game_data() -> anyhow::Result<()> {
-        let database_url = std::env::var("ACCOUNT_DELETION_TEST_DATABASE_URL")?;
-        let url = url::Url::parse(&database_url)?;
-        anyhow::ensure!(
-            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-            "this integration test requires a local PostgreSQL database"
-        );
-
-        // One connection, so the disposable schema's search_path holds for every query.
-        let db = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&database_url)
-            .await?;
-        let test_schema = format!("account_deletion_test_{}", Uuid::new_v4().simple());
-        sqlx::raw_sql(&format!(
-            "CREATE SCHEMA {test_schema}; SET search_path TO {test_schema}, public;"
-        ))
-        .execute(&db)
-        .await?;
+        let schema = TestSchema::create().await?;
+        let db = schema.db.clone();
 
         let test_result = async {
-            use_test_secret();
-            create_account_tables(&db).await?;
             let accounts = seed_accounts(&db).await?;
 
             a_failed_deletion_removes_nothing(&db, accounts).await?;
@@ -623,9 +504,7 @@ mod tests {
         }
         .await;
 
-        sqlx::raw_sql(&format!("DROP SCHEMA {test_schema} CASCADE"))
-            .execute(&db)
-            .await?;
+        schema.drop().await?;
 
         test_result
     }

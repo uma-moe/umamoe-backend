@@ -4,6 +4,7 @@ pub mod auth;
 pub mod borrow;
 pub mod carat_planner;
 pub mod circles;
+pub mod connect_completion;
 pub mod docs;
 pub mod partner;
 pub mod profile;
@@ -16,4 +17,6 @@ pub mod simulator_guard;
 pub mod stats;
 pub mod suggestions;
 pub mod tasks;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod version;

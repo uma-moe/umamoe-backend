@@ -11,11 +11,12 @@ use oauth2::{
     EndpointNotSet, EndpointSet, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::connect_completion::PendingConnect;
 use crate::borrow_key;
 use crate::errors::AppError;
 use crate::middleware::auth::{AuthenticatedUser, SessionUser};
@@ -66,6 +67,10 @@ pub fn authenticated_router() -> Router<AppState> {
         .route("/identities", get(list_identities))
         .route("/connect/:provider", get(connect_provider))
         .route("/connect/callback/:provider", get(connect_callback))
+        .route(
+            "/connect/complete",
+            post(super::connect_completion::complete_connect),
+        )
         .route("/disconnect/:provider", delete(disconnect_provider))
         .route("/accounts", get(list_accounts))
         .route("/link", post(link_account))
@@ -362,6 +367,24 @@ fn resolve_frontend_url(origin: Option<&str>) -> String {
 #[derive(Debug, Deserialize)]
 pub struct LoginParams {
     pub origin: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConnectParams {
+    pub origin: Option<String>,
+    /// The site finishes the connect itself through `/connect/complete`. Sites that predate
+    /// that leave it out and get the login linked in the callback.
+    #[serde(default)]
+    pub finish_in_app: bool,
+}
+
+/// What a started connect needs to remember until the provider redirects back.
+#[derive(Debug, Serialize, Deserialize)]
+struct ConnectState {
+    user_id: Uuid,
+    provider: String,
+    origin: Option<String>,
+    finish_in_app: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -903,7 +926,7 @@ async fn connect_provider(
     user: SessionUser,
     State(state): State<AppState>,
     Path(provider): Path<String>,
-    Query(params): Query<LoginParams>,
+    Query(params): Query<ConnectParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     // Check if already connected
     let already = sqlx::query_scalar::<_, i32>(
@@ -941,14 +964,15 @@ async fn connect_provider(
     let (auth_url, csrf_state) = auth_request.url();
 
     // Store CSRF state with user_id so we know who to link.
-    // Format: "<user_id>:<provider>" or "<user_id>:<provider>|<origin>"
-    let cache_val = match params.origin.as_deref() {
-        Some(origin) => format!("{}:{}|{}", user.user_id, provider, origin),
-        None => format!("{}:{}", user.user_id, provider),
+    let connect_state = ConnectState {
+        user_id: user.user_id,
+        provider: provider.clone(),
+        origin: params.origin,
+        finish_in_app: params.finish_in_app,
     };
     let _ = crate::cache::set(
         &format!("oauth_connect:{}", csrf_state.secret()),
-        &cache_val,
+        &connect_state,
         std::time::Duration::from_secs(300),
     );
 
@@ -970,25 +994,15 @@ async fn connect_callback(
     Query(params): Query<CallbackParams>,
 ) -> Result<Redirect, AppError> {
     // Look up cached connect state
-    // Format: "<user_id>:<provider>" or "<user_id>:<provider>|<origin>"
-    let cached: Option<String> = crate::cache::get(&format!("oauth_connect:{}", params.state));
-    let raw =
-        cached.ok_or_else(|| AppError::BadRequest("Invalid or expired connect state".into()))?;
-    let (user_id_str, rest) = raw
-        .split_once(':')
+    let connect_state: ConnectState = crate::cache::get(&format!("oauth_connect:{}", params.state))
         .ok_or_else(|| AppError::BadRequest("Invalid or expired connect state".into()))?;
-    let (cached_provider, connect_origin) = match rest.split_once('|') {
-        Some((p, o)) => (p.to_string(), Some(o.to_string())),
-        None => (rest.to_string(), None),
-    };
 
-    if cached_provider != provider {
+    if connect_state.provider != provider {
         return Err(AppError::BadRequest("Provider mismatch".into()));
     }
 
-    let user_id: Uuid = user_id_str
-        .parse()
-        .map_err(|_| AppError::BadRequest("Invalid user ID in state".into()))?;
+    let user_id = connect_state.user_id;
+    let connect_origin = connect_state.origin;
 
     crate::cache::invalidate(&format!("oauth_connect:{}", params.state));
 
@@ -1062,6 +1076,27 @@ async fn connect_callback(
     }
     require_verified_discord_email(&provider, &userinfo)?;
 
+    if connect_state.finish_in_app {
+        let token = super::connect_completion::remember(&PendingConnect {
+            claimant: user_id,
+            provider: provider.clone(),
+            provider_user_id: userinfo.provider_user_id.clone(),
+            display_name: userinfo.display_name.clone(),
+            email_hash: userinfo.verified_email().map(crate::auth::hash_email),
+            avatar_url: userinfo.avatar_url.clone(),
+        })?;
+        let frontend_url = resolve_frontend_url(connect_origin.as_deref());
+        let redirect_url = format!(
+            "{}/auth/connect?pending={}&provider={}",
+            frontend_url,
+            urlencoding::encode(&token),
+            urlencoding::encode(&provider)
+        );
+
+        return Ok(Redirect::temporary(&redirect_url));
+    }
+
+    // Sites that do not finish the connect themselves still get the login linked here.
     // Check if this SSO identity is already linked to another user
     let existing_owner = sqlx::query_scalar::<_, Uuid>(
         "SELECT user_id FROM user_identities WHERE provider = $1 AND provider_user_id = $2",
