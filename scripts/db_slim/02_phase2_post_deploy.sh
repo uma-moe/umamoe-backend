@@ -8,7 +8,8 @@ set -euo pipefail
 DB_NAME="${DB_NAME:-honsemoe_db}"
 LOCK_TIMEOUT="${LOCK_TIMEOUT:-5s}"
 REROLL_EVAL_MAX="${REROLL_EVAL_MAX:-2500}"
-REROLL_BATCH_SIZE="${REROLL_BATCH_SIZE:-50000}"
+REROLL_TRAINER_BATCH="${REROLL_TRAINER_BATCH:-5000}"
+VACUUM_EVERY_ROWS="${VACUUM_EVERY_ROWS:-2000000}"
 
 run_psql() {
   sudo -u postgres psql -d "$DB_NAME" -X -v ON_ERROR_STOP=1 "$@"
@@ -49,37 +50,53 @@ WHERE t.task_type IN ('team_stadium', 'team_stadium/user_detail')
   AND COALESCE(tr.team_evaluation_point, 0) <= ${REROLL_EVAL_MAX};
 "
 
-echo "--- 5. Deleting existing team_stadium rows for reroll accounts in paced batches ---"
+echo "--- 5. Deleting existing team_stadium rows for reroll accounts via keyset pagination ---"
 total_deleted=0
+since_vacuum=0
 batch_num=0
+last_account_id=""
 while true; do
   batch_num=$((batch_num + 1))
-  deleted=$(
-    run_psql -Atc "
-      SET lock_timeout = '${LOCK_TIMEOUT}';
-      SET statement_timeout = '120s';
-      WITH doomed AS (
-        SELECT ts.ctid
-        FROM public.team_stadium ts
-        JOIN public.trainer tr ON tr.account_id = ts.trainer_id
-        WHERE COALESCE(tr.team_evaluation_point, 0) <= ${REROLL_EVAL_MAX}
-        LIMIT ${REROLL_BATCH_SIZE}
-      ),
-      removed AS (
-        DELETE FROM public.team_stadium ts
-        USING doomed
-        WHERE ts.ctid = doomed.ctid
-        RETURNING 1
-      )
-      SELECT count(*) FROM removed;
-    "
+  result=$(
+    run_psql -At -q -v cursor="$last_account_id" <<SQL
+SET lock_timeout = '${LOCK_TIMEOUT}';
+SET statement_timeout = '120s';
+WITH next_trainers AS (
+  SELECT account_id
+  FROM public.trainer
+  WHERE account_id > :'cursor'
+    AND COALESCE(team_evaluation_point, 0) <= ${REROLL_EVAL_MAX}
+  ORDER BY account_id ASC
+  LIMIT ${REROLL_TRAINER_BATCH}
+),
+removed AS (
+  DELETE FROM public.team_stadium ts
+  USING next_trainers nt
+  WHERE ts.trainer_id = nt.account_id
+  RETURNING 1
+)
+SELECT
+  COALESCE((SELECT max(account_id) FROM next_trainers), '') || '|' ||
+  (SELECT count(*) FROM next_trainers) || '|' ||
+  (SELECT count(*) FROM removed);
+SQL
   )
+  IFS='|' read -r next_cursor trainer_count deleted <<< "$result"
   total_deleted=$((total_deleted + deleted))
-  echo "Batch ${batch_num}: deleted ${deleted} rows (total: ${total_deleted})"
-  if [[ "$deleted" -lt "$REROLL_BATCH_SIZE" ]]; then
+  since_vacuum=$((since_vacuum + deleted))
+  echo "Batch ${batch_num}: scanned ${trainer_count} trainers (cursor=${next_cursor}), deleted ${deleted} rows (total: ${total_deleted})"
+  if [[ "$deleted" -gt 0 ]]; then
+    if [[ "$since_vacuum" -ge "$VACUUM_EVERY_ROWS" ]]; then
+      echo "Running incremental VACUUM public.team_stadium after ${since_vacuum} deleted rows..."
+      run_psql -c "SET statement_timeout = '0'; VACUUM public.team_stadium;"
+      since_vacuum=0
+    fi
+    sleep 0.2
+  fi
+  if [[ -z "$next_cursor" || "$trainer_count" -lt "$REROLL_TRAINER_BATCH" ]]; then
     break
   fi
-  sleep 1
+  last_account_id="$next_cursor"
 done
 
 echo "--- 6. Vacuuming team_stadium to free dead tuple space ---"
