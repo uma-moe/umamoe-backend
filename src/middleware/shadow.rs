@@ -2594,6 +2594,7 @@ mod tests {
                 task_attempt_hours: 48,
                 client_usage_days: 90,
                 shadow_event_days: 90,
+                worker_instance_stale_days: 7,
                 batch_size: 1_000,
                 max_batches_per_table: 2,
                 batch_delay_ms: 10,

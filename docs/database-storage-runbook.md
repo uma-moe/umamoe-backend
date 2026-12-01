@@ -234,3 +234,24 @@ Retire the affinity indexes only after either removing that fallback or
 confirming from production logs that its degraded performance is acceptable.
 Dropping these indexes would also materially reduce inheritance write
 amplification.
+
+## Phased DB Slimming Scripts (`scripts/db_slim/`)
+
+Three idempotent scripts target `sudo -u postgres psql -d honsemoe_db` (`DB_NAME`
+defaults to `honsemoe_db`):
+
+1. `scripts/db_slim/01_phase1_online_cleanup.sh` — Run online at any time:
+   drops verified zero-scan indexes, duplicate indexes, all
+   `idx_inheritance_total_affinity_*` fallback indexes, duplicate
+   `inheritance_account_id_unique`, legacy v1 borrow tables, and stale
+   `worker_instances` rows/bloat, then reindexes v2 borrow tables concurrently.
+2. `scripts/db_slim/02_phase2_post_deploy.sh` — Run after deploying `workers`
+   (`db-slim`) and `umamoe-backend` (`db-slim`): drops retired startup indexes
+   (`idx_trainer_update_priority_refresh`, `idx_tasks_account_status`), sets
+   `trainer` `fillfactor = 95`, drops `team_stadium.parent_factors_*`, deletes
+   reroll `team_stadium` rows (`COALESCE(team_evaluation_point, 0) <= 2500`) in
+   paced batches, and reindexes `tasks` once retention backlog clears.
+3. `scripts/db_slim/03_phase3_compact_heaps.sh` — Reclaims physical disk space
+   for `tasks`, `viewer_suspicion_scores`, `circles`, `trainer`, and
+   `team_stadium` via online `pg_repack` (or `VACUUM (FULL, ANALYZE)` when
+   explicitly invoked with `--allow-vacuum-full`).
