@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::borrow_key;
 use crate::errors::AppError;
-use crate::middleware::auth::AuthenticatedUser;
+use crate::middleware::auth::{AuthenticatedUser, SessionUser};
 use crate::models::auth::{
     ApiKeyResponse, BookmarkEntry, CreateApiKeyRequest, CreateApiKeyResponse, IdentityResponse,
     LinkAccountRequest, LinkResponse, LinkedAccountResponse, UserResponse, VerifyAccountRequest,
@@ -896,8 +896,11 @@ async fn list_identities(
 }
 
 /// GET /api/auth/connect/:provider — redirect authenticated user to SSO to link a new provider
+///
+/// Takes the website session only: a new login is full access to the account, which an API
+/// key must not be able to grant.
 async fn connect_provider(
-    user: AuthenticatedUser,
+    user: SessionUser,
     State(state): State<AppState>,
     Path(provider): Path<String>,
     Query(params): Query<LoginParams>,
@@ -1109,8 +1112,10 @@ async fn connect_callback(
 }
 
 /// DELETE /api/auth/disconnect/:provider — remove an SSO identity (must keep at least one)
+///
+/// Takes the website session only, like connecting a login.
 async fn disconnect_provider(
-    user: AuthenticatedUser,
+    user: SessionUser,
     State(state): State<AppState>,
     Path(provider): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -1794,6 +1799,47 @@ mod tests {
             email_verified,
             avatar_url: None,
         }
+    }
+
+    async fn status_with_api_key_only(method: &str, uri: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .unwrap();
+        let state = AppState {
+            db,
+            search_client: reqwest::Client::new(),
+            search_url: String::new(),
+            oauth_redirect_base: String::new(),
+            task_notifier: crate::notify::TaskNotifier::new(),
+            redis_store: None,
+            user_writes_disabled: false,
+            simulator: None,
+        };
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("X-API-Key", "uma_k_0123456789abcdef")
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        Router::new()
+            .nest("/api/auth", authenticated_router())
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn api_keys_cannot_add_or_remove_logins() {
+        let connect = status_with_api_key_only("GET", "/api/auth/connect/discord").await;
+        let disconnect = status_with_api_key_only("DELETE", "/api/auth/disconnect/discord").await;
+
+        assert_eq!(connect, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(disconnect, axum::http::StatusCode::UNAUTHORIZED);
     }
 
     #[test]
