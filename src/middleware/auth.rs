@@ -34,6 +34,19 @@ impl IntoResponse for AuthRejection {
     }
 }
 
+/// The user a valid `Authorization: Bearer <jwt>` header was issued to.
+fn bearer_user_id(parts: &Parts) -> Option<Uuid> {
+    let header = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let token = header.strip_prefix("Bearer ")?;
+
+    crate::auth::verify_token(token)
+        .ok()
+        .map(|claims| claims.sub)
+}
+
 #[async_trait]
 impl FromRequestParts<AppState> for AuthenticatedUser {
     type Rejection = AuthRejection;
@@ -43,18 +56,8 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         // 1) Try JWT from Authorization header
-        if let Some(header) = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(token) = header.strip_prefix("Bearer ") {
-                if let Ok(claims) = crate::auth::verify_token(token) {
-                    return Ok(AuthenticatedUser {
-                        user_id: claims.sub,
-                    });
-                }
-            }
+        if let Some(user_id) = bearer_user_id(parts) {
+            return Ok(AuthenticatedUser { user_id });
         }
 
         // 2) Try API key from X-API-Key header
@@ -83,6 +86,29 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             message: "Missing or invalid authentication (provide Authorization: Bearer <jwt> or X-API-Key header)".into(),
             status: StatusCode::UNAUTHORIZED,
         })
+    }
+}
+
+/// A signed-in website session: a valid JWT only.
+///
+/// API keys are refused, so a leaked key cannot take account-level actions
+/// such as deleting the account.
+#[derive(Debug, Clone)]
+pub struct SessionUser {
+    pub user_id: Uuid,
+}
+
+#[async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for SessionUser {
+    type Rejection = AuthRejection;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let user_id = bearer_user_id(parts).ok_or_else(|| AuthRejection {
+            message: "This action needs a signed-in session (Authorization: Bearer <jwt>); API keys are not accepted".into(),
+            status: StatusCode::UNAUTHORIZED,
+        })?;
+
+        Ok(SessionUser { user_id })
     }
 }
 

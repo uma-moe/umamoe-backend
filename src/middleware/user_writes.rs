@@ -86,6 +86,7 @@ mod tests {
             &Method::DELETE,
             "/api/auth/bookmarks/123"
         ));
+        assert!(is_user_write_request(&Method::DELETE, "/api/auth/me"));
     }
 
     #[test]

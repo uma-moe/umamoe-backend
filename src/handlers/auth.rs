@@ -59,7 +59,10 @@ pub fn public_router() -> Router<AppState> {
 
 pub fn authenticated_router() -> Router<AppState> {
     Router::new()
-        .route("/me", get(get_me))
+        .route(
+            "/me",
+            get(get_me).delete(super::account_deletion::delete_account),
+        )
         .route("/identities", get(list_identities))
         .route("/connect/:provider", get(connect_provider))
         .route("/connect/callback/:provider", get(connect_callback))

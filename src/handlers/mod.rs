@@ -1,3 +1,4 @@
+pub mod account_deletion;
 pub mod affinity;
 pub mod auth;
 pub mod borrow;
