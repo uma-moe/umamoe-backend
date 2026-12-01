@@ -2,6 +2,7 @@
 pub mod auth;
 mod circles;
 mod common;
+pub mod companion;
 mod inheritance;
 mod partner;
 pub mod profile;

@@ -24,12 +24,13 @@ mod middleware;
 mod models;
 mod name_search;
 mod notify;
+pub mod r2;
 mod redis_store;
 mod shadow_data;
 
 use handlers::{
-    affinity, auth as auth_handlers, borrow, carat_planner, circles, docs, partner, profile,
-    rankings, search, shame, sharing, stats, tasks, version,
+    affinity, auth as auth_handlers, borrow, carat_planner, circles, companion, docs, partner,
+    profile, rankings, search, shame, sharing, stats, tasks, version,
 };
 use notify::TaskNotifier;
 
@@ -43,6 +44,7 @@ pub struct AppState {
     pub redis_store: Option<redis_store::RedisStore>,
     pub user_writes_disabled: bool,
     pub simulator: Option<std::sync::Arc<handlers::simulator::Simulator>>,
+    pub r2: Option<std::sync::Arc<r2::R2Client>>,
 }
 
 pub(crate) const HEAVY_DATABASE_MAINTENANCE_LOCK: &str = "database_heavy_maintenance";
@@ -349,6 +351,22 @@ async fn main() -> anyhow::Result<()> {
     let task_notifier = TaskNotifier::new();
     notify::spawn_listener(database_url.clone(), task_notifier.clone());
 
+    let r2 = match r2::R2Client::from_env() {
+        Some(client) => {
+            info!(
+                "Cloudflare R2 storage configured (runs={}, replays={}, shares={})",
+                client.config.runs_bucket,
+                client.config.replays_bucket,
+                client.config.shares_bucket
+            );
+            Some(std::sync::Arc::new(client))
+        }
+        None => {
+            warn!("R2 credentials not configured; companion R2 endpoints will return 503");
+            None
+        }
+    };
+
     let state = AppState {
         db: pool.clone(),
         search_client,
@@ -358,6 +376,7 @@ async fn main() -> anyhow::Result<()> {
         redis_store,
         user_writes_disabled,
         simulator,
+        r2,
     };
 
     let db_background_jobs_disabled = skip_migrations
@@ -491,6 +510,7 @@ async fn main() -> anyhow::Result<()> {
         axum::http::Method::GET,
         axum::http::Method::POST,
         axum::http::Method::PUT,
+        axum::http::Method::PATCH,
         axum::http::Method::DELETE,
         axum::http::Method::OPTIONS,
     ])
@@ -644,6 +664,7 @@ fn public_read_api_routes() -> Router<AppState> {
         .nest("/api/v4/circles", circles::router())
         .nest("/api/v4/rankings", rankings::router())
         .nest("/api/v4/user/profile", profile::router())
+        .nest("/api/v4/companion", companion::public_router())
         .nest("/api/v4/shame", shame::router())
         .nest("/api/carat-planner", carat_planner::public_router())
 }
@@ -661,6 +682,7 @@ fn protected_api_routes() -> Router<AppState> {
         .nest("/api/tasks", tasks::router())
         .nest("/api/v3/tasks", tasks::router())
         .nest("/api/v4/partner", partner::router())
+        .nest("/api/v4/companion", companion::protected_router())
         .nest("/api/v3", search::router())
         .nest("/api/v4/affinity", affinity::router())
         .nest("/api/auth", auth_handlers::public_router())

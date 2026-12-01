@@ -19,6 +19,12 @@ pub struct ProfileResponse {
     pub borrow_stats: Option<BorrowStats>,
     pub team_stadium: Vec<TeamStadiumMember>,
     pub veterans: Vec<VeteranCharacter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cm_results: Option<Vec<super::companion::CmResultEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub achievements: Option<Vec<super::companion::AchievementEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion_summary: Option<super::companion::ProfileCompanionSummary>,
 }
 
 #[derive(Debug, Serialize, FromRow)]

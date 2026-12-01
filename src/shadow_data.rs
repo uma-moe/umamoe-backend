@@ -1774,6 +1774,9 @@ mod tests {
                 updated_at: Utc::now(),
                 is_pinned: false,
             }],
+            cm_results: None,
+            achievements: None,
+            companion_summary: None,
         };
 
         scramble_profile_response(&mut profile, "user:p1", req_aid);

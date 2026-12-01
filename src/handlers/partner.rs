@@ -703,6 +703,7 @@ mod tests {
             redis_store: None,
             user_writes_disabled: false,
             simulator: None,
+            r2: None,
         };
         let mut hashless = requested.clone();
         for key in ["id", "user_id", "content_hash", "created_at", "updated_at"] {

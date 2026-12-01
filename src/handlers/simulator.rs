@@ -993,6 +993,7 @@ mod tests {
             redis_store: None,
             user_writes_disabled: false,
             simulator: Some(Arc::new(Simulator::new(url, "unused-keys.txt").unwrap())),
+            r2: None,
         }
     }
 
@@ -1202,6 +1203,7 @@ mod tests {
             redis_store: None,
             user_writes_disabled: false,
             simulator: Some(Arc::new(simulator)),
+            r2: None,
         };
         let app = routes().with_state(state);
         let request = || {

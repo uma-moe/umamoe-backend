@@ -1684,6 +1684,7 @@ mod tests {
             redis_store: None,
             user_writes_disabled: true,
             simulator: None,
+            r2: None,
         }
     }
 
@@ -2658,6 +2659,7 @@ mod tests {
                 redis_store: None,
                 user_writes_disabled: false,
                 simulator: None,
+                r2: None,
             };
             let root = std::env::temp_dir().join(format!("shadow-db-wl-{}", Uuid::new_v4()));
             tokio::fs::create_dir(&root).await?;
