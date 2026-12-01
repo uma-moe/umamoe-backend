@@ -163,11 +163,11 @@ impl Default for ShadowConfig {
             baseline_spike_shadow_mult: 10.0,
             alert_webhook_url: None,
             web_alerts_enabled: true,
-            web_archive_24h_alert: 5_000,
-            web_daily_request_alert: 60_000,
-            web_distinct_circles_7d_alert: 15_000,
-            web_search_24h_alert: 10_000,
-            web_distinct_profiles_24h_alert: 10_000,
+            web_archive_24h_alert: 500,
+            web_daily_request_alert: 20_000,
+            web_distinct_circles_7d_alert: 2_000,
+            web_search_24h_alert: 2_000,
+            web_distinct_profiles_24h_alert: 1_000,
         }
     }
 }
@@ -229,13 +229,13 @@ impl ShadowConfig {
             baseline_spike_shadow_mult: env_f64("SHADOW_BASELINE_SPIKE_SHADOW_MULT", 10.0),
             alert_webhook_url: env_non_empty("SHADOW_ALERT_WEBHOOK_URL"),
             web_alerts_enabled: env_bool_default("SHADOW_WEB_ALERTS_ENABLED", true),
-            web_archive_24h_alert: env_u64("SHADOW_WEB_ARCHIVE_CIRCLES_24H_ALERT", 5_000),
-            web_daily_request_alert: env_u64("SHADOW_WEB_DAILY_REQUEST_ALERT", 60_000),
-            web_distinct_circles_7d_alert: env_u64("SHADOW_WEB_DISTINCT_CIRCLES_7D_ALERT", 15_000),
-            web_search_24h_alert: env_u64("SHADOW_WEB_SEARCH_24H_ALERT", 10_000),
+            web_archive_24h_alert: env_u64("SHADOW_WEB_ARCHIVE_CIRCLES_24H_ALERT", 500),
+            web_daily_request_alert: env_u64("SHADOW_WEB_DAILY_REQUEST_ALERT", 20_000),
+            web_distinct_circles_7d_alert: env_u64("SHADOW_WEB_DISTINCT_CIRCLES_7D_ALERT", 2_000),
+            web_search_24h_alert: env_u64("SHADOW_WEB_SEARCH_24H_ALERT", 2_000),
             web_distinct_profiles_24h_alert: env_u64(
                 "SHADOW_WEB_DISTINCT_PROFILES_24H_ALERT",
-                10_000,
+                1_000,
             ),
         }
     }
