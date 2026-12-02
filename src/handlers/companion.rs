@@ -1,26 +1,42 @@
+use async_trait::async_trait;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, FromRequestParts, Path, Query, State},
+    http::{header::USER_AGENT, request::Parts, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{delete, get, patch},
     Json, Router,
 };
 use chrono::Utc;
 use rand::{distributions::Alphanumeric, Rng};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
 use crate::{
     errors::AppError,
-    middleware::auth::AuthenticatedUser,
+    middleware::{
+        auth::{AuthRejection, AuthenticatedUser, SessionUser},
+        companion_session::{
+            companion_token_prefix, extract_companion_token, forget_cached_companion_session,
+            forget_cached_user_companion_sessions, generate_companion_token, hash_companion_token,
+            is_valid_companion_token_format, record_companion_session_used,
+            resolve_companion_session_cached, DEFAULT_SCOPES,
+            MAX_ACTIVE_COMPANION_SESSIONS_PER_USER, SCOPE_PREFS,
+        },
+        turnstile::extract_client_ip,
+    },
     models::companion::{
         AchievementEntry, AnalyticsRollupEntry, AnalyticsRollupRow, AnalyticsSummaryResponse,
         AutomationAttestationStatus, CmCharaStatEntry, CmResultEntry, CompanionDeleteSummary,
-        CompanionExportBundle, CompanionR2Manifest, CompanionSyncPrefs, EventListQuery,
+        CompanionExportBundle, CompanionR2Manifest, CompanionSessionSummary, CompanionSyncPrefs,
+        CreateCompanionSessionRequest, CreateCompanionSessionResponse, EventListQuery,
         EventRankingEntry, EventRankingQuery, GachaListQuery, GachaListResponse, GachaPullEntry,
-        GachaSummary, IncludeLogQuery, IncludePayloadQuery, LohAccountResponse, LohBorderPoint,
-        LohCharaStatEntry, LohRankingEntry, LohResultEntry, PublicReplayShareResponse,
-        PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
+        GachaSummary, IncludeLogQuery, IncludePayloadQuery, ListCompanionSessionsQuery,
+        LohAccountResponse, LohBorderPoint, LohCharaStatEntry, LohRankingEntry, LohResultEntry,
+        PublicReplayShareResponse, PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
         RecordAutomationAttestationRequest, RegionQuery, ReplayListQuery, ReplayShareResponse,
         RunListQuery, RunShareResponse, SupportRosterEntry, TrainerEventRecord,
         TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary, TtCutoffRow,
@@ -53,6 +69,13 @@ pub fn public_router() -> Router<AppState> {
 
 pub fn protected_router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/sessions",
+            get(list_companion_sessions)
+                .post(create_companion_session)
+                .delete(revoke_all_companion_sessions),
+        )
+        .route("/sessions/:session_id", delete(revoke_companion_session))
         .route(
             "/prefs/:account_id",
             get(get_sync_prefs).put(update_sync_prefs),
@@ -566,13 +589,264 @@ async fn get_event_rankings(
     Ok(Json(rows))
 }
 
+// ── Companion Sessions (Website JWT Only) ────────────────────────────────────
+
+async fn create_companion_session(
+    user: SessionUser,
+    State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: Option<Json<CreateCompanionSessionRequest>>,
+) -> Result<Json<CreateCompanionSessionResponse>, AppError> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let device_name = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Companion Device")
+        .to_string();
+
+    if device_name.chars().count() > 128 {
+        return Err(AppError::BadRequest(
+            "device_name must be at most 128 characters".into(),
+        ));
+    }
+
+    let active_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM companion_sessions WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user.user_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    if active_count >= MAX_ACTIVE_COMPANION_SESSIONS_PER_USER {
+        return Err(AppError::BadRequest(format!(
+            "Maximum {MAX_ACTIVE_COMPANION_SESSIONS_PER_USER} active companion sessions per user"
+        )));
+    }
+
+    let raw_token = generate_companion_token();
+    let token_prefix = companion_token_prefix(&raw_token);
+    let token_hash = hash_companion_token(&raw_token);
+    let scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
+
+    let client_ip = extract_client_ip(&headers, connect_info.map(|ci| ci.0));
+    let created_ip = crate::middleware::api_key::is_valid_taintable_ip(&client_ip)
+        .then_some(client_ip.as_str());
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::middleware::api_key::truncate_chars(s, 256));
+
+    let (session_id, created_at) = sqlx::query_as::<_, (Uuid, chrono::DateTime<Utc>)>(
+        r#"
+        INSERT INTO companion_sessions (
+            user_id, device_name, token_prefix, token_hash, scopes, created_ip, user_agent
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING session_id, created_at
+        "#,
+    )
+    .bind(user.user_id)
+    .bind(&device_name)
+    .bind(&token_prefix)
+    .bind(&token_hash)
+    .bind(&scopes)
+    .bind(created_ip)
+    .bind(user_agent)
+    .fetch_one(&state.db)
+    .await?;
+
+    tracing::info!(
+        "Created companion session {} for user {} ({})",
+        session_id,
+        user.user_id,
+        device_name
+    );
+
+    Ok(Json(CreateCompanionSessionResponse {
+        session_id,
+        device_name,
+        token: raw_token,
+        token_prefix,
+        scopes,
+        created_at,
+    }))
+}
+
+async fn list_companion_sessions(
+    user: SessionUser,
+    State(state): State<AppState>,
+    Query(query): Query<ListCompanionSessionsQuery>,
+) -> Result<Json<Vec<CompanionSessionSummary>>, AppError> {
+    let include_revoked = query.include_revoked.unwrap_or(false);
+    let rows = sqlx::query_as::<_, CompanionSessionSummary>(
+        r#"
+        SELECT session_id, device_name, token_prefix, scopes, last_used_at, revoked_at, created_at
+        FROM companion_sessions
+        WHERE user_id = $1
+          AND ($2::bool = TRUE OR revoked_at IS NULL)
+        ORDER BY created_at DESC
+        "#,
+    )
+    .bind(user.user_id)
+    .bind(include_revoked)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn revoke_companion_session(
+    user: SessionUser,
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let result = sqlx::query(
+        "UPDATE companion_sessions SET revoked_at = NOW() \
+         WHERE session_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(session_id)
+    .bind(user.user_id)
+    .execute(&state.db)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound("Companion session not found".into()));
+    }
+
+    forget_cached_companion_session(session_id);
+    tracing::info!(
+        "Revoked companion session {} for user {}",
+        session_id,
+        user.user_id
+    );
+
+    Ok(Json(json!({
+        "status": "revoked",
+        "session_id": session_id,
+    })))
+}
+
+async fn revoke_all_companion_sessions(
+    user: SessionUser,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let result = sqlx::query(
+        "UPDATE companion_sessions SET revoked_at = NOW() \
+         WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user.user_id)
+    .execute(&state.db)
+    .await?;
+
+    forget_cached_user_companion_sessions(user.user_id);
+    tracing::info!(
+        "Revoked {} companion session(s) for user {}",
+        result.rows_affected(),
+        user.user_id
+    );
+
+    Ok(Json(json!({
+        "status": "revoked",
+        "revoked_count": result.rows_affected(),
+    })))
+}
+
 // ── Authenticated Owner Endpoints ────────────────────────────────────────────
+
+struct CompanionPrefsReader {
+    user_id: Uuid,
+}
+
+enum CompanionPrefsRejection {
+    Auth(AuthRejection),
+    Custom(StatusCode, &'static str),
+}
+
+impl IntoResponse for CompanionPrefsRejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Auth(rej) => rej.into_response(),
+            Self::Custom(status, message) => {
+                let body = Json(json!({
+                    "error": message,
+                    "status": status.as_u16()
+                }));
+                (status, body).into_response()
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl FromRequestParts<AppState> for CompanionPrefsReader {
+    type Rejection = CompanionPrefsRejection;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(raw_token) = extract_companion_token(&parts.headers) {
+            if !is_valid_companion_token_format(raw_token) {
+                return Err(CompanionPrefsRejection::Custom(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid companion session token",
+                ));
+            }
+
+            let session = resolve_companion_session_cached(&state.db, raw_token)
+                .await
+                .map_err(|_| {
+                    CompanionPrefsRejection::Custom(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal error resolving companion session",
+                    )
+                })?
+                .ok_or(CompanionPrefsRejection::Custom(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid or revoked companion session token",
+                ))?;
+
+            if !session.scopes.iter().any(|s| s == SCOPE_PREFS) {
+                return Err(CompanionPrefsRejection::Custom(
+                    StatusCode::FORBIDDEN,
+                    "Companion session lacks companion:prefs scope",
+                ));
+            }
+
+            record_companion_session_used(
+                state.db.clone(),
+                session.session_id,
+                state.user_writes_disabled,
+            );
+
+            return Ok(Self {
+                user_id: session.user_id,
+            });
+        }
+
+        let auth_user = AuthenticatedUser::from_request_parts(parts, state)
+            .await
+            .map_err(CompanionPrefsRejection::Auth)?;
+
+        Ok(Self {
+            user_id: auth_user.user_id,
+        })
+    }
+}
 
 async fn get_sync_prefs(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
-    auth_user: AuthenticatedUser,
+    reader: CompanionPrefsReader,
 ) -> Result<Json<CompanionSyncPrefs>, AppError> {
+    let auth_user = AuthenticatedUser {
+        user_id: reader.user_id,
+    };
     require_owner(&state, &auth_user, &account_id).await?;
     Ok(Json(fetch_sync_prefs_or_default(&state.db, &account_id).await?))
 }
@@ -2191,5 +2465,70 @@ mod tests {
             estimate_tt_class_players("global", 6, 0, 100, 101, Some(900)),
             Some(900)
         );
+    }
+
+    #[tokio::test]
+    async fn companion_session_management_routes_require_website_jwt() {
+        use crate::handlers::test_support::{send, session_of, state_with, unreachable_db};
+        use axum::http::StatusCode;
+
+        let build_app = || {
+            Router::new()
+                .nest("/api/v4/companion", protected_router())
+                .with_state(state_with(unreachable_db()))
+        };
+
+        let session_id = Uuid::nil();
+        let endpoints = [
+            ("POST", "/api/v4/companion/sessions"),
+            ("GET", "/api/v4/companion/sessions"),
+            ("DELETE", "/api/v4/companion/sessions"),
+        ];
+        let delete_one = format!("/api/v4/companion/sessions/{session_id}");
+
+        for (method, uri) in endpoints
+            .iter()
+            .copied()
+            .chain(std::iter::once(("DELETE", delete_one.as_str())))
+        {
+            let unauth = send(build_app(), method, uri, None, None).await;
+            assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+            let api_key = send(
+                build_app(),
+                method,
+                uri,
+                Some(("X-API-Key", "uma_k_0123456789abcdef0123456789abcdef".into())),
+                None,
+            )
+            .await;
+            assert_eq!(api_key.status, StatusCode::UNAUTHORIZED);
+
+            let companion_tok = send(
+                build_app(),
+                method,
+                uri,
+                Some((
+                    "Authorization",
+                    format!("Bearer {}", generate_companion_token()),
+                )),
+                None,
+            )
+            .await;
+            assert_eq!(companion_tok.status, StatusCode::UNAUTHORIZED);
+        }
+
+        // Valid website JWT passes SessionUser extractor and hits validation before DB
+        let jwt = session_of(Uuid::new_v4());
+        let too_long_name = "x".repeat(129);
+        let bad_req = send(
+            build_app(),
+            "POST",
+            "/api/v4/companion/sessions",
+            jwt,
+            Some(serde_json::json!({ "device_name": too_long_name })),
+        )
+        .await;
+        assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
     }
 }

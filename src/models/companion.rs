@@ -601,3 +601,34 @@ pub struct EventRankingEntry {
     pub payload_json: serde_json::Value,
     pub observed_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateCompanionSessionRequest {
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateCompanionSessionResponse {
+    pub session_id: Uuid,
+    pub device_name: String,
+    pub token: String,
+    pub token_prefix: String,
+    pub scopes: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct CompanionSessionSummary {
+    pub session_id: Uuid,
+    pub device_name: String,
+    pub token_prefix: String,
+    pub scopes: Vec<String>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListCompanionSessionsQuery {
+    pub include_revoked: Option<bool>,
+}

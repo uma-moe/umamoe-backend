@@ -122,6 +122,8 @@ struct InternalCredentialVerificationResponse {
     context: InternalVerificationContext,
     api_key: Option<InternalApiKeyVerification>,
     browser_proof: Option<InternalBrowserProofVerification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    companion_session: Option<InternalCompanionSessionVerification>,
     error: Option<String>,
 }
 
@@ -156,6 +158,14 @@ struct InternalBrowserProofVerification {
     host: String,
     source: String,
     context_matches_proof: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct InternalCompanionSessionVerification {
+    session_id: Uuid,
+    user_id: Uuid,
+    device_name: String,
+    scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +361,84 @@ async fn authorize_browser_request(
     path: &str,
     client_ip: &str,
 ) -> Result<BrowserAuthorization, Response> {
+    if let Some(raw_token) = crate::middleware::companion_session::extract_companion_token(headers)
+    {
+        if !crate::middleware::companion_session::is_valid_companion_token_format(raw_token) {
+            return Err(json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_companion_session",
+            ));
+        }
+
+        match crate::middleware::companion_session::resolve_companion_session_cached(
+            &state.db, raw_token,
+        )
+        .await
+        {
+            Ok(Some(session)) => {
+                if !crate::middleware::companion_session::is_path_allowed_for_companion_session(
+                    method.as_str(),
+                    path,
+                    &session.scopes,
+                ) {
+                    warn!(
+                        "Companion session {} denied access to {} {} from ip {}",
+                        session.session_id, method, path, client_ip
+                    );
+                    return Err(json_error(
+                        StatusCode::FORBIDDEN,
+                        "companion_session_scope_denied",
+                    ));
+                }
+
+                let limit = env_u32("COMPANION_SESSION_REQUESTS_PER_MINUTE", 120);
+                if let Some(retry_after) = check_rate_limit(
+                    format!("companion-session:{}", session.session_id),
+                    limit,
+                    Duration::from_secs(60),
+                ) {
+                    warn!(
+                        "Companion session {} rate limited on {}",
+                        session.session_id, path
+                    );
+                    return Err(rate_limited(retry_after));
+                }
+
+                crate::middleware::companion_session::record_companion_session_used(
+                    state.db.clone(),
+                    session.session_id,
+                    state.user_writes_disabled,
+                );
+
+                return Ok(BrowserAuthorization {
+                    credential: "companion_session",
+                    subject: Some(session.session_id.to_string()),
+                    proof_source: None,
+                    issued_proof: None,
+                    api_key: None,
+                    raw_api_key: None,
+                });
+            }
+            Ok(None) => {
+                warn!(
+                    "Invalid companion session token rejected from ip {} on {}",
+                    client_ip, path
+                );
+                return Err(json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_companion_session",
+                ));
+            }
+            Err(e) => {
+                error!("Companion session lookup failed: {}", e);
+                return Err(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "companion_session_lookup_failed",
+                ));
+            }
+        }
+    }
+
     if let Some(raw_key) = header_str(&headers, "X-API-Key") {
         if raw_key.trim().is_empty() {
             return Err(json_error(StatusCode::UNAUTHORIZED, "invalid_api_key"));
@@ -882,6 +970,95 @@ pub async fn verify_internal_credential(
     let context = internal_verification_context(&headers, &payload, client_ip);
     let should_record_usage = payload.record_usage.unwrap_or(true);
 
+    if let Some(raw_token) = crate::middleware::companion_session::extract_companion_token(&headers)
+    {
+        if !crate::middleware::companion_session::is_valid_companion_token_format(raw_token) {
+            return internal_verification_error(
+                StatusCode::UNAUTHORIZED,
+                "companion_session",
+                context,
+                "invalid_companion_session",
+            );
+        }
+
+        match crate::middleware::companion_session::resolve_companion_session_cached(
+            &state.db, raw_token,
+        )
+        .await
+        {
+            Ok(Some(session)) => {
+                if !crate::middleware::companion_session::is_path_allowed_for_companion_session(
+                    &context.method,
+                    &context.path,
+                    &session.scopes,
+                ) {
+                    warn!(
+                        "Internal credential verifier rejected companion session {} for {} {} from ip {}",
+                        session.session_id, context.method, context.path, context.client_ip
+                    );
+                    return internal_verification_error(
+                        StatusCode::FORBIDDEN,
+                        "companion_session",
+                        context,
+                        "companion_session_scope_denied",
+                    );
+                }
+
+                crate::middleware::companion_session::record_companion_session_used(
+                    state.db.clone(),
+                    session.session_id,
+                    state.user_writes_disabled,
+                );
+
+                return (
+                    StatusCode::OK,
+                    Json(InternalCredentialVerificationResponse {
+                        valid: true,
+                        credential: "companion_session",
+                        message: "valid_companion_session",
+                        usage_recorded: false,
+                        user_id: Some(session.user_id),
+                        context,
+                        api_key: None,
+                        browser_proof: None,
+                        companion_session: Some(InternalCompanionSessionVerification {
+                            session_id: session.session_id,
+                            user_id: session.user_id,
+                            device_name: session.device_name,
+                            scopes: session.scopes,
+                        }),
+                        error: None,
+                    }),
+                )
+                    .into_response();
+            }
+            Ok(None) => {
+                warn!(
+                    "Internal credential verifier rejected invalid companion session from ip {}",
+                    context.client_ip
+                );
+                return internal_verification_error(
+                    StatusCode::UNAUTHORIZED,
+                    "companion_session",
+                    context,
+                    "invalid_companion_session",
+                );
+            }
+            Err(error) => {
+                error!(
+                    "Internal credential verifier companion session lookup failed: {}",
+                    error
+                );
+                return internal_verification_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "companion_session",
+                    context,
+                    "companion_session_lookup_failed",
+                );
+            }
+        }
+    }
+
     if let Some(token) = bearer_token(&headers) {
         match crate::auth::verify_token(token) {
             Ok(claims) => {
@@ -896,6 +1073,7 @@ pub async fn verify_internal_credential(
                         context,
                         api_key: None,
                         browser_proof: None,
+                        companion_session: None,
                         error: None,
                     }),
                 )
@@ -950,6 +1128,7 @@ pub async fn verify_internal_credential(
                             usage_recorded,
                         }),
                         browser_proof: None,
+                        companion_session: None,
                         error: None,
                     }),
                 )
@@ -1032,6 +1211,7 @@ pub async fn verify_internal_credential(
                             source: claims.source,
                             context_matches_proof,
                         }),
+                        companion_session: None,
                         error: None,
                     }),
                 )
@@ -1973,6 +2153,7 @@ fn internal_verification_error(
             context,
             api_key: None,
             browser_proof: None,
+            companion_session: None,
             error: Some(error.to_string()),
         }),
     )

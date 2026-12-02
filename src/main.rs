@@ -526,6 +526,7 @@ async fn main() -> anyhow::Result<()> {
         "X-Browser-Proof".parse().unwrap(),
         "X-Browser-Proof-Source".parse().unwrap(),
         "X-API-Key".parse().unwrap(),
+        "X-Companion-Token".parse().unwrap(),
     ])
     .expose_headers([
         "X-Browser-Proof".parse().unwrap(),

@@ -1,5 +1,6 @@
 pub mod api_key;
 pub mod auth;
+pub mod companion_session;
 pub mod shadow;
 pub mod turnstile;
 pub mod user_writes;

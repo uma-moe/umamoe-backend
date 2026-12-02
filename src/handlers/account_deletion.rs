@@ -27,6 +27,7 @@ pub async fn delete_account(
         .await
         .map_err(|cause| deletion_failure(user.user_id, cause))?;
     crate::middleware::api_key::forget_cached_user_api_keys(user.user_id);
+    crate::middleware::companion_session::forget_cached_user_companion_sessions(user.user_id);
 
     if !deleted {
         return Err(AppError::NotFound("User not found".into()));
@@ -239,6 +240,15 @@ mod tests {
         .execute(db)
         .await?;
 
+        sqlx::query(
+            "INSERT INTO companion_sessions (user_id, device_name, token_prefix, token_hash) \
+             VALUES ($1, 'Test Device', 'uma_cmp_test', $2)",
+        )
+        .bind(user_id)
+        .bind(format!("cmp-hash-{user_id}"))
+        .execute(db)
+        .await?;
+
         Ok(user_id)
     }
 
@@ -328,10 +338,11 @@ mod tests {
         Ok(account_ids)
     }
 
-    const USER_OWNED_TABLES: [&str; 7] = [
+    const USER_OWNED_TABLES: [&str; 8] = [
         "user_identities",
         "linked_accounts",
         "api_keys",
+        "companion_sessions",
         "user_bookmarks",
         "partner_inheritance",
         "carat_planner_states",
