@@ -129,13 +129,22 @@ if [[ "$(run_psql -Atc "SELECT to_regclass('public.worker_instances') IS NOT NUL
   run_psql -c "VACUUM (FULL, ANALYZE) public.worker_instances;"
 fi
 
-echo "--- 6. Reindexing bloated v2 borrow tables concurrently ---"
-for tbl in borrow_interaction_buckets_v2 borrow_interaction_trends; do
+echo "--- 6. Reindexing bloated v2 borrow tables and leases concurrently ---"
+for tbl in borrow_interaction_buckets_v2 borrow_interaction_trends worker_account_leases; do
   if [[ "$(run_psql -Atc "SELECT to_regclass('public.${tbl}') IS NOT NULL;")" == "t" ]]; then
     echo "Reindexing public.${tbl} concurrently..."
     run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; SET statement_timeout = '0'; REINDEX TABLE CONCURRENTLY public.\"${tbl}\";"
   fi
 done
+
+echo "--- 7. Creating partial index for completed-task retention cleanup concurrently ---"
+run_psql -c "
+SET lock_timeout = '${LOCK_TIMEOUT}';
+SET statement_timeout = '0';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tasks_cleanup_completed_updated
+  ON public.tasks (updated_at ASC, id ASC)
+  WHERE status = 'completed';
+"
 
 run_psql -c "SELECT pg_size_pretty(pg_database_size(current_database())) AS size_after;"
 echo "=== Phase 1 cleanup complete ==="
