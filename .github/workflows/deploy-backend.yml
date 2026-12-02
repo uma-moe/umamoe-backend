@@ -49,6 +49,12 @@ env:
   INTERNAL_APP_PORT: '3201'
   SEARCH_INTERNAL_PORT: '3202'
   ROUTER_IMAGE: nginx:1.27-alpine
+  R2_RUNS_BUCKET: umamoe-runs
+  R2_REPLAYS_BUCKET: umamoe-replays
+  R2_SHARES_BUCKET: umamoe-shares
+  R2_DATA_BUCKET: umamoe-data
+  R2_SHARES_PUBLIC_URL: https://share.uma.moe
+  R2_DATA_PUBLIC_URL: https://data.uma.moe
 
 concurrency:
   group: deploy-${{ github.workflow }}-${{ github.ref }}
@@ -220,18 +226,45 @@ jobs:
           DATABASE_MAX_CONNECTIONS: '2'
           DATABASE_MIN_CONNECTIONS: '1'
           DATABASE_ACQUIRE_TIMEOUT_SECONDS: '5'
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_COMPANION_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
+          AUTOMATION_ATTESTATION_PEPPER: ${{ secrets.AUTOMATION_ATTESTATION_PEPPER }}
         run: |
           set -euo pipefail
 
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
           remote_compose_dir="$(dirname "$REMOTE_COMPOSE_FILE")"
+          local_companion_env="${{ runner.temp }}/${CONTAINER_NAME}-companion.env"
+          remote_companion_env="${REMOTE_IMAGE_DIR}/${CONTAINER_NAME}-companion.env"
+          trap 'rm -f "$local_companion_env"' EXIT
+
+          (umask 077; : > "$local_companion_env")
+          if [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            r2_endpoint="${R2_ENDPOINT:-https://745c47c02cb232e8db4d925315151b26.r2.cloudflarestorage.com}"
+            {
+              printf 'R2_ENDPOINT=%s\n' "$r2_endpoint"
+              printf 'R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
+              printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
+              printf 'R2_SHARES_BUCKET=%s\n' "$R2_SHARES_BUCKET"
+              printf 'R2_DATA_BUCKET=%s\n' "$R2_DATA_BUCKET"
+              printf 'R2_SHARES_PUBLIC_URL=%s\n' "$R2_SHARES_PUBLIC_URL"
+              printf 'R2_DATA_PUBLIC_URL=%s\n' "$R2_DATA_PUBLIC_URL"
+            } >> "$local_companion_env"
+          fi
+          if [ -n "${AUTOMATION_ATTESTATION_PEPPER:-}" ]; then
+            printf 'AUTOMATION_ATTESTATION_PEPPER=%s\n' "$AUTOMATION_ATTESTATION_PEPPER" >> "$local_companion_env"
+          fi
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR' '$remote_compose_dir'"
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "deploy/backend.compose.yml" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_COMPOSE_FILE"
+          rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$local_companion_env" "$DEPLOY_USER@$DEPLOY_HOST:$remote_companion_env"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
-            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$REMOTE_COMPOSE_FILE" "$APP_NETWORK_NAME" "$SEARCH_SERVICE_URL" "$ROUTER_IMAGE" "$USER_WRITES_DISABLED" "$DISABLE_DB_BACKGROUND_JOBS" "$DATABASE_MAX_CONNECTIONS" "$DATABASE_MIN_CONNECTIONS" "$DATABASE_ACQUIRE_TIMEOUT_SECONDS" <<'REMOTE_SCRIPT'
+            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$REMOTE_COMPOSE_FILE" "$APP_NETWORK_NAME" "$SEARCH_SERVICE_URL" "$ROUTER_IMAGE" "$USER_WRITES_DISABLED" "$DISABLE_DB_BACKGROUND_JOBS" "$DATABASE_MAX_CONNECTIONS" "$DATABASE_MIN_CONNECTIONS" "$DATABASE_ACQUIRE_TIMEOUT_SECONDS" "$remote_companion_env" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
           archive="$1"
@@ -250,6 +283,8 @@ jobs:
           database_max_connections="${14}"
           database_min_connections="${15}"
           database_acquire_timeout_seconds="${16}"
+          companion_env_file="${17:-}"
+          trap 'rm -f "$companion_env_file"' EXIT
           router_name="${container_name}-router"
           router_config="$(dirname "$compose_file")/${container_name}.nginx.conf"
           publift_networks_file="$(dirname "$compose_file")/publift-site-check-networks.txt"
@@ -378,7 +413,12 @@ jobs:
             echo "Publift site-check network file not found at $publift_networks_file; exception disabled." >&2
           fi
 
+          if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
+            docker_args+=(--env-file "$companion_env_file")
+          fi
+
           docker run "${docker_args[@]}" "$image_tag"
+          rm -f "$companion_env_file"
 
           # Allow startup migrations up to 15 minutes, plus health-check time.
           for _ in $(seq 1 480); do
@@ -604,18 +644,45 @@ jobs:
           DATABASE_MAX_CONNECTIONS: '15'
           DATABASE_MIN_CONNECTIONS: '1'
           DATABASE_ACQUIRE_TIMEOUT_SECONDS: '5'
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_COMPANION_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPANION_SECRET_ACCESS_KEY }}
+          AUTOMATION_ATTESTATION_PEPPER: ${{ secrets.AUTOMATION_ATTESTATION_PEPPER }}
         run: |
           set -euo pipefail
 
           remote_archive="${REMOTE_IMAGE_DIR}/${ARCHIVE_NAME}"
           remote_compose_dir="$(dirname "$REMOTE_COMPOSE_FILE")"
+          local_companion_env="${{ runner.temp }}/${CONTAINER_NAME}-companion.env"
+          remote_companion_env="${REMOTE_IMAGE_DIR}/${CONTAINER_NAME}-companion.env"
+          trap 'rm -f "$local_companion_env"' EXIT
+
+          (umask 077; : > "$local_companion_env")
+          if [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            r2_endpoint="${R2_ENDPOINT:-https://745c47c02cb232e8db4d925315151b26.r2.cloudflarestorage.com}"
+            {
+              printf 'R2_ENDPOINT=%s\n' "$r2_endpoint"
+              printf 'R2_ACCESS_KEY_ID=%s\n' "$R2_ACCESS_KEY_ID"
+              printf 'R2_SECRET_ACCESS_KEY=%s\n' "$R2_SECRET_ACCESS_KEY"
+              printf 'R2_RUNS_BUCKET=%s\n' "$R2_RUNS_BUCKET"
+              printf 'R2_REPLAYS_BUCKET=%s\n' "$R2_REPLAYS_BUCKET"
+              printf 'R2_SHARES_BUCKET=%s\n' "$R2_SHARES_BUCKET"
+              printf 'R2_DATA_BUCKET=%s\n' "$R2_DATA_BUCKET"
+              printf 'R2_SHARES_PUBLIC_URL=%s\n' "$R2_SHARES_PUBLIC_URL"
+              printf 'R2_DATA_PUBLIC_URL=%s\n' "$R2_DATA_PUBLIC_URL"
+            } >> "$local_companion_env"
+          fi
+          if [ -n "${AUTOMATION_ATTESTATION_PEPPER:-}" ]; then
+            printf 'AUTOMATION_ATTESTATION_PEPPER=%s\n' "$AUTOMATION_ATTESTATION_PEPPER" >> "$local_companion_env"
+          fi
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$REMOTE_IMAGE_DIR' '$remote_compose_dir'"
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "${{ runner.temp }}/${ARCHIVE_NAME}" "$DEPLOY_USER@$DEPLOY_HOST:$remote_archive"
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "deploy/backend.compose.yml" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_COMPOSE_FILE"
+          rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$local_companion_env" "$DEPLOY_USER@$DEPLOY_HOST:$remote_companion_env"
 
           ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
-            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$REMOTE_COMPOSE_FILE" "$APP_NETWORK_NAME" "$SEARCH_SERVICE_URL" "$ROUTER_IMAGE" "$USER_WRITES_DISABLED" "$DISABLE_DB_BACKGROUND_JOBS" "$DATABASE_MAX_CONNECTIONS" "$DATABASE_MIN_CONNECTIONS" "$DATABASE_ACQUIRE_TIMEOUT_SECONDS" <<'REMOTE_SCRIPT'
+            "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$REMOTE_COMPOSE_FILE" "$APP_NETWORK_NAME" "$SEARCH_SERVICE_URL" "$ROUTER_IMAGE" "$USER_WRITES_DISABLED" "$DISABLE_DB_BACKGROUND_JOBS" "$DATABASE_MAX_CONNECTIONS" "$DATABASE_MIN_CONNECTIONS" "$DATABASE_ACQUIRE_TIMEOUT_SECONDS" "$remote_companion_env" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
           archive="$1"
@@ -634,6 +701,8 @@ jobs:
           database_max_connections="${14}"
           database_min_connections="${15}"
           database_acquire_timeout_seconds="${16}"
+          companion_env_file="${17:-}"
+          trap 'rm -f "$companion_env_file"' EXIT
           router_name="${container_name}-router"
           router_config="$(dirname "$compose_file")/${container_name}.nginx.conf"
           publift_networks_file="$(dirname "$compose_file")/publift-site-check-networks.txt"
@@ -762,7 +831,12 @@ jobs:
             echo "Publift site-check network file not found at $publift_networks_file; exception disabled." >&2
           fi
 
+          if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
+            docker_args+=(--env-file "$companion_env_file")
+          fi
+
           docker run "${docker_args[@]}" "$image_tag"
+          rm -f "$companion_env_file"
 
           # Allow startup migrations up to 15 minutes, plus health-check time.
           for _ in $(seq 1 480); do
