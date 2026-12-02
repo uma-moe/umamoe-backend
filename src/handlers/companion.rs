@@ -89,9 +89,10 @@ async fn get_public_run_share(
 ) -> Result<Json<PublicRunShareResponse>, AppError> {
     let run = sqlx::query_as::<_, TrainingRunRow>(
         r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, run_mode,
-               has_turn_log, r2_key, r2_archived_key, r2_size_bytes, rank_score, luck_score,
-               final_stats, deck, parents, sparks, summary_metrics,
+        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
+               run_mode, status, has_turn_log, turn_count, last_turn,
+               r2_key, r2_prefix, r2_turns_prefix, r2_archived_key, r2_size_bytes,
+               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
                share_id, visibility, share_scope, redact_trainer,
                started_at, completed_at, created_at, updated_at
         FROM training_runs
@@ -132,8 +133,11 @@ async fn get_public_run_share(
         trained_chara_id: run.trained_chara_id,
         card_id: run.card_id,
         scenario_id: run.scenario_id,
+        region: run.region,
         run_mode: run.run_mode,
+        status: run.status,
         has_turn_log: run.has_turn_log,
+        turn_count: run.turn_count,
         visibility: run.visibility,
         share_scope: run.share_scope,
         redact_trainer: run.redact_trainer,
@@ -779,23 +783,28 @@ async fn list_runs(
 
     let rows = sqlx::query_as::<_, TrainingRunRow>(
         r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, run_mode,
-               has_turn_log, r2_key, r2_archived_key, r2_size_bytes, rank_score, luck_score,
-               final_stats, deck, parents, sparks, summary_metrics,
+        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
+               run_mode, status, has_turn_log, turn_count, last_turn,
+               r2_key, r2_prefix, r2_turns_prefix, r2_archived_key, r2_size_bytes,
+               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
                share_id, visibility, share_scope, redact_trainer,
                started_at, completed_at, created_at, updated_at
         FROM training_runs
         WHERE account_id = $1
           AND ($2::int IS NULL OR scenario_id = $2)
-          AND ($3::text IS NULL OR run_mode = $3)
-          AND ($4::text IS NULL OR visibility = $4)
+          AND ($3::text IS NULL OR region = $3)
+          AND ($4::text IS NULL OR run_mode = $4)
+          AND ($5::text IS NULL OR status = $5)
+          AND ($6::text IS NULL OR visibility = $6)
         ORDER BY created_at DESC
-        LIMIT $5 OFFSET $6
+        LIMIT $7 OFFSET $8
         "#,
     )
     .bind(&account_id)
     .bind(query.scenario_id)
+    .bind(query.region)
     .bind(query.run_mode)
+    .bind(query.status)
     .bind(query.visibility)
     .bind(limit)
     .bind(offset)
@@ -970,8 +979,11 @@ async fn delete_run(
         .await?;
 
     if let Some(r2) = state.r2.as_deref() {
-        if let Some(raw_key) = run.r2_key.as_deref() {
-            if run.r2_archived_key.is_none() {
+        if run.r2_archived_key.is_none() {
+            if let Some(prefix) = run.r2_prefix.as_deref() {
+                let normalized = format!("{}/", prefix.trim_end_matches('/'));
+                let _ = r2.delete_prefix(&r2.config.runs_bucket, &normalized).await;
+            } else if let Some(raw_key) = run.r2_key.as_deref() {
                 let _ = r2.delete_object(&r2.config.runs_bucket, raw_key).await;
             }
         }
@@ -1330,9 +1342,10 @@ async fn export_companion_data(
 
     let training_runs = sqlx::query_as::<_, TrainingRunRow>(
         r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, run_mode,
-               has_turn_log, r2_key, r2_archived_key, r2_size_bytes, rank_score, luck_score,
-               final_stats, deck, parents, sparks, summary_metrics,
+        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
+               run_mode, status, has_turn_log, turn_count, last_turn,
+               r2_key, r2_prefix, r2_turns_prefix, r2_archived_key, r2_size_bytes,
+               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
                share_id, visibility, share_scope, redact_trainer,
                started_at, completed_at, created_at, updated_at
         FROM training_runs
@@ -1770,9 +1783,10 @@ async fn fetch_owned_run(
 ) -> Result<TrainingRunRow, AppError> {
     sqlx::query_as::<_, TrainingRunRow>(
         r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, run_mode,
-               has_turn_log, r2_key, r2_archived_key, r2_size_bytes, rank_score, luck_score,
-               final_stats, deck, parents, sparks, summary_metrics,
+        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
+               run_mode, status, has_turn_log, turn_count, last_turn,
+               r2_key, r2_prefix, r2_turns_prefix, r2_archived_key, r2_size_bytes,
+               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
                share_id, visibility, share_scope, redact_trainer,
                started_at, completed_at, created_at, updated_at
         FROM training_runs
@@ -1823,6 +1837,47 @@ async fn fetch_run_turn_log_from_r2(
             if let Some(found) = extract_run_from_archive_jsonl(&text, run.run_id) {
                 return Ok(Some(found));
             }
+        }
+    }
+
+    if let Some(turns_prefix) = run.r2_turns_prefix.as_deref() {
+        let normalized = if turns_prefix.ends_with('/') {
+            turns_prefix.to_string()
+        } else {
+            format!("{turns_prefix}/")
+        };
+        let mut keys: Vec<String> = r2
+            .list_keys(&r2.config.runs_bucket, &normalized)
+            .await
+            .map_err(map_r2_err)?
+            .into_iter()
+            .filter(|k| k.ends_with(".json.gz"))
+            .collect();
+        keys.sort();
+        if !keys.is_empty() {
+            let mut turns = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(gz) = r2
+                    .get_object(&r2.config.runs_bucket, &key)
+                    .await
+                    .map_err(map_r2_err)?
+                {
+                    let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+                    let parsed: serde_json::Value = serde_json::from_slice(&raw)
+                        .map_err(|e| AppError::DatabaseError(format!("Corrupt turn JSON: {e}")))?;
+                    turns.push(parsed);
+                }
+            }
+            return Ok(Some(serde_json::json!({
+                "v": 2,
+                "run_id": run.run_id,
+                "account_id": run.account_id,
+                "region": run.region,
+                "scenario_id": run.scenario_id,
+                "run_mode": run.run_mode,
+                "turn_count": turns.len(),
+                "turns": turns,
+            })));
         }
     }
 
@@ -1908,7 +1963,10 @@ pub fn build_run_share_snapshot(
         "trained_chara_id": run.trained_chara_id,
         "card_id": run.card_id,
         "scenario_id": run.scenario_id,
+        "region": run.region,
         "run_mode": run.run_mode,
+        "status": run.status,
+        "turn_count": run.turn_count,
         "share_scope": run.share_scope,
         "redact_trainer": run.redact_trainer,
         "rank_score": run.rank_score,
@@ -2013,15 +2071,22 @@ mod tests {
 
     fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
         let now = Utc::now();
+        let prefix = format!("u/123456789012/runs/{run_mode}/2026-12/00000000-0000-0000-0000-000000000000");
         TrainingRunRow {
             run_id: Uuid::nil(),
             account_id: "123456789012".to_string(),
             trained_chara_id: Some(42),
             card_id: Some(100101),
             scenario_id: 2,
+            region: "global".to_string(),
             run_mode: run_mode.to_string(),
+            status: "completed".to_string(),
             has_turn_log: run_mode == "manual",
-            r2_key: (run_mode == "manual").then(|| "u/123456789012/raw/2026-12/run.json.gz".into()),
+            turn_count: if run_mode == "manual" { 78 } else { 0 },
+            last_turn: (run_mode == "manual").then_some(78),
+            r2_key: Some(format!("{prefix}/run.json.gz")),
+            r2_prefix: Some(prefix.clone()),
+            r2_turns_prefix: (run_mode == "manual").then(|| format!("{prefix}/turns/")),
             r2_archived_key: None,
             r2_size_bytes: Some(2048),
             rank_score: Some(25_000),
@@ -2069,13 +2134,24 @@ mod tests {
 
         let summary = build_run_share_snapshot(&run, Some(&turn_log));
         assert!(summary["account_id"].is_null());
+        assert_eq!(summary["region"], "global");
+        assert_eq!(summary["status"], "completed");
+        assert_eq!(summary["turn_count"], 78);
         assert!(summary.get("turn_log").is_none());
 
         run.share_scope = "full_replay".to_string();
         run.redact_trainer = false;
         let full = build_run_share_snapshot(&run, Some(&turn_log));
         assert_eq!(full["account_id"], "123456789012");
+        assert_eq!(full["run_mode"], "manual");
         assert_eq!(full["turn_log"]["turns"][0]["t"], 1);
+
+        let ind = sample_run("independent", false);
+        assert_eq!(ind.run_mode, "independent");
+        assert!(ind.r2_turns_prefix.is_none());
+        let ind_snap = build_run_share_snapshot(&ind, None);
+        assert_eq!(ind_snap["run_mode"], "independent");
+        assert_eq!(ind_snap["turn_count"], 0);
     }
 
     #[test]
