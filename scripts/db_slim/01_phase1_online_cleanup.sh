@@ -60,7 +60,10 @@ INDEXES=(
 
 for idx in "${INDEXES[@]}"; do
   echo "Dropping index $idx..."
-  run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; SET statement_timeout = '0'; DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
+  run_psql \
+    -c "SET lock_timeout = '${LOCK_TIMEOUT}';" \
+    -c "SET statement_timeout = '0';" \
+    -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
 done
 
 echo "--- 2. Dropping idx_inheritance_total_affinity_* fallback indexes concurrently ---"
@@ -76,7 +79,10 @@ mapfile -t AFFINITY_INDEXES < <(
 for idx in "${AFFINITY_INDEXES[@]}"; do
   [[ -n "$idx" ]] || continue
   echo "Dropping affinity index $idx..."
-  run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; SET statement_timeout = '0'; DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
+  run_psql \
+    -c "SET lock_timeout = '${LOCK_TIMEOUT}';" \
+    -c "SET statement_timeout = '0';" \
+    -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
 done
 
 echo "--- 3. Dropping duplicate inheritance_account_id_unique constraint if safe ---"
@@ -103,9 +109,25 @@ END
 \$\$;
 "
 
-echo "--- 4. Dropping legacy v1 borrow tables ---"
-run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; DROP TABLE IF EXISTS public.borrow_interaction_totals;"
-run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; DROP TABLE IF EXISTS public.borrow_interaction_buckets;"
+echo "--- 4. Dropping legacy v1 borrow and dead unused tables ---"
+run_psql -c "
+SET lock_timeout = '${LOCK_TIMEOUT}';
+DROP TABLE IF EXISTS public.borrow_interaction_totals;
+DROP TABLE IF EXISTS public.borrow_interaction_buckets;
+DROP TABLE IF EXISTS public.pink_factors;
+DROP TABLE IF EXISTS public.blue_factors;
+DROP TABLE IF EXISTS public.unique_skills;
+DROP TABLE IF EXISTS public.votes;
+DROP TABLE IF EXISTS public.inheritance_records;
+DROP TABLE IF EXISTS public.support_card_records;
+DROP TABLE IF EXISTS public.team_stadium_characters;
+DROP TABLE IF EXISTS public.friendlist_reports;
+DROP TABLE IF EXISTS public.api_sessions;
+DROP TABLE IF EXISTS public.daily_visitor_counters;
+DROP TABLE IF EXISTS public.discovery_seen;
+DROP TABLE IF EXISTS public._sqlx_migrations_checksum_backup_20260531;
+DROP TABLE IF EXISTS public._sqlx_migrations_checksum_backup_20260602;
+"
 
 echo "--- 5. Pruning and compacting worker_instances (641 MB -> <1 MB) ---"
 run_psql -c "
@@ -126,25 +148,27 @@ END
 \$\$;
 "
 if [[ "$(run_psql -Atc "SELECT to_regclass('public.worker_instances') IS NOT NULL;")" == "t" ]]; then
-  run_psql -c "VACUUM (FULL, ANALYZE) public.worker_instances;"
+  run_psql \
+    -c "SET statement_timeout = '0';" \
+    -c "VACUUM (FULL, ANALYZE) public.worker_instances;"
 fi
 
 echo "--- 6. Reindexing bloated v2 borrow tables and leases concurrently ---"
 for tbl in borrow_interaction_buckets_v2 borrow_interaction_trends worker_account_leases; do
   if [[ "$(run_psql -Atc "SELECT to_regclass('public.${tbl}') IS NOT NULL;")" == "t" ]]; then
     echo "Reindexing public.${tbl} concurrently..."
-    run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; SET statement_timeout = '0'; REINDEX TABLE CONCURRENTLY public.\"${tbl}\";"
+    run_psql \
+      -c "SET lock_timeout = '${LOCK_TIMEOUT}';" \
+      -c "SET statement_timeout = '0';" \
+      -c "REINDEX TABLE CONCURRENTLY public.\"${tbl}\";"
   fi
 done
 
 echo "--- 7. Creating partial index for completed-task retention cleanup concurrently ---"
-run_psql -c "
-SET lock_timeout = '${LOCK_TIMEOUT}';
-SET statement_timeout = '0';
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tasks_cleanup_completed_updated
-  ON public.tasks (updated_at ASC, id ASC)
-  WHERE status = 'completed';
-"
+run_psql \
+  -c "SET lock_timeout = '${LOCK_TIMEOUT}';" \
+  -c "SET statement_timeout = '0';" \
+  -c "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tasks_cleanup_completed_updated ON public.tasks (updated_at ASC, id ASC) WHERE status = 'completed';"
 
 run_psql -c "SELECT pg_size_pretty(pg_database_size(current_database())) AS size_after;"
 echo "=== Phase 1 cleanup complete ==="

@@ -46,7 +46,9 @@ elif [[ "$ALLOW_VACUUM_FULL" == "true" ]]; then
   echo "Using maintenance-window VACUUM (FULL, ANALYZE) (--allow-vacuum-full set)..."
   for tbl in "${TABLES[@]}"; do
     echo "Compacting public.${tbl} with VACUUM (FULL, ANALYZE)..."
-    run_psql -c "SET statement_timeout = '0'; VACUUM (FULL, ANALYZE) public.\"${tbl}\";"
+    run_psql \
+      -c "SET statement_timeout = '0';" \
+      -c "VACUUM (FULL, ANALYZE) public.\"${tbl}\";"
     run_psql -c "SELECT '${tbl}' AS table_name, pg_size_pretty(pg_total_relation_size('public.${tbl}')) AS new_total;"
   done
 else

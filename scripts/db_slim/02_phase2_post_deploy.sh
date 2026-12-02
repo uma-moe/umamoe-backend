@@ -21,7 +21,10 @@ run_psql -c "SELECT pg_size_pretty(pg_database_size(current_database())) AS size
 echo "--- 1. Dropping workers-retired indexes concurrently ---"
 for idx in idx_trainer_update_priority_refresh idx_tasks_account_status; do
   echo "Dropping index $idx..."
-  run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; SET statement_timeout = '0'; DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
+  run_psql \
+    -c "SET lock_timeout = '${LOCK_TIMEOUT}';" \
+    -c "SET statement_timeout = '0';" \
+    -c "DROP INDEX CONCURRENTLY IF EXISTS public.\"${idx}\";"
 done
 
 echo "--- 2. Setting trainer fillfactor = 95 ---"
@@ -88,7 +91,9 @@ SQL
   if [[ "$deleted" -gt 0 ]]; then
     if [[ "$since_vacuum" -ge "$VACUUM_EVERY_ROWS" ]]; then
       echo "Running incremental VACUUM public.team_stadium after ${since_vacuum} deleted rows..."
-      run_psql -c "SET statement_timeout = '0'; VACUUM public.team_stadium;"
+      run_psql \
+        -c "SET statement_timeout = '0';" \
+        -c "VACUUM public.team_stadium;"
       since_vacuum=0
     fi
     sleep 0.2
@@ -100,7 +105,9 @@ SQL
 done
 
 echo "--- 6. Vacuuming team_stadium to free dead tuple space ---"
-run_psql -c "SET statement_timeout = '0'; VACUUM (ANALYZE) public.team_stadium;"
+run_psql \
+  -c "SET statement_timeout = '0';" \
+  -c "VACUUM (ANALYZE) public.team_stadium;"
 
 echo "--- 7. Checking tasks backlog and reindexing tasks if clean ---"
 expired_tasks=$(
@@ -114,7 +121,10 @@ expired_tasks=$(
 echo "Expired completed tasks remaining (>36h): ${expired_tasks}"
 if [[ "$expired_tasks" -lt 100000 ]]; then
   echo "Reindexing public.tasks concurrently..."
-  run_psql -c "SET lock_timeout = '${LOCK_TIMEOUT}'; SET statement_timeout = '0'; REINDEX TABLE CONCURRENTLY public.tasks;"
+  run_psql \
+    -c "SET lock_timeout = '${LOCK_TIMEOUT}';" \
+    -c "SET statement_timeout = '0';" \
+    -c "REINDEX TABLE CONCURRENTLY public.tasks;"
 else
   echo "Skipping REINDEX tasks until umamoe-backend retention drains the backlog (<100k)."
 fi
