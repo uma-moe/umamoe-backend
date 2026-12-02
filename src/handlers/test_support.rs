@@ -26,6 +26,7 @@ pub fn state_with(db: PgPool) -> AppState {
         redis_store: None,
         user_writes_disabled: false,
         simulator: None,
+        r2: None,
     }
 }
 
