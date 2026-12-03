@@ -61,6 +61,10 @@ pub enum TrustTier {
 }
 
 impl TrustTier {
+    /// Computes trust from the resolved user-level history (`ApiKeyRecord.created_at`
+    /// is the user's earliest clean key and `active_days` is their peak active days
+    /// across keys, so Established users keep their tier across key rotations while
+    /// brand-new accounts stay in strict Probation).
     pub fn for_key(key: Option<&ApiKeyRecord>, now: DateTime<Utc>) -> Self {
         let Some(key) = key else {
             return Self::Probation;
@@ -68,7 +72,7 @@ impl TrustTier {
         let age_days = (now - key.created_at).num_days();
         if age_days < 14 || key.active_days < 7 {
             Self::Probation
-        } else if age_days >= 45 && key.active_days >= 21 {
+        } else if age_days >= 30 && key.active_days >= 14 {
             Self::Established
         } else {
             Self::Standard
@@ -79,7 +83,7 @@ impl TrustTier {
         match self {
             Self::Probation => base / 2,
             Self::Standard => base,
-            Self::Established => base.saturating_add(base / 2),
+            Self::Established => base.saturating_mul(3),
         }
     }
 
@@ -148,17 +152,17 @@ impl Default for ShadowConfig {
             archive_probation_threshold: 100,
             daily_request_alert: 30_000,
             daily_request_threshold: 40_000,
-            distinct_circles_7d_alert: 6_000,
-            distinct_circles_7d_threshold: 10_000,
-            search_24h_alert: 3_500,
-            search_24h_threshold: 8_000,
-            distinct_profiles_24h_alert: 5_000,
+            distinct_circles_7d_alert: 8_000,
+            distinct_circles_7d_threshold: 12_000,
+            search_24h_alert: 5_000,
+            search_24h_threshold: 10_000,
+            distinct_profiles_24h_alert: 6_000,
             distinct_profiles_24h_threshold: 12_000,
             ip_ttl_days: 14,
             ip_roam_ttl_days: 7,
             ip_multi_account_threshold: 3,
-            ip_multi_account_min_reqs: 10_000,
-            baseline_spike_min_reqs: 5_000,
+            ip_multi_account_min_reqs: 15_000,
+            baseline_spike_min_reqs: 10_000,
             baseline_spike_alert_mult: 6.0,
             baseline_spike_shadow_mult: 10.0,
             alert_webhook_url: None,
@@ -211,11 +215,11 @@ impl ShadowConfig {
             ),
             daily_request_alert: env_u64("SHADOW_DAILY_REQUEST_ALERT", 30_000),
             daily_request_threshold: env_u64("SHADOW_DAILY_REQUEST_THRESHOLD", 40_000),
-            distinct_circles_7d_alert: env_u64("SHADOW_DISTINCT_CIRCLES_7D_ALERT", 6_000),
-            distinct_circles_7d_threshold: env_u64("SHADOW_DISTINCT_CIRCLES_7D_THRESHOLD", 10_000),
-            search_24h_alert: env_u64("SHADOW_SEARCH_24H_ALERT", 3_500),
-            search_24h_threshold: env_u64("SHADOW_SEARCH_24H_THRESHOLD", 8_000),
-            distinct_profiles_24h_alert: env_u64("SHADOW_DISTINCT_PROFILES_24H_ALERT", 5_000),
+            distinct_circles_7d_alert: env_u64("SHADOW_DISTINCT_CIRCLES_7D_ALERT", 8_000),
+            distinct_circles_7d_threshold: env_u64("SHADOW_DISTINCT_CIRCLES_7D_THRESHOLD", 12_000),
+            search_24h_alert: env_u64("SHADOW_SEARCH_24H_ALERT", 5_000),
+            search_24h_threshold: env_u64("SHADOW_SEARCH_24H_THRESHOLD", 10_000),
+            distinct_profiles_24h_alert: env_u64("SHADOW_DISTINCT_PROFILES_24H_ALERT", 6_000),
             distinct_profiles_24h_threshold: env_u64(
                 "SHADOW_DISTINCT_PROFILES_24H_THRESHOLD",
                 12_000,
@@ -223,8 +227,8 @@ impl ShadowConfig {
             ip_ttl_days: env_i64("SHADOW_IP_TTL_DAYS", 14).max(1),
             ip_roam_ttl_days: env_i64("SHADOW_IP_ROAM_TTL_DAYS", 7).max(1),
             ip_multi_account_threshold: env_u64("SHADOW_IP_MULTI_ACCOUNT_THRESHOLD", 3).max(2),
-            ip_multi_account_min_reqs: env_u64("SHADOW_IP_MULTI_ACCOUNT_MIN_REQS", 10_000),
-            baseline_spike_min_reqs: env_u64("SHADOW_BASELINE_SPIKE_MIN_REQS", 5_000),
+            ip_multi_account_min_reqs: env_u64("SHADOW_IP_MULTI_ACCOUNT_MIN_REQS", 15_000),
+            baseline_spike_min_reqs: env_u64("SHADOW_BASELINE_SPIKE_MIN_REQS", 10_000),
             baseline_spike_alert_mult: env_f64("SHADOW_BASELINE_SPIKE_ALERT_MULT", 6.0),
             baseline_spike_shadow_mult: env_f64("SHADOW_BASELINE_SPIKE_SHADOW_MULT", 10.0),
             alert_webhook_url: env_non_empty("SHADOW_ALERT_WEBHOOK_URL"),
@@ -243,9 +247,11 @@ impl ShadowConfig {
     pub fn archive_thresholds(&self, tier: TrustTier) -> (u64, u64) {
         match tier {
             TrustTier::Probation => (self.archive_probation_alert, self.archive_probation_threshold),
-            TrustTier::Standard | TrustTier::Established => {
-                (self.archive_alert, self.archive_threshold)
-            }
+            TrustTier::Standard => (self.archive_alert, self.archive_threshold),
+            TrustTier::Established => (
+                self.archive_alert.saturating_mul(2),
+                self.archive_threshold.saturating_mul(2),
+            ),
         }
     }
 }
@@ -772,6 +778,11 @@ async fn maybe_send_alert(ctx: AlertContext<'_>) {
     let key_name = ctx.api_key.map(|k| k.name.clone());
     let user_id = ctx.api_key.map(|k| k.user_id.to_string());
     let ua = truncate_chars(ctx.user_agent.trim(), 160);
+    let ua_display = if ua.is_empty() {
+        "-".to_string()
+    } else {
+        ua.replace('`', "'")
+    };
     let client_ip = ctx.client_ip.to_string();
     let reason = ctx.rule.to_string();
     let action = ctx.action.to_string();
@@ -788,7 +799,7 @@ async fn maybe_send_alert(ctx: AlertContext<'_>) {
         key_prefix.as_deref().unwrap_or("-"),
         user_id.as_deref().unwrap_or("-"),
         client_ip,
-        ua,
+        ua_display,
         path,
         metrics,
     );
@@ -897,6 +908,20 @@ pub async fn evaluate_shadow_decision_with_config(
                 whitelisted: true,
             };
         }
+    }
+
+    // Only evaluate shadow triggers on scrape-surface routes that actually scramble data.
+    // Unrelated routes (e.g. /api/v4/partner/lookup, /api/sim/*, /api/carat-planner/*)
+    // must never trigger IP tainting, DB shadowing, or shadow webhook alerts.
+    let telemetry = extract_request_telemetry_at(method, path, query, now);
+    if !telemetry.is_scrape_surface {
+        return ShadowDecision {
+            active: false,
+            seed_key,
+            reason: None,
+            api_key_id,
+            whitelisted: false,
+        };
     }
 
     let user_agent = headers
@@ -1065,31 +1090,27 @@ pub async fn evaluate_shadow_decision_with_config(
     }
 
     // ── Gate C: Trust-Scaled Automatic Behavioral Triggers ──────────────────
-    let telemetry = extract_request_telemetry_at(method, path, query, now);
-    if !telemetry.is_scrape_surface {
-        return ShadowDecision {
-            active: false,
-            seed_key,
-            reason: None,
-            api_key_id,
-            whitelisted: false,
-        };
-    }
-
     let redis = state.redis_store.as_ref();
     let ip_subject = format!("ip:{ip_hash}");
 
     // Track distinct non-whitelisted user_ids per IP for Gate 6 and IP trust tier scaling.
+    // Skip non-taintable / shared proxy egress IPs (e.g. Cloudflare Workers 2a06:98c0:3600::103)
+    // so unrelated accounts behind a shared egress never collide on IP counters.
+    let taintable_ip = is_valid_taintable_ip(client_ip);
     let ip_distinct_users = if let Some(key) = api_key {
-        let ip_users_key =
-            shadow_redis_key(redis, "shadow:ip_users", &format!("{ip_hash}:{date_str}"));
-        pfadd_and_count(redis, &ip_users_key, &key.user_id.to_string(), 48 * 3600).await
+        if taintable_ip {
+            let ip_users_key =
+                shadow_redis_key(redis, "shadow:ip_users", &format!("{ip_hash}:{date_str}"));
+            pfadd_and_count(redis, &ip_users_key, &key.user_id.to_string(), 48 * 3600).await
+        } else {
+            0
+        }
     } else {
         0
     };
 
     // Build subjects to evaluate:
-    // - Keyed: BOTH user:{user_id} (at key's TrustTier) AND ip:{ip_hash}:
+    // - Keyed: BOTH user:{user_id} (at key's TrustTier) AND ip:{ip_hash} (when taintable):
     //   - If multiple accounts share the IP (ip_distinct_users >= 2): Probation (0.5x) to catch burner farms.
     //   - If a single Established key owns the IP: Established (1.5x) so Established grace is not capped at 1.0x.
     //   - Otherwise: Standard (1.0x).
@@ -1098,7 +1119,7 @@ pub async fn evaluate_shadow_decision_with_config(
     let mut subjects: Vec<(String, TrustTier, bool)> = Vec::with_capacity(2);
     if let Some(key) = api_key {
         subjects.push((format!("user:{}", key.user_id), user_tier, true));
-        if is_valid_taintable_ip(client_ip) {
+        if taintable_ip {
             let ip_tier = if ip_distinct_users >= 2 {
                 TrustTier::Probation
             } else if user_tier == TrustTier::Established {
@@ -1573,24 +1594,29 @@ async fn finalize_trigger(
         );
     }
 
-    maybe_send_alert(AlertContext {
-        config,
-        redis: state.redis_store.as_ref(),
-        subject: seed_key,
-        rule: reason,
-        action: if config.dry_run {
-            "dry_run_shadow"
-        } else {
-            "auto_shadow"
-        },
-        date_str,
-        api_key,
-        client_ip,
-        user_agent,
-        path,
-        metrics,
-    })
-    .await;
+    // Only send Discord webhooks for new/actionable shadow triggers — skip ongoing daily
+    // repeats for already-shadowed accounts (`db_shadow_mode`) and transient non-persisted
+    // `tainted_ip` hits so the alert channel stays high-signal.
+    if !matches!(reason, "db_shadow_mode" | "tainted_ip") {
+        maybe_send_alert(AlertContext {
+            config,
+            redis: state.redis_store.as_ref(),
+            subject: seed_key,
+            rule: reason,
+            action: if config.dry_run {
+                "dry_run_shadow"
+            } else {
+                "auto_shadow"
+            },
+            date_str,
+            api_key,
+            client_ip,
+            user_agent,
+            path,
+            metrics,
+        })
+        .await;
+    }
 
     ShadowDecision {
         active: !config.dry_run,
@@ -1719,31 +1745,128 @@ mod tests {
             TrustTier::Standard
         );
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(60, 20, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(45, 13, 0, false)), now),
             TrustTier::Standard
         );
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(45, 21, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(30, 14, 0, false)), now),
             TrustTier::Established
         );
 
-        assert_eq!(TrustTier::Probation.scale_threshold(40_000), 20_000);
-        assert_eq!(TrustTier::Standard.scale_threshold(40_000), 40_000);
-        assert_eq!(TrustTier::Established.scale_threshold(40_000), 60_000);
-
-        assert_eq!(TrustTier::Probation.scale_threshold(10_000), 5_000);
-        assert_eq!(TrustTier::Established.scale_threshold(10_000), 15_000);
-
-        assert_eq!(TrustTier::Probation.scale_threshold(8_000), 4_000);
-        assert_eq!(TrustTier::Established.scale_threshold(8_000), 12_000);
-
-        assert_eq!(TrustTier::Probation.scale_threshold(12_000), 6_000);
-        assert_eq!(TrustTier::Established.scale_threshold(12_000), 18_000);
-
         let cfg = ShadowConfig::default();
+        assert_eq!(TrustTier::Probation.scale_threshold(cfg.daily_request_threshold), 20_000);
+        assert_eq!(TrustTier::Standard.scale_threshold(cfg.daily_request_threshold), 40_000);
+        assert_eq!(TrustTier::Established.scale_threshold(cfg.daily_request_threshold), 120_000);
+
+        assert_eq!(TrustTier::Probation.scale_threshold(cfg.distinct_circles_7d_threshold), 6_000);
+        assert_eq!(TrustTier::Standard.scale_threshold(cfg.distinct_circles_7d_threshold), 12_000);
+        assert_eq!(TrustTier::Established.scale_threshold(cfg.distinct_circles_7d_threshold), 36_000);
+
+        assert_eq!(TrustTier::Probation.scale_threshold(cfg.search_24h_threshold), 5_000);
+        assert_eq!(TrustTier::Standard.scale_threshold(cfg.search_24h_threshold), 10_000);
+        assert_eq!(TrustTier::Established.scale_threshold(cfg.search_24h_threshold), 30_000);
+
+        assert_eq!(TrustTier::Probation.scale_threshold(cfg.distinct_profiles_24h_threshold), 6_000);
+        assert_eq!(TrustTier::Established.scale_threshold(cfg.distinct_profiles_24h_threshold), 36_000);
+
         assert_eq!(cfg.archive_thresholds(TrustTier::Probation), (50, 100));
         assert_eq!(cfg.archive_thresholds(TrustTier::Standard), (150, 300));
-        assert_eq!(cfg.archive_thresholds(TrustTier::Established), (150, 300));
+        assert_eq!(cfg.archive_thresholds(TrustTier::Established), (300, 600));
+    }
+
+    #[tokio::test]
+    async fn shared_proxy_ips_are_never_tainted_or_cross_accounted() {
+        assert!(!is_valid_taintable_ip("2a06:98c0:3600::103"));
+        assert!(!is_valid_taintable_ip("2a06:98c0:3600:0000:0000:0000:0000:0103"));
+        assert!(!is_valid_taintable_ip("127.0.0.1"));
+        assert!(!is_valid_taintable_ip("10.0.0.5"));
+        assert!(!is_valid_taintable_ip("::1"));
+        assert!(!is_valid_taintable_ip("::ffff:127.0.0.1"));
+        assert!(!is_valid_taintable_ip("unknown"));
+        assert!(is_valid_taintable_ip("203.0.113.55"));
+        assert!(is_valid_taintable_ip("2001:db8::1"));
+
+        clear_local_shadow_stores();
+        api_key::clear_shadowed_ip_cache();
+
+        let state = lazy_state();
+        let mut cfg = ShadowConfig::default();
+        cfg.allowed_keys_file = PathBuf::from("nonexistent-allow-list-cf-worker-test");
+        cfg.blocked_networks_file = None;
+        cfg.daily_request_threshold = 4; // Probation: 2
+        cfg.daily_request_alert = 2;
+        cfg.ip_multi_account_threshold = 2;
+        cfg.ip_multi_account_min_reqs = 2;
+
+        let now = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let headers = HeaderMap::new();
+
+        // Noisy Cloudflare Worker account trips its own user_id gate on 2a06:98c0:3600::103
+        let noisy_worker = key_with(1, 0, 0, false);
+        let mut noisy_tripped = false;
+        for _ in 0..4 {
+            let d = evaluate_shadow_decision_with_config(
+                &state,
+                &cfg,
+                &headers,
+                &Method::GET,
+                "/api/v3/search",
+                "q=test",
+                "2a06:98c0:3600::103",
+                Some("uma_k_noisy_cf_worker_00000000000"),
+                Some(&noisy_worker),
+                now,
+            )
+            .await;
+            if d.active {
+                noisy_tripped = true;
+                break;
+            }
+        }
+        assert!(noisy_tripped, "noisy worker must still trip its own user gate");
+
+        // Unrelated Probation user arriving from the same Cloudflare Workers egress IP
+        // must NOT be shadowed by ip_multi_account or tainted_ip_new_key.
+        let innocent_worker = key_with(1, 0, 0, false);
+        let d_innocent = evaluate_shadow_decision_with_config(
+            &state,
+            &cfg,
+            &headers,
+            &Method::GET,
+            "/api/v3/search",
+            "q=nishino",
+            "2a06:98c0:3600::103",
+            Some("uma_k_innocent_cf_worker_00000000"),
+            Some(&innocent_worker),
+            now,
+        )
+        .await;
+        assert!(
+            !d_innocent.active,
+            "unrelated Cloudflare Worker must never be shadowed via shared egress IP, got reason={:?}",
+            d_innocent.reason
+        );
+
+        // Non-scrape endpoints like /api/v4/partner/lookup must never evaluate shadow gates
+        // even for a DB-shadowed key.
+        let shadowed_key = key_with(30, 14, 0, true);
+        let d_partner = evaluate_shadow_decision_with_config(
+            &state,
+            &cfg,
+            &headers,
+            &Method::GET,
+            "/api/v4/partner/lookup",
+            "",
+            "203.0.113.55",
+            Some("uma_k_shadowed_partner_0000000000"),
+            Some(&shadowed_key),
+            now,
+        )
+        .await;
+        assert!(!d_partner.active);
+        assert!(d_partner.reason.is_none());
     }
 
     #[test]
@@ -2002,7 +2125,7 @@ mod tests {
         config.blocked_networks_file = None;
         // Scale down thresholds for fast deterministic testing
         config.daily_request_alert = 8;
-        config.daily_request_threshold = 10; // Probation: 5, Standard: 10, Established: 15
+        config.daily_request_threshold = 10; // Probation: 5, Standard: 10, Established: 30
         config.archive_probation_alert = 2;
         config.archive_probation_threshold = 3;
         config.archive_alert = 4;
@@ -2040,11 +2163,11 @@ mod tests {
         }
         assert_eq!(tripped_at, Some((6, Some("daily_volume".to_string()))));
 
-        // Established key (age 60d, active 30d) on ONE static IP gets its full 1.5x grace:
-        // does NOT trip at 1..=15, trips on request #16 (> 15).
+        // Established key (age 60d, active 30d) on ONE static IP gets its full 3.0x grace:
+        // does NOT trip at 1..=30, trips on request #31 (> 30).
         let est_key = key_with(60, 30, 0, false);
         let mut est_tripped_at = None;
-        for i in 1..=18 {
+        for i in 1..=34 {
             let d = evaluate_shadow_decision_with_config(
                 &state,
                 &config,
@@ -2063,7 +2186,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(est_tripped_at, Some((16, Some("daily_volume".to_string()))));
+        assert_eq!(est_tripped_at, Some((31, Some("daily_volume".to_string()))));
 
         // Sleeper Established key with baseline=10 (clamped to min 50 -> 10x = 500? Wait: let's set min_reqs=500)
         let mut spike_cfg = config.clone();
@@ -2782,6 +2905,32 @@ mod tests {
                 "Established key on tainted NAT IP must not be permanently DB-tainted"
             );
 
+            // Rotating a key (revoking old key, minting brand-new active_days=0 key today)
+            // MUST preserve Established trust tier at the user_id level!
+            sqlx::query("UPDATE api_keys SET revoked = TRUE WHERE id = $1")
+                .bind(est_key_id)
+                .execute(&db)
+                .await?;
+            let rotated_est_key_id = Uuid::new_v4();
+            let rotated_est_raw = format!("uma_k_est_rot_key_{}", rotated_est_key_id.simple());
+            sqlx::query(
+                "INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, created_at, active_days)
+                 VALUES ($1, $2, 'est-rotated', $3, $4, NOW(), 0)",
+            )
+            .bind(rotated_est_key_id)
+            .bind(est_user)
+            .bind(api_key::hash_api_key(&rotated_est_raw))
+            .bind(&rotated_est_raw[..14])
+            .execute(&db)
+            .await?;
+            let rotated_rec = api_key::resolve_api_key(&db, &rotated_est_raw).await?.unwrap();
+            assert_eq!(
+                TrustTier::for_key(Some(&rotated_rec), Utc::now()),
+                TrustTier::Established,
+                "Established user rotating to a brand-new key must retain Established trust tier"
+            );
+            assert_eq!(rotated_rec.active_days, 30);
+
             // Whitelisted key in allowed-keys.txt bypasses that tainted IP cleanly!
             tokio::fs::write(
                 &wl_file,
@@ -2996,6 +3145,26 @@ mod tests {
                     ingested_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
                 );
                 CREATE TABLE veteran_pins (account_id TEXT, trained_chara_id BIGINT);
+                CREATE TABLE trainer_cm_results (
+                    account_id TEXT, cm_id INT, round_no INT, league INT, group_id INT,
+                    wins INT, losses INT, final_rank INT, team_json JSONB,
+                    recorded_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
+                );
+                CREATE TABLE trainer_achievements (
+                    account_id TEXT, kind TEXT, item_id INT, meta_json JSONB,
+                    unlocked_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
+                );
+                CREATE TABLE trainer_run_analytics_rollup (
+                    account_id TEXT, run_mode TEXT, run_count BIGINT,
+                    best_rank_score BIGINT, total_sparks_3star BIGINT, last_run_at TIMESTAMPTZ
+                );
+                CREATE TABLE trainer_loh_results (
+                    account_id TEXT, heroes_id INT, region TEXT, stage INT, stage_step INT,
+                    league_rank INT, league_score INT, ranking INT, perfect_league_score INT,
+                    is_finalist BOOLEAN, hero_gauge INT, hero_skill_id INT, honor_chara_id INT,
+                    team_name TEXT, own_team_json JSONB, final_info_json JSONB,
+                    updated_at TIMESTAMPTZ
+                );
                 "#,
             )
             .execute(&db)

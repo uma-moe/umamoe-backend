@@ -161,9 +161,51 @@ pub fn hash_client_ip(client_ip: &str) -> String {
     hex::encode(&digest[..16])
 }
 
+/// Returns true if `client_ip` is a valid, individually attributable public IP
+/// suitable for `shadowed_ips` tainting and IP-scoped behavioral counters.
+///
+/// Excludes loopback, private, link-local, unique-local, unspecified, multicast,
+/// broadcast, and shared multi-tenant proxy egress ranges such as Cloudflare Workers'
+/// cross-zone subrequest IPv6 prefix (`2a06:98c0:3600::/48`, notably
+/// `2a06:98c0:3600::103`), so one noisy Worker never poisons unrelated Workers.
 pub fn is_valid_taintable_ip(client_ip: &str) -> bool {
+    fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
+        !(v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast())
+    }
+
     let trimmed = client_ip.trim();
-    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown")
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return false;
+    }
+    let Ok(ip) = trimmed.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let segs = v6.segments();
+            // Unique-local (fc00::/7) and link-local (fe80::/10)
+            if (segs[0] & 0xfe00) == 0xfc00 || (segs[0] & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            // Cloudflare Workers cross-zone subrequest shared egress (2a06:98c0:3600::/48)
+            if segs[0] == 0x2a06 && segs[1] == 0x98c0 && segs[2] == 0x3600 {
+                return false;
+            }
+            true
+        }
+    }
 }
 
 pub fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -184,11 +226,32 @@ pub async fn resolve_api_key(
 ) -> Result<Option<ApiKeyRecord>, sqlx::Error> {
     let key_hash = hash_api_key(raw_key);
 
+    // Compute trust inputs (earliest created_at, max active_days, max baseline) across all
+    // non-shadowed keys belonging to the same user_id so Established API users keep their
+    // trust tier when rotating keys or adding a dedicated worker key, while brand-new burner
+    // accounts still start in Probation.
     let full_row = sqlx::query(
         r#"
-        SELECT id, user_id, name, key_prefix, shadow_mode, created_at, active_days, baseline_daily_requests
-        FROM api_keys
-        WHERE key_hash = $1 AND revoked = FALSE
+        SELECT
+            k.id,
+            k.user_id,
+            k.name,
+            k.key_prefix,
+            k.shadow_mode,
+            COALESCE(
+                (SELECT MIN(u.created_at) FROM api_keys u WHERE u.user_id = k.user_id AND u.shadow_mode = FALSE),
+                k.created_at
+            ) AS created_at,
+            COALESCE(
+                (SELECT MAX(u.active_days) FROM api_keys u WHERE u.user_id = k.user_id AND u.shadow_mode = FALSE),
+                k.active_days
+            ) AS active_days,
+            COALESCE(
+                (SELECT MAX(u.baseline_daily_requests) FROM api_keys u WHERE u.user_id = k.user_id AND u.shadow_mode = FALSE),
+                k.baseline_daily_requests
+            ) AS baseline_daily_requests
+        FROM api_keys k
+        WHERE k.key_hash = $1 AND k.revoked = FALSE
         "#,
     )
     .bind(&key_hash)
