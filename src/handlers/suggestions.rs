@@ -26,6 +26,8 @@ const WEBHOOK_URL_ENV: &str = "DISCORD_SUGGESTION_WEBHOOK_URL";
 const MESSAGE_MAX: usize = 2000;
 /// Free-text metadata is capped so a client cannot pad the Discord embed.
 const METADATA_MAX: usize = 512;
+/// A Discord handle is short, so the contact field is capped harder than the rest.
+const CONTACT_MAX: usize = 64;
 /// Per-IP submission cap, tighter than the middleware's global write limit.
 const RATE_LIMIT_MAX: u32 = 3;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -64,6 +66,9 @@ pub(crate) struct SuggestionPayload {
     route: Option<String>,
     #[serde(default)]
     version: Option<String>,
+    /// Optional Discord handle so the team can ask a follow up question.
+    #[serde(default)]
+    contact: Option<String>,
 }
 
 fn json_error(status: StatusCode, error: &str) -> Response {
@@ -93,6 +98,17 @@ fn clip(value: &str) -> String {
     value.trim().chars().take(METADATA_MAX).collect()
 }
 
+/// Contact is rendered inside a code span, so backticks are dropped: one would
+/// close the span and let a client inject markdown into the embed.
+fn clip_contact(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|character| *character != '`')
+        .take(CONTACT_MAX)
+        .collect()
+}
+
 async fn forward_to_discord(
     state: &AppState,
     webhook_url: &str,
@@ -108,6 +124,16 @@ async fn forward_to_discord(
     if let Some(version) = payload.version.as_deref().map(clip) {
         if !version.is_empty() {
             fields.push(json!({ "name": "Version", "value": version, "inline": true }));
+        }
+    }
+    // Contact sits beside route and version so the three share one inline row.
+    if let Some(contact) = payload.contact.as_deref().map(clip_contact) {
+        if !contact.is_empty() {
+            fields.push(json!({
+                "name": "Contact",
+                "value": format!("`{contact}`"),
+                "inline": true
+            }));
         }
     }
     if let Some(user_agent) = user_agent.map(clip) {
@@ -190,4 +216,31 @@ pub async fn submit_suggestion(
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/suggestions", post(submit_suggestion))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_is_trimmed_and_drops_backticks() {
+        assert_eq!(clip_contact("  @someone  "), "@someone");
+        assert_eq!(clip_contact("`@someone`"), "@someone");
+    }
+
+    #[test]
+    fn contact_beyond_the_cap_is_clipped() {
+        let long = "a".repeat(CONTACT_MAX + 10);
+
+        assert_eq!(clip_contact(&long).chars().count(), CONTACT_MAX);
+    }
+
+    #[test]
+    fn a_client_that_sends_no_contact_still_deserializes() {
+        let payload: SuggestionPayload =
+            serde_json::from_str(r#"{"category":"bug","message":"The charts are blank"}"#)
+                .expect("payload without contact");
+
+        assert!(payload.contact.is_none());
+    }
 }
