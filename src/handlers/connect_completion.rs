@@ -120,6 +120,10 @@ async fn finish_connect(
     let mut tx = db.begin().await?;
 
     let Some(owner) = login_owner(&mut tx, pending, RowLock::None).await? else {
+        if !lock_user(&mut tx, pending.claimant).await? {
+            return Err(AppError::NotFound("User not found".into()));
+        }
+
         link_new_login(&mut tx, pending).await?;
         tx.commit().await?;
         info!(
@@ -134,16 +138,29 @@ async fn finish_connect(
         return Ok(ConnectOutcome::Connected { provider });
     }
 
-    // The owner is locked before its login, the order account deletion takes them in.
-    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(owner)
-        .fetch_optional(&mut *tx)
-        .await?;
+    // Lock both user rows in ascending UUID order before touching logins, matching
+    // account deletion and disconnect locking so concurrent mutations cannot deadlock.
+    let (first, second) = if owner < pending.claimant {
+        (owner, pending.claimant)
+    } else {
+        (pending.claimant, owner)
+    };
+    let first_exists = lock_user(&mut tx, first).await?;
+    let second_exists = lock_user(&mut tx, second).await?;
+    let claimant_exists = if pending.claimant == first {
+        first_exists
+    } else {
+        second_exists
+    };
+    if !claimant_exists {
+        return Err(AppError::NotFound("User not found".into()));
+    }
+
     if login_owner(&mut tx, pending, RowLock::ForUpdate).await? != Some(owner) {
         return Err(AppError::BadRequest(LOGIN_CHANGED_MESSAGE.into()));
     }
 
-    let other_account = match other_account_standing(&mut tx, owner).await? {
+    let other_account = match other_account_standing(&mut tx, owner, pending).await? {
         Standing::HasSavedData => return Ok(ConnectOutcome::Blocked { provider }),
         Standing::Unused => OtherAccount::Unused,
         Standing::HasOtherLogins => OtherAccount::HasOtherLogins,
@@ -167,6 +184,16 @@ async fn finish_connect(
     );
 
     Ok(ConnectOutcome::Connected { provider })
+}
+
+async fn lock_user(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<bool, sqlx::Error> {
+    let exists = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some();
+
+    Ok(exists)
 }
 
 enum RowLock {
@@ -288,13 +315,22 @@ enum Standing {
 async fn other_account_standing(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
+    pending: &PendingConnect,
 ) -> Result<Standing, sqlx::Error> {
-    let logins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_identities WHERE user_id = $1")
-        .bind(owner)
-        .fetch_one(&mut **tx)
-        .await?;
+    let has_other_login: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM user_identities \
+             WHERE user_id = $1 \
+               AND NOT (provider = $2 AND provider_user_id = $3) \
+         )",
+    )
+    .bind(owner)
+    .bind(&pending.provider)
+    .bind(&pending.provider_user_id)
+    .fetch_one(&mut **tx)
+    .await?;
 
-    if logins > 1 {
+    if has_other_login {
         return Ok(Standing::HasOtherLogins);
     }
 
@@ -305,21 +341,38 @@ async fn other_account_standing(
     Ok(Standing::Unused)
 }
 
-/// Whether any table that references `users` holds a row for the account, apart from its
-/// logins. The tables come from the catalog, so one added later counts without a change here.
+/// Whether any user-owned table holds a row for the account, apart from its logins.
+/// Combines catalog FK discovery (so tables added later count automatically) with an explicit
+/// list of core tables so a missing FK cannot cause an account with saved data to look unused.
 async fn has_saved_data(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     let references: Vec<(String, String)> = sqlx::query_as(
         r#"
-        SELECT c.conrelid::regclass::text, quote_ident(a.attname)::text
-        FROM pg_constraint c
-        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
-        WHERE c.contype = 'f'
-          AND c.confrelid = 'users'::regclass
-          AND cardinality(c.conkey) = 1
-          AND c.conrelid <> 'user_identities'::regclass
+        SELECT table_oid::regclass::text, quote_ident(column_name)::text
+        FROM (
+            SELECT c.conrelid AS table_oid, a.attname::text AS column_name
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+            WHERE c.contype = 'f'
+              AND c.confrelid = 'users'::regclass
+              AND cardinality(c.conkey) = 1
+              AND c.conrelid <> 'user_identities'::regclass
+            UNION
+            SELECT t.table_name::regclass AS table_oid, t.column_name
+            FROM (
+                VALUES
+                    ('linked_accounts', 'user_id'),
+                    ('api_keys', 'user_id'),
+                    ('companion_sessions', 'user_id'),
+                    ('user_bookmarks', 'user_id'),
+                    ('partner_inheritance', 'user_id'),
+                    ('carat_planner_states', 'user_id'),
+                    ('carat_plan_shares', 'user_id')
+            ) AS t(table_name, column_name)
+        ) refs
+        ORDER BY 1, 2
         "#,
     )
     .fetch_all(&mut **tx)
@@ -518,6 +571,8 @@ mod tests {
         let saved_rows = [
             "INSERT INTO linked_accounts (user_id, account_id) VALUES ($1, '123456789012')",
             "INSERT INTO api_keys (user_id, name, key_hash, key_prefix) VALUES ($1, 'Tool', $1::text, 'uma_k_t')",
+            "INSERT INTO companion_sessions (user_id, device_name, token_prefix, token_hash) \
+             VALUES ($1, 'Companion', 'uma_cmp_test', $1::text)",
             "INSERT INTO user_bookmarks (user_id, inheritance_id) VALUES ($1, 7)",
             "INSERT INTO partner_inheritance (user_id, account_id) VALUES ($1, '999999999999')",
             "INSERT INTO carat_planner_states (user_id, collection) VALUES ($1, '{}')",
@@ -547,6 +602,120 @@ mod tests {
         Ok(())
     }
 
+    async fn a_linked_account_still_blocks_move_when_fk_is_missing(
+        db: &PgPool,
+    ) -> anyhow::Result<()> {
+        let claimant = main_account(db, "claimant-no-fk").await?;
+        let in_use = insert_user(db, "in-use-no-fk").await?;
+        add_login(db, in_use, PROVIDER, "discord-no-fk").await?;
+        sqlx::query(
+            "INSERT INTO linked_accounts (user_id, account_id, verification_status) \
+             VALUES ($1, '937484277830', 'verified')",
+        )
+        .bind(in_use)
+        .execute(db)
+        .await?;
+
+        sqlx::raw_sql("ALTER TABLE linked_accounts DROP CONSTRAINT linked_accounts_user_id_fkey")
+            .execute(db)
+            .await?;
+
+        let token = remember(&pending_login(claimant, "discord-no-fk")).unwrap();
+        let reply = complete(db, claimant, &token, true).await;
+
+        assert_eq!(
+            reply.body,
+            json!({ "status": "blocked", "provider": PROVIDER })
+        );
+        assert_eq!(login_holder(db, "discord-no-fk").await?, Some(in_use));
+        assert!(user_exists(db, in_use).await?);
+
+        // Verify the repair migration cleans up orphaned rows and restores the CASCADE FK.
+        let orphan_user = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO linked_accounts (user_id, account_id, verification_status) \
+             VALUES ($1, '999888777666', 'verified')",
+        )
+        .bind(orphan_user)
+        .execute(db)
+        .await?;
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261205000000_ensure_linked_accounts_fk_and_identity_uniqueness.sql"
+        ))
+        .execute(db)
+        .await?;
+
+        let orphan_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM linked_accounts WHERE user_id = $1")
+                .bind(orphan_user)
+                .fetch_one(db)
+                .await?;
+        let fk_restored: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM pg_constraint \
+                 WHERE contype = 'f' \
+                   AND conrelid = 'linked_accounts'::regclass \
+                   AND confrelid = 'users'::regclass \
+                   AND confdeltype = 'c' \
+             )",
+        )
+        .fetch_one(db)
+        .await?;
+
+        assert_eq!(orphan_left, 0);
+        assert!(fk_restored);
+
+        Ok(())
+    }
+
+    async fn disconnecting_keeps_at_least_one_login(db: &PgPool) -> anyhow::Result<()> {
+        let user = main_account(db, "disconnect-check").await?;
+        add_login(db, user, PROVIDER, "discord-disconnect").await?;
+
+        let disconnected = send(
+            auth_app(db.clone()),
+            "DELETE",
+            "/api/auth/disconnect/discord",
+            session_of(user),
+            None,
+        )
+        .await;
+        let missing = send(
+            auth_app(db.clone()),
+            "DELETE",
+            "/api/auth/disconnect/discord",
+            session_of(user),
+            None,
+        )
+        .await;
+        let last_login = send(
+            auth_app(db.clone()),
+            "DELETE",
+            "/api/auth/disconnect/google",
+            session_of(user),
+            None,
+        )
+        .await;
+
+        assert_eq!(disconnected.status, StatusCode::OK);
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(last_login.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            last_login.error(),
+            "Cannot disconnect your only login method"
+        );
+
+        let logins_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_identities WHERE user_id = $1")
+                .bind(user)
+                .fetch_one(db)
+                .await?;
+        assert_eq!(logins_left, 1);
+
+        Ok(())
+    }
+
     async fn a_second_login_of_one_provider_is_refused(db: &PgPool) -> anyhow::Result<()> {
         let claimant = main_account(db, "has-discord").await?;
         add_login(db, claimant, PROVIDER, "discord-first").await?;
@@ -572,6 +741,8 @@ mod tests {
             a_login_moves_from_an_unused_account_after_confirmation(&db).await?;
             a_login_moves_from_an_account_that_keeps_another_login(&db).await?;
             a_login_stays_with_an_account_that_has_saved_data(&db).await?;
+            a_linked_account_still_blocks_move_when_fk_is_missing(&db).await?;
+            disconnecting_keeps_at_least_one_login(&db).await?;
             a_second_login_of_one_provider_is_refused(&db).await
         }
         .await;
