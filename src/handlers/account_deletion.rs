@@ -118,6 +118,13 @@ pub(crate) async fn delete_user_in(
         .execute(&mut **tx)
         .await?;
 
+    // Explicit cleanup alongside ON DELETE CASCADE so linked game accounts can never be
+    // left orphaned if a database is missing the foreign key constraint.
+    sqlx::query("DELETE FROM linked_accounts WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+
     // Identities, linked accounts, API keys and their usage, bookmarks, saved partners and
     // carat planner data all reference users(id) with ON DELETE CASCADE.
     sqlx::query("DELETE FROM users WHERE id = $1")
@@ -501,6 +508,29 @@ mod tests {
         Ok(())
     }
 
+    async fn deletion_removes_linked_accounts_even_without_fk(db: &PgPool) -> anyhow::Result<()> {
+        let leaving = insert_user(db, "leaving-no-fk").await?;
+        add_login(db, leaving, "google", "google-leaving-no-fk").await?;
+        link_account(db, leaving, "555555555555", "verified").await?;
+
+        sqlx::raw_sql("ALTER TABLE linked_accounts DROP CONSTRAINT linked_accounts_user_id_fkey")
+            .execute(db)
+            .await?;
+
+        let reply = send_delete(auth_app(db.clone()), session_of(leaving)).await;
+
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261205000000_ensure_linked_accounts_fk_and_identity_uniqueness.sql"
+        ))
+        .execute(db)
+        .await?;
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(rows_for_user(db, "linked_accounts", leaving).await?, 0);
+
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires ACCOUNT_TEST_DATABASE_URL pointing to local PostgreSQL"]
     async fn deleting_an_account_leaves_other_users_and_game_data() -> anyhow::Result<()> {
@@ -511,7 +541,8 @@ mod tests {
             let accounts = seed_accounts(&db).await?;
 
             a_failed_deletion_removes_nothing(&db, accounts).await?;
-            deletion_removes_only_the_account_and_its_own_data(&db, accounts).await
+            deletion_removes_only_the_account_and_its_own_data(&db, accounts).await?;
+            deletion_removes_linked_accounts_even_without_fk(&db).await
         }
         .await;
 

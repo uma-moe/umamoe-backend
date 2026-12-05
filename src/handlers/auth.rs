@@ -1154,31 +1154,56 @@ async fn disconnect_provider(
     State(state): State<AppState>,
     Path(provider): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    // Must keep at least one identity
-    let count =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM user_identities WHERE user_id = $1")
-            .bind(user.user_id)
-            .fetch_one(&state.db)
-            .await?;
+    let mut tx = state.db.begin().await?;
 
-    if count <= 1 {
-        return Err(AppError::BadRequest(
-            "Cannot disconnect your only login method".into(),
-        ));
+    // Hold the user row so concurrent disconnects or login moves cannot leave zero logins.
+    let user_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user.user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+
+    if !user_exists {
+        return Err(AppError::NotFound("User not found".into()));
     }
 
-    let result = sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = $2")
-        .bind(user.user_id)
-        .bind(&provider)
-        .execute(&state.db)
-        .await?;
+    let has_provider: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_identities WHERE user_id = $1 AND provider = $2)",
+    )
+    .bind(user.user_id)
+    .bind(&provider)
+    .fetch_one(&mut *tx)
+    .await?;
 
-    if result.rows_affected() == 0 {
+    if !has_provider {
         return Err(AppError::NotFound(format!(
             "No {} identity found",
             provider
         )));
     }
+
+    let remaining_other_logins: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM user_identities WHERE user_id = $1 AND provider <> $2",
+    )
+    .bind(user.user_id)
+    .bind(&provider)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if remaining_other_logins == 0 {
+        return Err(AppError::BadRequest(
+            "Cannot disconnect your only login method".into(),
+        ));
+    }
+
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = $2")
+        .bind(user.user_id)
+        .bind(&provider)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
 
     info!("🔓 User {} disconnected {}", user.user_id, provider);
 
