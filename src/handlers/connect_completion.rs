@@ -730,6 +730,55 @@ mod tests {
         Ok(())
     }
 
+    async fn a_long_avatar_url_is_stored_on_users_and_identities(
+        db: &PgPool,
+    ) -> anyhow::Result<()> {
+        let long_avatar_url = format!("https://lh3.googleusercontent.com/{}", "a".repeat(600));
+        let claimant = main_account(db, "long-avatar").await?;
+
+        sqlx::query("UPDATE users SET avatar_url = $1 WHERE id = $2")
+            .bind(&long_avatar_url)
+            .bind(claimant)
+            .execute(db)
+            .await?;
+
+        let mut pending = pending_login(claimant, "discord-long-avatar");
+        pending.avatar_url = Some(long_avatar_url.clone());
+        let token = remember(&pending).unwrap();
+
+        let reply = complete(db, claimant, &token, false).await;
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.body,
+            json!({ "status": "connected", "provider": PROVIDER })
+        );
+
+        let stored_user_avatar: Option<String> =
+            sqlx::query_scalar("SELECT avatar_url FROM users WHERE id = $1")
+                .bind(claimant)
+                .fetch_one(db)
+                .await?;
+        let stored_identity_avatar: Option<String> = sqlx::query_scalar(
+            "SELECT avatar_url FROM user_identities WHERE provider = $1 AND provider_user_id = $2",
+        )
+        .bind(PROVIDER)
+        .bind("discord-long-avatar")
+        .fetch_one(db)
+        .await?;
+
+        assert_eq!(
+            stored_user_avatar.as_deref(),
+            Some(long_avatar_url.as_str())
+        );
+        assert_eq!(
+            stored_identity_avatar.as_deref(),
+            Some(long_avatar_url.as_str())
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires ACCOUNT_TEST_DATABASE_URL pointing to local PostgreSQL"]
     async fn connects_finish_against_a_real_database() -> anyhow::Result<()> {
@@ -743,7 +792,8 @@ mod tests {
             a_login_stays_with_an_account_that_has_saved_data(&db).await?;
             a_linked_account_still_blocks_move_when_fk_is_missing(&db).await?;
             disconnecting_keeps_at_least_one_login(&db).await?;
-            a_second_login_of_one_provider_is_refused(&db).await
+            a_second_login_of_one_provider_is_refused(&db).await?;
+            a_long_avatar_url_is_stored_on_users_and_identities(&db).await
         }
         .await;
 
