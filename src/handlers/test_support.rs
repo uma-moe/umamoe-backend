@@ -194,6 +194,7 @@ async fn create_account_tables(db: &PgPool) -> anyhow::Result<()> {
         include_str!(
             "../../migrations/20261205000000_ensure_linked_accounts_fk_and_identity_uniqueness.sql"
         ),
+        include_str!("../../migrations/20261205000001_widen_user_avatar_url.sql"),
     ] {
         sqlx::raw_sql(migration).execute(db).await?;
     }
