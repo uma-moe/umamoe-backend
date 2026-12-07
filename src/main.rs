@@ -25,12 +25,14 @@ mod models;
 mod name_search;
 mod notify;
 pub mod r2;
+mod recommendations;
 mod redis_store;
 mod shadow_data;
 
 use handlers::{
-    affinity, auth as auth_handlers, borrow, carat_planner, circles, companion, docs, partner,
-    profile, rankings, search, shame, sharing, stats, tasks, version,
+    affinity, auth as auth_handlers, borrow, carat_planner, career_plans, circles, companion, docs,
+    partner, profile, rankings, recommendations as recommendations_handler, search, shame, sharing,
+    stats, tasks, version,
 };
 use notify::TaskNotifier;
 
@@ -684,6 +686,8 @@ fn protected_api_routes() -> Router<AppState> {
         .nest("/api/v3/tasks", tasks::router())
         .nest("/api/v4/partner", partner::router())
         .nest("/api/v4/companion", companion::protected_router())
+        .nest("/api/v4/recommendations", recommendations_handler::router())
+        .nest("/api/v4/career-plans", career_plans::router())
         .nest("/api/v3", search::router())
         .nest("/api/v4/affinity", affinity::router())
         .nest("/api/auth", auth_handlers::public_router())

@@ -1,5 +1,6 @@
 // Re-export all model types from submodules
 pub mod auth;
+pub mod career_plan;
 mod circles;
 mod common;
 pub mod companion;
