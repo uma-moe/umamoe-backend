@@ -411,3 +411,149 @@ pub fn valid_visibility(value: &str) -> bool {
 pub fn valid_style(value: &str) -> bool {
     matches!(value, "nige" | "senko" | "sashi" | "oikomi")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    /// The migration chain is not self-contained: earlier migrations index tables the dev dump
+    /// creates, so a test database applies only the migrations these tables come from, read from
+    /// the migration files themselves.
+    async fn apply_schema(pool: &PgPool) -> sqlx::Result<()> {
+        sqlx::raw_sql(include_str!("../../migrations/20261207010000_add_career_plans.sql"))
+            .execute(pool)
+            .await?;
+        sqlx::raw_sql(include_str!("../../migrations/20261207020000_add_race_schedules.sql"))
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn new_plan(pool: &PgPool, parent_note: Option<&str>) -> sqlx::Result<Uuid> {
+        let plan_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO career_plans \
+             (account_id, name, card_id, scenario_id, style, parent_note) \
+             VALUES ('900000000001', 'db test', 100602, 4, 'senko', $1) RETURNING plan_id",
+        )
+        .bind(parent_note)
+        .fetch_one(pool)
+        .await?;
+        Ok(plan_id)
+    }
+
+    fn sample_parts() -> CareerPlanParts {
+        CareerPlanParts {
+            targets: CareerPlanTargets {
+                speed: 1200,
+                stamina: 700,
+                power: 900,
+                guts: 500,
+                wiz: 1100,
+                skills: CareerPlanSkills {
+                    needed: vec![200331, 200341],
+                    nice: vec![200351],
+                    avoid: vec![200361],
+                },
+            },
+            deck: vec![CareerPlanDeckSlot {
+                role: "train".into(),
+                kind: Some("speed".into()),
+                picks: vec![30010, 30012],
+                why: None,
+            }],
+            parents: vec![CareerPlanParents {
+                blue: vec![10],
+                pink: vec![320],
+                white: vec![200330],
+                note: None,
+            }],
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn plan_parts_round_trip_through_their_tables(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = new_plan(&pool, Some("mile with Teio")).await?;
+        let parts = sample_parts();
+
+        let mut tx = pool.begin().await?;
+        replace_plan_parts(&mut tx, plan_id, &parts).await?;
+        tx.commit().await?;
+
+        let loaded = load_plan_parts(&pool, &[plan_id]).await?;
+        let loaded = loaded.get(&plan_id).expect("parts loaded for the plan");
+
+        assert_eq!(loaded.targets.skills.needed, vec![200331, 200341], "buckets keep their own ids");
+        assert_eq!(loaded.targets.skills.avoid, vec![200361]);
+        assert_eq!(loaded.deck.len(), 1);
+        assert_eq!(loaded.deck[0].picks, vec![30010, 30012], "picks keep their order");
+        assert_eq!(loaded.parents[0].pink, vec![320]);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn replacing_parts_drops_what_was_there(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = new_plan(&pool, None).await?;
+        let mut tx = pool.begin().await?;
+        replace_plan_parts(&mut tx, plan_id, &sample_parts()).await?;
+        tx.commit().await?;
+
+        let mut second = sample_parts();
+        second.targets.skills.needed = vec![200399];
+        second.deck.clear();
+        let mut tx = pool.begin().await?;
+        replace_plan_parts(&mut tx, plan_id, &second).await?;
+        tx.commit().await?;
+
+        let loaded = load_plan_parts(&pool, &[plan_id]).await?;
+        let loaded = loaded.get(&plan_id).expect("parts loaded for the plan");
+        assert_eq!(loaded.targets.skills.needed, vec![200399]);
+        assert!(loaded.deck.is_empty(), "the old deck rows are gone");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn deleting_a_plan_takes_its_rows(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = new_plan(&pool, None).await?;
+        let mut tx = pool.begin().await?;
+        replace_plan_parts(&mut tx, plan_id, &sample_parts()).await?;
+        tx.commit().await?;
+
+        sqlx::query("DELETE FROM career_plans WHERE plan_id = $1")
+            .bind(plan_id)
+            .execute(&pool)
+            .await?;
+
+        let orphans: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM career_plan_deck_slots WHERE plan_id = $1")
+                .bind(plan_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(orphans, 0, "the cascade removed the deck rows");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn the_parent_note_returns_on_the_parent_target(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = new_plan(&pool, Some("mile with Teio")).await?;
+        let mut tx = pool.begin().await?;
+        replace_plan_parts(&mut tx, plan_id, &sample_parts()).await?;
+        tx.commit().await?;
+
+        let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
+            "SELECT {CAREER_PLAN_COLUMNS} FROM career_plans WHERE plan_id = $1"
+        ))
+        .bind(plan_id)
+        .fetch_one(&pool)
+        .await?;
+        let mut loaded = load_plan_parts(&pool, &[plan_id]).await?;
+        let response = row.into_response("/career-plans", loaded.remove(&plan_id).unwrap_or_default());
+
+        assert_eq!(response.parents[0].note.as_deref(), Some("mile with Teio"));
+        Ok(())
+    }
+}

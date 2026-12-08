@@ -182,3 +182,87 @@ pub async fn replace_schedule_entries(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    async fn apply_schema(pool: &PgPool) -> sqlx::Result<()> {
+        sqlx::raw_sql(include_str!("../../migrations/20261207010000_add_career_plans.sql"))
+            .execute(pool)
+            .await?;
+        sqlx::raw_sql(include_str!("../../migrations/20261207020000_add_race_schedules.sql"))
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn new_schedule(pool: &PgPool) -> sqlx::Result<Uuid> {
+        sqlx::query_scalar(
+            "INSERT INTO race_schedules (account_id, name) VALUES ('900000000001', 'db test') \
+             RETURNING schedule_id",
+        )
+        .fetch_one(pool)
+        .await
+    }
+
+    fn entry(year: i32, program_id: i32, turn: &str) -> RaceScheduleEntry {
+        RaceScheduleEntry {
+            year,
+            program_id,
+            turn: Some(turn.into()),
+            name: Some(format!("Race {program_id}")),
+            grade: Some("G1".into()),
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn schedule_entries_round_trip_in_turn_order(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let schedule_id = new_schedule(&pool).await?;
+        let entries = vec![
+            entry(3, 81, "10_02"),
+            entry(1, 4, "04_02"),
+            entry(2, 73, "06_01"),
+        ];
+
+        let mut tx = pool.begin().await?;
+        replace_schedule_entries(&mut tx, schedule_id, &entries).await?;
+        tx.commit().await?;
+
+        let loaded = load_schedule_entries(&pool, &[schedule_id]).await?;
+        let loaded = loaded.get(&schedule_id).expect("entries loaded for the schedule");
+
+        assert_eq!(loaded.len(), 3, "every authored race survives");
+        assert_eq!(
+            loaded.iter().map(|entry| entry.program_id).collect::<Vec<_>>(),
+            vec![4, 73, 81],
+            "ordered by year and turn, not by insertion"
+        );
+        assert_eq!(loaded[0].turn.as_deref(), Some("04_02"));
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn deleting_a_schedule_takes_its_entries(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let schedule_id = new_schedule(&pool).await?;
+        let mut tx = pool.begin().await?;
+        replace_schedule_entries(&mut tx, schedule_id, &[entry(1, 4, "04_02")]).await?;
+        tx.commit().await?;
+
+        sqlx::query("DELETE FROM race_schedules WHERE schedule_id = $1")
+            .bind(schedule_id)
+            .execute(&pool)
+            .await?;
+
+        let orphans: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM race_schedule_entries WHERE schedule_id = $1")
+                .bind(schedule_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(orphans, 0, "the cascade removed the race rows");
+        Ok(())
+    }
+}
