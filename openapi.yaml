@@ -1563,9 +1563,35 @@ components:
         evaluatedSnapshotId:
           type: string
 
+    CmPendingTeam:
+      type: object
+      description: Roombot-captured team waiting for the next daily CM evaluation run (not yet in `cm_known_teams` / `simulation_teams`).
+      required: [signature, viewerId, firstObservedAt, lastObservedAt, observationCount, firstRoomId, members]
+      properties:
+        signature:
+          type: string
+          description: Canonical SHA-256 team signature matching `cm_known_teams.signature`.
+        viewerId:
+          type: string
+        firstObservedAt:
+          type: string
+          format: date-time
+        lastObservedAt:
+          type: string
+          format: date-time
+        observationCount:
+          type: integer
+        firstRoomId:
+          type: integer
+          format: int64
+        members:
+          type: array
+          items:
+            type: object
+
     CmAccountTeams:
       type: object
-      required: [viewerId, ownerKey, owner, teamIds, teams]
+      required: [viewerId, ownerKey, owner, teamIds, teams, pendingTeams]
       properties:
         viewerId:
           type: string
@@ -1584,10 +1610,14 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/CmTeam"
+        pendingTeams:
+          type: array
+          items:
+            $ref: "#/components/schemas/CmPendingTeam"
 
     CmTeamsResponse:
       type: object
-      required: [snapshotId, campaignId, viewerIds, includeBuilds, accounts, teamIds, teams]
+      required: [snapshotId, campaignId, viewerIds, includeBuilds, includePending, accounts, teamIds, teams, pendingTeams]
       properties:
         snapshotId:
           type: string
@@ -1598,6 +1628,8 @@ components:
           items:
             type: string
         includeBuilds:
+          type: boolean
+        includePending:
           type: boolean
         accounts:
           type: array
@@ -1611,6 +1643,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/CmTeam"
+        pendingTeams:
+          type: array
+          items:
+            $ref: "#/components/schemas/CmPendingTeam"
 
 security:
   - ApiKeyAuth: []
@@ -2430,6 +2466,13 @@ paths:
             type: boolean
             default: true
           description: Set `false` for lean member stubs (`{id, card, chara, style}`) instead of full member build objects.
+        - name: include_pending
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: true
+          description: Set `false` to skip checking `public.roombot_lobby_teams` for queued Roombot captures not yet evaluated in the current snapshot.
       responses:
         "200":
           description: Matched player-to-team mapping and SimData team entries

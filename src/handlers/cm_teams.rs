@@ -20,14 +20,19 @@ use axum::{
     routing::get,
     Extension, Json, Router,
 };
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use tracing::warn;
 
 use crate::{
     errors::{AppError, Result},
     middleware::{api_key, auth::SessionUser, turnstile::TurnstileBrowser},
-    models::cm_teams::{CmAccountTeams, CmOwner, CmTeam, CmTeamsQuery, CmTeamsResponse},
+    models::cm_teams::{
+        CmAccountTeams, CmOwner, CmPendingTeam, CmTeam, CmTeamsQuery, CmTeamsResponse,
+    },
     AppState,
 };
 
@@ -35,6 +40,13 @@ pub const CM_TEAMS_PATH: &str = "/api/v4/cm/teams";
 
 /// 95% confidence interval z-score matching `umamoe-simdata-api` (`WILSON_Z`).
 const WILSON_Z: f64 = 1.959963984540054;
+/// Skill ID excluded from canonical team signatures in `build-cm20-screening.mjs`
+/// to preserve pre-Carnival identities across revisions.
+const CARNIVAL_SKILL_ID: i32 = 1_000_013;
+/// Great Escape (Oonige) skill ID promoting Front Runner (1) to Runaway (5).
+const GREAT_ESCAPE_SKILL_ID: i32 = 202_051;
+const SIM_STYLE_NAMES: [&str; 5] = ["Nige", "Senko", "Sashi", "Oikomi", "Oonige"];
+const APTITUDE_GRADES: [&str; 8] = ["G", "F", "E", "D", "C", "B", "A", "S"];
 
 #[derive(Clone)]
 struct CmTeamsAllowedKeys(Arc<PathBuf>);
@@ -50,6 +62,31 @@ enum AuthorizedCaller {
 struct SnapshotRow {
     snapshot_id: String,
     campaign_id: String,
+    base_input: Value,
+    public_metadata: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CampaignConditions {
+    allowed_seasons: Vec<i16>,
+    weather: i16,
+    ground_condition: i16,
+    distance_index: usize,
+    surface_index: usize,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct RoombotCaptureRow {
+    viewer_id: String,
+    trained_chara_ids: Vec<i64>,
+    running_styles: Vec<i16>,
+    first_observed_at: DateTime<Utc>,
+    last_observed_at: DateTime<Utc>,
+    observation_count: i32,
+    first_room_id: i64,
+    chara_1: Value,
+    chara_2: Value,
+    chara_3: Value,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -176,6 +213,7 @@ async fn handle_get_cm_teams(
     }
 
     let include_builds = query.include_builds.unwrap_or(true);
+    let include_pending = query.include_pending.unwrap_or(true);
 
     let viewer_ids = match caller {
         AuthorizedCaller::SimulatorApiKey(key) => {
@@ -218,9 +256,11 @@ async fn handle_get_cm_teams(
             campaign_id: snapshot.campaign_id,
             viewer_ids,
             include_builds,
+            include_pending,
             accounts: Vec::new(),
             team_ids: Vec::new(),
             teams: Vec::new(),
+            pending_teams: Vec::new(),
         });
     }
 
@@ -253,12 +293,22 @@ async fn handle_get_cm_teams(
         HashMap::new()
     };
 
+    let pending_teams = if include_pending {
+        fetch_pending_teams(&state.db, &snapshot, &viewer_ids, include_builds)
+            .await
+            .map_err(IntoResponse::into_response)?
+    } else {
+        Vec::new()
+    };
+
     Ok(assemble_response(
         snapshot,
         viewer_ids,
         include_builds,
+        include_pending,
         &team_rows,
         &builds_by_id,
+        pending_teams,
     ))
 }
 
@@ -284,7 +334,9 @@ async fn resolve_snapshot(
         (Some(sid), expected_campaign) => {
             let found = sqlx::query_as::<_, SnapshotRow>(
                 "SELECT snapshot_id,
-                        COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) AS campaign_id
+                        COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) AS campaign_id,
+                        base_input,
+                        public_metadata
                  FROM cm_analytics.simulation_snapshots
                  WHERE snapshot_id = $1 AND enabled",
             )
@@ -311,7 +363,9 @@ async fn resolve_snapshot(
         (None, Some(cid)) => {
             let found = sqlx::query_as::<_, SnapshotRow>(
                 "SELECT snapshot_id,
-                        COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) AS campaign_id
+                        COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) AS campaign_id,
+                        base_input,
+                        public_metadata
                  FROM cm_analytics.simulation_snapshots
                  WHERE enabled
                    AND COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) = $1
@@ -330,7 +384,9 @@ async fn resolve_snapshot(
         (None, None) => {
             let found = sqlx::query_as::<_, SnapshotRow>(
                 "SELECT snapshot_id,
-                        COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) AS campaign_id
+                        COALESCE(NULLIF(public_metadata->>'cmId', ''), split_part(snapshot_id, '-', 1)) AS campaign_id,
+                        base_input,
+                        public_metadata
                  FROM cm_analytics.simulation_snapshots
                  WHERE enabled
                  ORDER BY created_at DESC, snapshot_id DESC
@@ -348,11 +404,115 @@ async fn resolve_snapshot(
 }
 
 /// Resolves each `viewer_id` to its anonymous `owner_key` in `snapshot_id` using
-/// `cm_known_teams` first (indexed PK lookup on the current campaign), falling back to
-/// `cm_daily_priors` only for `viewer_id`s not resolved by `cm_known_teams` (for example older
-/// snapshots whose teams were later re-evaluated), then loads every team for that `owner_key` in
-/// `snapshot_id`.
+/// `cm_snapshot_owners` first (covers both backfilled CM16-22 and daily snapshots via PK lookup),
+/// falling back to `cm_known_teams` and `cm_daily_priors` for any unresolved `viewer_id`, then
+/// loads every team for that `owner_key` in `snapshot_id`.
 async fn fetch_player_teams(
+    db: &PgPool,
+    snapshot_id: &str,
+    campaign_id: &str,
+    viewer_ids: &[String],
+) -> Result<Vec<CmTeamRow>> {
+    let query_with_snapshot_owners = "WITH snapshot_owners AS MATERIALIZED (
+             SELECT DISTINCT o.viewer_id, o.owner_key
+             FROM cm_analytics.cm_snapshot_owners o
+             WHERE o.snapshot_id = $1
+               AND o.viewer_id = ANY($3::text[])
+         ),
+         missing_after_snapshot AS MATERIALIZED (
+             SELECT v.viewer_id
+             FROM unnest($3::text[]) AS v(viewer_id)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM snapshot_owners so WHERE so.viewer_id = v.viewer_id
+             )
+         ),
+         known_owners AS MATERIALIZED (
+             SELECT DISTINCT k.viewer_id, t.owner_key
+             FROM cm_analytics.cm_known_teams k
+             JOIN cm_analytics.simulation_teams t
+               ON t.snapshot_id = $1
+              AND t.team_id = k.team_data->>'teamId'
+             WHERE EXISTS (SELECT 1 FROM missing_after_snapshot)
+               AND k.campaign_id = $2
+               AND k.viewer_id IN (SELECT viewer_id FROM missing_after_snapshot)
+               AND k.team_data ? 'teamId'
+         ),
+         missing_viewers AS MATERIALIZED (
+             SELECT v.viewer_id
+             FROM missing_after_snapshot v
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM known_owners ko WHERE ko.viewer_id = v.viewer_id
+             )
+         ),
+         priors_owners AS (
+             SELECT DISTINCT owner_elem->>'viewerId' AS viewer_id, t.owner_key
+             FROM cm_analytics.cm_daily_priors p
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(p.priors->'owners', '[]'::jsonb)) AS owner_elem
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(owner_elem->'publicationEvidence', '[]'::jsonb)) AS ev_elem
+             JOIN cm_analytics.simulation_teams t
+               ON t.snapshot_id = $1
+              AND t.team_id = ev_elem->>'teamId'
+             WHERE EXISTS (SELECT 1 FROM missing_viewers)
+               AND p.campaign_id = $2
+               AND p.snapshot_id = $1
+               AND (owner_elem->>'viewerId') IN (SELECT viewer_id FROM missing_viewers)
+               AND ev_elem ? 'teamId'
+         ),
+         matched_owners AS (
+             SELECT viewer_id, owner_key FROM snapshot_owners
+             UNION
+             SELECT viewer_id, owner_key FROM known_owners
+             UNION
+             SELECT viewer_id, owner_key FROM priors_owners
+         )
+         SELECT
+             m.viewer_id,
+             t.team_id,
+             t.owner_key,
+             t.member_build_ids,
+             t.member_card_ids,
+             t.member_chara_ids,
+             t.member_styles,
+             t.evaluation_races,
+             t.team_wins,
+             t.member_wins,
+             t.is_benched,
+             t.bench_reason,
+             t.bench_date::text AS bench_date,
+             t.evaluation_snapshot_id,
+             t.is_new_today,
+             t.is_historical
+         FROM matched_owners m
+         JOIN cm_analytics.simulation_teams t
+           ON t.snapshot_id = $1
+          AND t.owner_key = m.owner_key
+         ORDER BY
+             m.viewer_id ASC,
+             t.is_benched ASC,
+             t.is_historical ASC,
+             (t.team_wins::double precision / NULLIF(t.evaluation_races, 0)) DESC NULLS LAST,
+             t.evaluation_races DESC,
+             t.team_id ASC";
+
+    match sqlx::query_as::<_, CmTeamRow>(query_with_snapshot_owners)
+        .bind(snapshot_id)
+        .bind(campaign_id)
+        .bind(viewer_ids)
+        .fetch_all(db)
+        .await
+    {
+        Ok(rows) => Ok(rows),
+        Err(err) if is_missing_snapshot_owners_table(&err) => {
+            warn!(
+                "cm_analytics.cm_snapshot_owners not available yet; falling back to cm_known_teams/cm_daily_priors"
+            );
+            fetch_player_teams_legacy(db, snapshot_id, campaign_id, viewer_ids).await
+        }
+        Err(err) => Err(map_cm_analytics_error(err)),
+    }
+}
+
+async fn fetch_player_teams_legacy(
     db: &PgPool,
     snapshot_id: &str,
     campaign_id: &str,
@@ -434,6 +594,132 @@ async fn fetch_player_teams(
     Ok(rows)
 }
 
+fn is_missing_snapshot_owners_table(err: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(ref db_err) = err {
+        return matches!(db_err.code().as_deref(), Some("42P01") | Some("42501"))
+            && db_err.message().contains("cm_snapshot_owners");
+    }
+    false
+}
+
+/// Loads Roombot-captured teams from `public.roombot_lobby_teams` + `roombot_lobby_trained_charas`
+/// that match the campaign's conditions and have not yet been published into `cm_known_teams`.
+/// Skips closed historical campaigns that have no daily `cm_known_teams` tracking.
+async fn fetch_pending_teams(
+    db: &PgPool,
+    snapshot: &SnapshotRow,
+    viewer_ids: &[String],
+    include_builds: bool,
+) -> Result<Vec<CmPendingTeam>> {
+    let Some(conditions) =
+        extract_campaign_conditions(&snapshot.base_input, &snapshot.public_metadata)
+    else {
+        return Ok(Vec::new());
+    };
+
+    // Closed historical backfills (CM16-22) have no cm_known_teams rows; avoid falsely surfacing
+    // old roombot captures as "pending" for completed campaigns.
+    let campaign_has_daily_tracking: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM cm_analytics.cm_known_teams WHERE campaign_id = $1
+         )",
+    )
+    .bind(&snapshot.campaign_id)
+    .fetch_one(db)
+    .await
+    .map_err(map_cm_analytics_error)?;
+
+    if !campaign_has_daily_tracking {
+        return Ok(Vec::new());
+    }
+
+    let numeric_viewer_ids: Vec<i64> = viewer_ids
+        .iter()
+        .filter_map(|v| v.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+        .collect();
+    if numeric_viewer_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let known_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT viewer_id, signature
+         FROM cm_analytics.cm_known_teams
+         WHERE campaign_id = $1
+           AND viewer_id = ANY($2::text[])",
+    )
+    .bind(&snapshot.campaign_id)
+    .bind(viewer_ids)
+    .fetch_all(db)
+    .await
+    .map_err(map_cm_analytics_error)?;
+
+    let known_signatures: HashSet<(String, String)> = known_rows.into_iter().collect();
+
+    let capture_rows = match sqlx::query_as::<_, RoombotCaptureRow>(
+        "SELECT
+             t.viewer_id::text AS viewer_id,
+             t.trained_chara_ids,
+             t.running_styles,
+             t.first_observed_at,
+             t.last_observed_at,
+             t.observation_count,
+             t.first_room_id,
+             c1.trained_chara AS chara_1,
+             c2.trained_chara AS chara_2,
+             c3.trained_chara AS chara_3
+         FROM public.roombot_lobby_teams t
+         JOIN public.roombot_lobby_trained_charas c1
+           ON c1.viewer_id = t.viewer_id
+          AND c1.trained_chara_id = t.trained_chara_ids[1]
+         JOIN public.roombot_lobby_trained_charas c2
+           ON c2.viewer_id = t.viewer_id
+          AND c2.trained_chara_id = t.trained_chara_ids[2]
+         JOIN public.roombot_lobby_trained_charas c3
+           ON c3.viewer_id = t.viewer_id
+          AND c3.trained_chara_id = t.trained_chara_ids[3]
+         WHERE t.cm_slug = $1
+           AND t.viewer_id = ANY($2::bigint[])
+           AND t.season = ANY($3::smallint[])
+           AND t.weather = $4
+           AND t.ground_condition = $5
+           AND t.entry_num = 9
+         ORDER BY
+             t.viewer_id ASC,
+             t.first_observed_at ASC,
+             t.trained_chara_ids ASC,
+             t.running_styles ASC",
+    )
+    .bind(&snapshot.campaign_id)
+    .bind(&numeric_viewer_ids)
+    .bind(&conditions.allowed_seasons)
+    .bind(conditions.weather)
+    .bind(conditions.ground_condition)
+    .fetch_all(db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(sqlx::Error::Database(ref db_err))
+            if matches!(db_err.code().as_deref(), Some("42P01") | Some("42501")) =>
+        {
+            warn!(
+                "Roombot lobby tables unavailable ({}): {}",
+                db_err.code().unwrap_or_default(),
+                db_err.message()
+            );
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(AppError::Database(err)),
+    };
+
+    Ok(project_pending_captures(
+        &capture_rows,
+        &known_signatures,
+        &conditions,
+        include_builds,
+    ))
+}
+
 async fn fetch_builds(
     db: &PgPool,
     snapshot_id: &str,
@@ -489,8 +775,10 @@ fn assemble_response(
     snapshot: SnapshotRow,
     viewer_ids: Vec<String>,
     include_builds: bool,
+    include_pending: bool,
     rows: &[CmTeamRow],
     builds_by_id: &HashMap<String, CmBuildRow>,
+    pending_teams: Vec<CmPendingTeam>,
 ) -> CmTeamsResponse {
     let mut rows_by_viewer: HashMap<&str, Vec<&CmTeamRow>> = HashMap::new();
     for row in rows {
@@ -498,6 +786,14 @@ fn assemble_response(
             .entry(row.viewer_id.as_str())
             .or_default()
             .push(row);
+    }
+
+    let mut pending_by_viewer: HashMap<String, Vec<CmPendingTeam>> = HashMap::new();
+    for pending in &pending_teams {
+        pending_by_viewer
+            .entry(pending.viewer_id.clone())
+            .or_default()
+            .push(pending.clone());
     }
 
     let mut accounts = Vec::with_capacity(viewer_ids.len());
@@ -524,12 +820,15 @@ fn assemble_response(
             account_teams.push(team);
         }
 
+        let account_pending = pending_by_viewer.remove(viewer_id).unwrap_or_default();
+
         accounts.push(CmAccountTeams {
             viewer_id: viewer_id.clone(),
             owner_key,
             owner,
             team_ids: account_team_ids,
             teams: account_teams,
+            pending_teams: account_pending,
         });
     }
 
@@ -538,10 +837,546 @@ fn assemble_response(
         campaign_id: snapshot.campaign_id,
         viewer_ids,
         include_builds,
+        include_pending,
         accounts,
         team_ids: all_team_ids,
         teams: all_teams,
+        pending_teams,
     }
+}
+
+fn extract_campaign_conditions(
+    base_input: &Value,
+    public_metadata: &Value,
+) -> Option<CampaignConditions> {
+    let season_i64 = base_input.get("season")?.as_i64()?;
+    let season = i16::try_from(season_i64).ok()?;
+    let weather = i16::try_from(base_input.get("weather")?.as_i64()?).ok()?;
+    let ground_condition = match base_input
+        .get("groundCondition")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("good") => 1,
+        Some("yielding") => 2,
+        Some("soft") => 3,
+        Some("heavy") => 4,
+        _ => return None,
+    };
+
+    // Match Roombot CM catalog semantics: cherry-blossom season 5 and spring season 1 are equivalent.
+    let allowed_seasons = if season == 1 || season == 5 {
+        vec![1, 5]
+    } else {
+        vec![season]
+    };
+
+    let meta = public_metadata.get("meta");
+    let distance_index = match meta
+        .and_then(|m| m.get("courseDistance"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("sprint" | "short") => 0,
+        Some("mile") => 1,
+        Some("medium" | "middle") => 2,
+        Some("long") => 3,
+        _ => 2,
+    };
+
+    let surface_index = match meta
+        .and_then(|m| m.get("courseSurface"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("dirt") => 1,
+        Some("turf") => 0,
+        _ => usize::from(base_input.get("isDirtGrade").and_then(Value::as_i64) == Some(1)),
+    };
+
+    Some(CampaignConditions {
+        allowed_seasons,
+        weather,
+        ground_condition,
+        distance_index,
+        surface_index,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ParsedCaptureRunner {
+    trained_chara_id: i64,
+    card_id: i32,
+    running_style: i32,
+    has_viewer_id: bool,
+    speed: i32,
+    stamina: i32,
+    power: i32,
+    guts: i32,
+    wisdom: i32,
+    wins: i32,
+    fans: i32,
+    rank_score: i32,
+    apt_distance: [i32; 4],
+    apt_running_style: [i32; 4],
+    apt_ground: [i32; 2],
+    skills: Vec<SignatureSkill>,
+    raw_deck: Vec<Value>,
+    raw_parents: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct SignaturePayload<'a> {
+    cards: [i32; 3],
+    runners: [SignatureRunner<'a>; 3],
+}
+
+#[derive(Serialize)]
+struct SignatureRunner<'a> {
+    source_input_index: usize,
+    team_member_id: usize,
+    frame_order: usize,
+    has_viewer_id: bool,
+    team_id: u8,
+    stats: SignatureStats,
+    running_style: &'a str,
+    motivation: u8,
+    single_mode_team_rank: u8,
+    single_mode_win_count: i32,
+    fan_count: i32,
+    aptitudes: SignatureAptitudes,
+    skills: Vec<SignatureSkill>,
+}
+
+#[derive(Serialize)]
+struct SignatureStats {
+    speed: i32,
+    stamina: i32,
+    power: i32,
+    guts: i32,
+    wisdom: i32,
+}
+
+#[derive(Serialize)]
+struct SignatureAptitudes {
+    distance: [i32; 4],
+    running_style: [i32; 4],
+    ground: [i32; 2],
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SignatureSkill {
+    skill_id: i32,
+    level: i32,
+}
+
+fn json_int_in_range(obj: &Map<String, Value>, key: &str, lo: i32, hi: i32) -> Option<i32> {
+    let raw = obj.get(key)?.as_i64()?;
+    let val = i32::try_from(raw).ok()?;
+    (lo..=hi).contains(&val).then_some(val)
+}
+
+fn parse_capture_runner(
+    raw: &Value,
+    expected_trained_id: i64,
+    stamped_style: i16,
+    owner_viewer_id: i64,
+) -> Option<ParsedCaptureRunner> {
+    let obj = raw.as_object()?;
+    let trained_chara_id = obj
+        .get("trained_chara_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(expected_trained_id);
+    if trained_chara_id != expected_trained_id {
+        return None;
+    }
+
+    let runner_viewer_id = obj
+        .get("viewer_id")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .unwrap_or(owner_viewer_id);
+    if runner_viewer_id != owner_viewer_id {
+        return None;
+    }
+
+    let running_style = i32::from(stamped_style);
+    if !(1..=5).contains(&running_style) {
+        return None;
+    }
+
+    let card_id = json_int_in_range(obj, "card_id", 1, i32::MAX)?;
+    let speed = json_int_in_range(obj, "speed", 0, 10_000)?;
+    let stamina = json_int_in_range(obj, "stamina", 0, 10_000)?;
+    let power = json_int_in_range(obj, "power", 0, 10_000)?;
+    let guts = json_int_in_range(obj, "guts", 0, 10_000)?;
+    let wisdom = json_int_in_range(obj, "wiz", 0, 10_000)?;
+    let wins = json_int_in_range(obj, "wins", 0, 10_000)?;
+    let fans = json_int_in_range(obj, "fans", 0, i32::MAX)?;
+    let rank_score = json_int_in_range(obj, "rank_score", 0, i32::MAX)?;
+
+    let apt_distance = [
+        json_int_in_range(obj, "proper_distance_short", 1, 8)?,
+        json_int_in_range(obj, "proper_distance_mile", 1, 8)?,
+        json_int_in_range(obj, "proper_distance_middle", 1, 8)?,
+        json_int_in_range(obj, "proper_distance_long", 1, 8)?,
+    ];
+    let apt_running_style = [
+        json_int_in_range(obj, "proper_running_style_nige", 1, 8)?,
+        json_int_in_range(obj, "proper_running_style_senko", 1, 8)?,
+        json_int_in_range(obj, "proper_running_style_sashi", 1, 8)?,
+        json_int_in_range(obj, "proper_running_style_oikomi", 1, 8)?,
+    ];
+    let apt_ground = [
+        json_int_in_range(obj, "proper_ground_turf", 1, 8)?,
+        json_int_in_range(obj, "proper_ground_dirt", 1, 8)?,
+    ];
+
+    let raw_skills = obj.get("skill_array")?.as_array()?;
+    let mut skills = Vec::with_capacity(raw_skills.len());
+    for skill in raw_skills {
+        let skill_obj = skill.as_object()?;
+        let skill_id = json_int_in_range(skill_obj, "skill_id", 1, i32::MAX)?;
+        let level = json_int_in_range(skill_obj, "level", 1, 10)?;
+        skills.push(SignatureSkill { skill_id, level });
+    }
+    skills.sort_by_key(|s| s.skill_id);
+
+    let raw_deck = obj.get("support_card_list")?.as_array()?.clone();
+    let raw_parents = obj.get("succession_chara_array")?.as_array()?.clone();
+
+    Some(ParsedCaptureRunner {
+        trained_chara_id,
+        card_id,
+        running_style,
+        has_viewer_id: runner_viewer_id != 0,
+        speed,
+        stamina,
+        power,
+        guts,
+        wisdom,
+        wins,
+        fans,
+        rank_score,
+        apt_distance,
+        apt_running_style,
+        apt_ground,
+        skills,
+        raw_deck,
+        raw_parents,
+    })
+}
+
+/// Computes the exact SHA-256 team signature used by `cm_daily/tools/build-cm20-screening.mjs`
+/// and persisted in `cm_analytics.cm_known_teams.signature`.
+fn compute_capture_signature(sorted_runners: &[ParsedCaptureRunner; 3]) -> String {
+    let build_sig_runner = |i: usize| {
+        let r = &sorted_runners[i];
+        SignatureRunner {
+            source_input_index: i,
+            team_member_id: i + 1,
+            frame_order: i + 1,
+            has_viewer_id: r.has_viewer_id,
+            team_id: 1,
+            stats: SignatureStats {
+                speed: r.speed,
+                stamina: r.stamina,
+                power: r.power,
+                guts: r.guts,
+                wisdom: r.wisdom,
+            },
+            running_style: SIM_STYLE_NAMES[(r.running_style - 1) as usize],
+            motivation: 5,
+            single_mode_team_rank: 0,
+            single_mode_win_count: r.wins,
+            fan_count: r.fans,
+            aptitudes: SignatureAptitudes {
+                distance: r.apt_distance,
+                running_style: r.apt_running_style,
+                ground: r.apt_ground,
+            },
+            skills: r
+                .skills
+                .iter()
+                .filter(|s| s.skill_id != CARNIVAL_SKILL_ID)
+                .cloned()
+                .collect(),
+        }
+    };
+
+    let payload = SignaturePayload {
+        cards: [
+            sorted_runners[0].card_id,
+            sorted_runners[1].card_id,
+            sorted_runners[2].card_id,
+        ],
+        runners: [
+            build_sig_runner(0),
+            build_sig_runner(1),
+            build_sig_runner(2),
+        ],
+    };
+
+    let serialized = serde_json::to_string(&payload).expect("signature payload serialization");
+    hex::encode(Sha256::digest(serialized.as_bytes()))
+}
+
+fn project_pending_member(
+    runner: &ParsedCaptureRunner,
+    conditions: &CampaignConditions,
+    include_builds: bool,
+) -> Value {
+    let chara = runner.card_id / 100;
+    let racing_style = if runner.running_style == 1
+        && runner
+            .skills
+            .iter()
+            .any(|s| s.skill_id == GREAT_ESCAPE_SKILL_ID)
+    {
+        5
+    } else {
+        runner.running_style
+    };
+    let style = racing_style;
+
+    if !include_builds {
+        return json!({
+            "card": runner.card_id,
+            "chara": chara,
+            "style": style,
+            "racingStyle": racing_style,
+            "score": runner.rank_score,
+        });
+    }
+
+    let style_apt_idx = if runner.running_style == 5 {
+        0
+    } else {
+        (runner.running_style - 1) as usize
+    };
+    let aptitudes = [
+        APTITUDE_GRADES[(runner.apt_distance[conditions.distance_index] - 1) as usize],
+        APTITUDE_GRADES[(runner.apt_ground[conditions.surface_index] - 1) as usize],
+        APTITUDE_GRADES[(runner.apt_running_style[style_apt_idx] - 1) as usize],
+    ];
+
+    let mut deck: Vec<(i64, Value)> = runner
+        .raw_deck
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let id = obj.get("support_card_id").and_then(Value::as_i64)?;
+            let position = obj.get("position").and_then(Value::as_i64).unwrap_or(0);
+            let lb = obj
+                .get("limit_break_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let exp = obj.get("exp").and_then(Value::as_i64).unwrap_or(0);
+            Some((
+                position,
+                json!({
+                    "position": position,
+                    "id": id,
+                    "lb": lb,
+                    "exp": exp,
+                }),
+            ))
+        })
+        .collect();
+    deck.sort_by_key(|(pos, _)| *pos);
+
+    let mut parents: Vec<(i64, Value)> = runner
+        .raw_parents
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let pos = obj.get("position_id").and_then(Value::as_i64)?;
+            if !matches!(pos, 10 | 11 | 12 | 20 | 21 | 22) {
+                return None;
+            }
+            let card_id = obj.get("card_id").and_then(Value::as_i64)?;
+            let rank = obj.get("rank").and_then(Value::as_i64).unwrap_or(0);
+            let factors: Vec<Value> = obj
+                .get("factor_info_array")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| {
+                            let fobj = f.as_object()?;
+                            let fid = fobj.get("factor_id").and_then(Value::as_i64)?;
+                            if fid <= 0 {
+                                return None;
+                            }
+                            let raw_level = fobj.get("level").and_then(Value::as_i64).unwrap_or(0);
+                            let level = if raw_level > 0 { raw_level } else { fid % 100 };
+                            Some(json!({ "id": fid, "level": level }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((
+                pos,
+                json!({
+                    "positionId": pos,
+                    "cardId": card_id,
+                    "rank": rank,
+                    "factors": factors,
+                }),
+            ))
+        })
+        .collect();
+    parents.sort_by_key(|(pos, _)| *pos);
+
+    let skills: Vec<Value> = runner
+        .skills
+        .iter()
+        .map(|s| json!([s.skill_id, s.level]))
+        .collect();
+
+    json!({
+        "card": runner.card_id,
+        "chara": chara,
+        "style": style,
+        "racingStyle": racing_style,
+        "score": runner.rank_score,
+        "stats": [runner.speed, runner.stamina, runner.power, runner.guts, runner.wisdom],
+        "aptitudes": aptitudes,
+        "fans": runner.fans,
+        "wins": runner.wins,
+        "skills": skills,
+        "trainedIds": [],
+        "deck": deck.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "parents": parents.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+    })
+}
+
+struct PendingAccumulator {
+    signature: String,
+    viewer_id: String,
+    first_observed_at: DateTime<Utc>,
+    last_observed_at: DateTime<Utc>,
+    observation_count: i32,
+    first_room_id: i64,
+    members: Vec<Value>,
+}
+
+fn project_pending_captures(
+    capture_rows: &[RoombotCaptureRow],
+    known_signatures: &HashSet<(String, String)>,
+    conditions: &CampaignConditions,
+    include_builds: bool,
+) -> Vec<CmPendingTeam> {
+    let mut deduped: HashMap<(String, String), PendingAccumulator> = HashMap::new();
+
+    for row in capture_rows {
+        if row.trained_chara_ids.len() != 3 || row.running_styles.len() != 3 {
+            continue;
+        }
+        // Require 3 distinct trained_chara_ids, matching lobby_ingest.validate_capture.
+        if row.trained_chara_ids[0] == row.trained_chara_ids[1]
+            || row.trained_chara_ids[0] == row.trained_chara_ids[2]
+            || row.trained_chara_ids[1] == row.trained_chara_ids[2]
+        {
+            continue;
+        }
+        let Ok(owner_viewer_id) = row.viewer_id.parse::<i64>() else {
+            continue;
+        };
+
+        let raw_charas = [&row.chara_1, &row.chara_2, &row.chara_3];
+        let mut parsed = Vec::with_capacity(3);
+        for idx in 0..3 {
+            let Some(runner) = parse_capture_runner(
+                raw_charas[idx],
+                row.trained_chara_ids[idx],
+                row.running_styles[idx],
+                owner_viewer_id,
+            ) else {
+                parsed.clear();
+                break;
+            };
+            parsed.push(runner);
+        }
+        if parsed.len() != 3 {
+            continue;
+        }
+
+        // Stable runner order matching `build-cm20-screening.mjs`.
+        parsed.sort_by_key(|r| (r.card_id, r.running_style, r.trained_chara_id));
+        let sorted: [ParsedCaptureRunner; 3] = parsed.try_into().expect("3 parsed runners");
+        let signature = compute_capture_signature(&sorted);
+
+        let key = (row.viewer_id.clone(), signature.clone());
+        if known_signatures.contains(&key) {
+            continue;
+        }
+
+        match deduped.get_mut(&key) {
+            Some(existing) => {
+                if row.first_observed_at < existing.first_observed_at {
+                    existing.first_observed_at = row.first_observed_at;
+                    existing.first_room_id = row.first_room_id;
+                }
+                if row.last_observed_at > existing.last_observed_at {
+                    existing.last_observed_at = row.last_observed_at;
+                }
+                existing.observation_count = existing
+                    .observation_count
+                    .saturating_add(row.observation_count.max(1));
+            }
+            None => {
+                let members = sorted
+                    .iter()
+                    .map(|r| project_pending_member(r, conditions, include_builds))
+                    .collect();
+                deduped.insert(
+                    key,
+                    PendingAccumulator {
+                        signature,
+                        viewer_id: row.viewer_id.clone(),
+                        first_observed_at: row.first_observed_at,
+                        last_observed_at: row.last_observed_at,
+                        observation_count: row.observation_count.max(1),
+                        first_room_id: row.first_room_id,
+                        members,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut items: Vec<PendingAccumulator> = deduped.into_values().collect();
+    items.sort_by(|a, b| {
+        a.viewer_id
+            .cmp(&b.viewer_id)
+            .then_with(|| b.first_observed_at.cmp(&a.first_observed_at))
+            .then_with(|| a.signature.cmp(&b.signature))
+    });
+
+    items
+        .into_iter()
+        .map(|item| CmPendingTeam {
+            signature: item.signature,
+            viewer_id: item.viewer_id,
+            first_observed_at: item
+                .first_observed_at
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            last_observed_at: item
+                .last_observed_at
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            observation_count: item.observation_count,
+            first_room_id: item.first_room_id,
+            members: item.members,
+        })
+        .collect()
 }
 
 fn project_team(
@@ -844,10 +1679,12 @@ mod tests {
     }
 
     #[test]
-    fn assemble_response_preserves_unmatched_accounts_and_flattens_team_ids() {
+    fn assemble_response_preserves_unmatched_accounts_and_attaches_pending_teams() {
         let snapshot = SnapshotRow {
             snapshot_id: "cm23-2026-12-06".into(),
             campaign_id: "cm23".into(),
+            base_input: json!({"season": 5, "weather": 1, "groundCondition": "good"}),
+            public_metadata: json!({"meta": {"courseDistance": "Medium", "courseSurface": "Turf"}}),
         };
         let rows = vec![CmTeamRow {
             viewer_id: "1001".into(),
@@ -867,24 +1704,241 @@ mod tests {
             is_new_today: true,
             is_historical: false,
         }];
+        let pending = vec![CmPendingTeam {
+            signature: "f".repeat(64),
+            viewer_id: "2002".into(),
+            first_observed_at: "2026-12-08T12:00:00Z".into(),
+            last_observed_at: "2026-12-08T12:30:00Z".into(),
+            observation_count: 2,
+            first_room_id: 9001,
+            members: vec![json!({"card": 100101, "chara": 1001, "style": 1})],
+        }];
 
         let response = assemble_response(
             snapshot,
             vec!["1001".into(), "2002".into()],
             false,
+            true,
             &rows,
             &HashMap::new(),
+            pending,
         );
+        assert!(response.include_pending);
         assert_eq!(response.accounts.len(), 2);
         assert_eq!(response.accounts[0].viewer_id, "1001");
         assert_eq!(response.accounts[0].owner_key.as_deref(), Some("p0"));
         assert_eq!(response.accounts[0].team_ids, vec!["1".repeat(64)]);
+        assert!(response.accounts[0].pending_teams.is_empty());
         assert_eq!(response.accounts[1].viewer_id, "2002");
         assert_eq!(response.accounts[1].owner_key, None);
         assert!(response.accounts[1].teams.is_empty());
+        assert_eq!(response.accounts[1].pending_teams.len(), 1);
+        assert_eq!(response.accounts[1].pending_teams[0].first_room_id, 9001);
         assert_eq!(response.team_ids, vec!["1".repeat(64)]);
         assert_eq!(response.teams.len(), 1);
         assert_eq!(response.teams[0].new_today, Some(true));
+        assert_eq!(response.pending_teams.len(), 1);
+    }
+
+    #[test]
+    fn extract_campaign_conditions_handles_spring_equivalence_and_surface_distance() {
+        let cm23 = extract_campaign_conditions(
+            &json!({"season": 5, "weather": 1, "groundCondition": "good", "isDirtGrade": 0}),
+            &json!({"meta": {"courseDistance": "Medium", "courseSurface": "Turf"}}),
+        )
+        .unwrap();
+        assert_eq!(cm23.allowed_seasons, vec![1, 5]);
+        assert_eq!(cm23.weather, 1);
+        assert_eq!(cm23.ground_condition, 1);
+        assert_eq!(cm23.distance_index, 2);
+        assert_eq!(cm23.surface_index, 0);
+
+        let cm22 = extract_campaign_conditions(
+            &json!({"season": 4, "weather": 4, "groundCondition": "soft", "isDirtGrade": 1}),
+            &json!({"meta": {"courseDistance": "Mile", "courseSurface": "Dirt"}}),
+        )
+        .unwrap();
+        assert_eq!(cm22.allowed_seasons, vec![4]);
+        assert_eq!(cm22.weather, 4);
+        assert_eq!(cm22.ground_condition, 3);
+        assert_eq!(cm22.distance_index, 1);
+        assert_eq!(cm22.surface_index, 1);
+    }
+
+    fn sample_trained_chara(
+        viewer_id: i64,
+        trained_chara_id: i64,
+        card_id: i32,
+        skills: Vec<Value>,
+    ) -> Value {
+        json!({
+            "viewer_id": viewer_id,
+            "trained_chara_id": trained_chara_id,
+            "card_id": card_id,
+            "running_style": 1,
+            "speed": 1400,
+            "stamina": 1100,
+            "power": 1200,
+            "guts": 900,
+            "wiz": 1000,
+            "wins": 5,
+            "fans": 250000,
+            "rank_score": 28000,
+            "proper_distance_short": 4,
+            "proper_distance_mile": 7,
+            "proper_distance_middle": 8,
+            "proper_distance_long": 3,
+            "proper_running_style_nige": 7,
+            "proper_running_style_senko": 6,
+            "proper_running_style_sashi": 5,
+            "proper_running_style_oikomi": 2,
+            "proper_ground_turf": 7,
+            "proper_ground_dirt": 2,
+            "skill_array": skills,
+            "support_card_list": [
+                {"position": 2, "support_card_id": 30002, "limit_break_count": 4, "exp": 20000},
+                {"position": 1, "support_card_id": 30001, "limit_break_count": 3, "exp": 15000}
+            ],
+            "succession_chara_array": [
+                {
+                    "position_id": 10,
+                    "card_id": 100101,
+                    "rank": 10,
+                    "factor_info_array": [{"factor_id": 101, "level": 3}]
+                },
+                {
+                    "position_id": 99,
+                    "card_id": 100101,
+                    "rank": 1,
+                    "factor_info_array": []
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn project_pending_captures_filters_known_signatures_dedups_and_hydrates_members() {
+        let conditions = CampaignConditions {
+            allowed_seasons: vec![1, 5],
+            weather: 1,
+            ground_condition: 1,
+            distance_index: 2,
+            surface_index: 0,
+        };
+        let t1 = DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-08T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let c1 = sample_trained_chara(
+            8001,
+            101,
+            100201,
+            vec![
+                json!({"skill_id": 202051, "level": 1}),
+                json!({"skill_id": 1000013, "level": 1}),
+            ],
+        );
+        let c2 = sample_trained_chara(
+            8001,
+            102,
+            100101,
+            vec![json!({"skill_id": 20013, "level": 1})],
+        );
+        let c3 = sample_trained_chara(
+            8001,
+            103,
+            100301,
+            vec![json!({"skill_id": 20014, "level": 2})],
+        );
+
+        // Same team captured twice (second one without Carnival skill 1000013 -> same signature!).
+        let c1_no_carnival = sample_trained_chara(
+            8001,
+            201,
+            100201,
+            vec![json!({"skill_id": 202051, "level": 1})],
+        );
+        let capture_a = RoombotCaptureRow {
+            viewer_id: "8001".into(),
+            trained_chara_ids: vec![101, 102, 103],
+            running_styles: vec![1, 2, 3],
+            first_observed_at: t1,
+            last_observed_at: t1,
+            observation_count: 2,
+            first_room_id: 500,
+            chara_1: c1.clone(),
+            chara_2: c2.clone(),
+            chara_3: c3.clone(),
+        };
+        let capture_b_same_sig = RoombotCaptureRow {
+            viewer_id: "8001".into(),
+            trained_chara_ids: vec![201, 102, 103],
+            running_styles: vec![1, 2, 3],
+            first_observed_at: t2,
+            last_observed_at: t2,
+            observation_count: 3,
+            first_room_id: 501,
+            chara_1: c1_no_carnival,
+            chara_2: c2.clone(),
+            chara_3: c3.clone(),
+        };
+
+        // Already evaluated team (different style -> distinct signature).
+        let capture_known = RoombotCaptureRow {
+            viewer_id: "8001".into(),
+            trained_chara_ids: vec![101, 102, 103],
+            running_styles: vec![4, 2, 3],
+            first_observed_at: t1,
+            last_observed_at: t1,
+            observation_count: 1,
+            first_room_id: 499,
+            chara_1: c1,
+            chara_2: c2,
+            chara_3: c3,
+        };
+
+        let all_without_known = project_pending_captures(
+            &[capture_known.clone()],
+            &HashSet::new(),
+            &conditions,
+            false,
+        );
+        assert_eq!(all_without_known.len(), 1);
+        let known_sig = all_without_known[0].signature.clone();
+
+        let known = HashSet::from([("8001".to_string(), known_sig)]);
+        let pending = project_pending_captures(
+            &[capture_a, capture_b_same_sig, capture_known],
+            &known,
+            &conditions,
+            true,
+        );
+        assert_eq!(pending.len(), 1);
+        let team = &pending[0];
+        // Cross-checked against cm_daily/tools/build-cm20-screening.mjs SHA-256 signature.
+        assert_eq!(
+            team.signature,
+            "36e345bfdcaace1f77541d967fdab80b5ecf2510e45ed11ff25a459f47eaa0a5"
+        );
+        assert_eq!(team.first_observed_at, "2026-12-08T09:00:00Z");
+        assert_eq!(team.last_observed_at, "2026-12-08T10:30:00Z");
+        assert_eq!(team.observation_count, 5);
+        assert_eq!(team.first_room_id, 500);
+        // Sorted by card_id ascending: 100101 (style 2), 100201 (style 1 + Great Escape -> 5), 100301 (style 3)
+        assert_eq!(team.members[0]["card"], json!(100101));
+        assert_eq!(team.members[0]["racingStyle"], json!(2));
+        assert_eq!(team.members[0]["aptitudes"], json!(["S", "A", "B"]));
+        assert_eq!(team.members[1]["card"], json!(100201));
+        assert_eq!(team.members[1]["racingStyle"], json!(5));
+        assert_eq!(team.members[1]["style"], json!(5));
+        assert_eq!(
+            team.members[0]["deck"].as_array().unwrap()[0]["position"],
+            json!(1)
+        );
+        assert_eq!(team.members[0]["parents"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

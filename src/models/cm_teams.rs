@@ -16,6 +16,9 @@ pub struct CmTeamsQuery {
     /// Whether to join `cm_analytics.simulation_builds` and return full SimData-compatible member
     /// build objects (`true`, default) or lean member stubs (`false`).
     pub include_builds: Option<bool>,
+    /// Whether to also check `public.roombot_lobby_teams` for Roombot-captured teams queued for
+    /// the next daily run (`true`, default).
+    pub include_pending: Option<bool>,
 }
 
 /// Public anonymous owner projection matching `/api/simdata/snapshots/{id}/teams`.
@@ -51,8 +54,22 @@ pub struct CmTeam {
     pub evaluated_snapshot_id: Option<String>,
 }
 
-/// Per-linked-account mapping between a real `viewerId` and its anonymous snapshot `ownerKey`
-/// and `teamIds`.
+/// Roombot-captured team present in `public.roombot_lobby_teams` that has not yet been
+/// evaluated and published into `cm_analytics.cm_known_teams` / `simulation_teams`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmPendingTeam {
+    pub signature: String,
+    pub viewer_id: String,
+    pub first_observed_at: String,
+    pub last_observed_at: String,
+    pub observation_count: i32,
+    pub first_room_id: i64,
+    pub members: Vec<Value>,
+}
+
+/// Per-linked-account mapping between a real `viewerId` and its anonymous snapshot `ownerKey`,
+/// evaluated `teamIds`, and queued Roombot `pendingTeams`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CmAccountTeams {
@@ -61,6 +78,7 @@ pub struct CmAccountTeams {
     pub owner: Option<CmOwner>,
     pub team_ids: Vec<String>,
     pub teams: Vec<CmTeam>,
+    pub pending_teams: Vec<CmPendingTeam>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +88,9 @@ pub struct CmTeamsResponse {
     pub campaign_id: String,
     pub viewer_ids: Vec<String>,
     pub include_builds: bool,
+    pub include_pending: bool,
     pub accounts: Vec<CmAccountTeams>,
     pub team_ids: Vec<String>,
     pub teams: Vec<CmTeam>,
+    pub pending_teams: Vec<CmPendingTeam>,
 }
