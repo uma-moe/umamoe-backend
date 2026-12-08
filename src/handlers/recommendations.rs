@@ -11,11 +11,11 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::handlers::race_schedules::find_schedule;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::models::career_plan::{CareerPlanRow, CAREER_PLAN_COLUMNS};
+use crate::models::career_plan::{load_plan_parts, CareerPlanRow, CAREER_PLAN_COLUMNS};
+use crate::models::race_schedule::load_schedule_entries;
 use crate::recommendations::{
-    choose_plan, decode_deck, decode_parents, decode_schedule_entries, decode_targets,
-    inventory_state, no_plan, resolve, roster_stale, CareerPlan, CareerRecommendation, Inventory,
-    InventoryState, OwnedCard, ResolvedSchedule,
+    choose_plan, inventory_state, no_plan, resolve, roster_stale, CareerPlan, CareerRecommendation,
+    Inventory, InventoryState, OwnedCard, ResolvedSchedule,
 };
 
 pub fn router() -> Router<crate::AppState> {
@@ -62,13 +62,20 @@ async fn get_career_recommendation(
 
     let inventory = load_inventory(&state.db, &account_id).await?;
     let schedule = match query.schedule_id {
-        Some(schedule_id) => find_schedule(&state.db, &account_id, schedule_id)
-            .await?
-            .map(|row| ResolvedSchedule {
-                schedule_id: row.schedule_id.to_string(),
-                name: row.name,
-                entries: decode_schedule_entries(&row.entries),
-            }),
+        Some(schedule_id) => match find_schedule(&state.db, &account_id, schedule_id).await? {
+            Some(row) => {
+                let entries = load_schedule_entries(&state.db, &[row.schedule_id])
+                    .await?
+                    .remove(&row.schedule_id)
+                    .unwrap_or_default();
+                Some(ResolvedSchedule {
+                    schedule_id: row.schedule_id.to_string(),
+                    name: row.name,
+                    entries,
+                })
+            }
+            None => None,
+        },
         None => None,
     };
 
@@ -120,15 +127,20 @@ async fn get_career_recommendation(
         )));
     };
 
+    let parts = load_plan_parts(&state.db, &[row.plan_id])
+        .await?
+        .remove(&row.plan_id)
+        .unwrap_or_default();
+
     let plan = CareerPlan {
         plan_id: row.plan_id.to_string(),
         name: row.name.clone(),
         card_id: row.card_id,
         scenario_id: row.scenario_id,
         style: row.style.clone(),
-        targets: decode_targets(&row.targets),
-        deck: decode_deck(&row.deck),
-        parents: decode_parents(&row.parents),
+        targets: parts.targets,
+        deck: parts.deck,
+        parents: parts.parents,
         note: row.note.clone(),
         owner_account_id: row.account_id.clone(),
         share_id: row.share_id.clone(),

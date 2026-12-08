@@ -15,8 +15,8 @@ use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{valid_style, valid_visibility, ShareVisibilityRequest};
 use crate::models::race_schedule::{
-    RaceScheduleEntry, RaceScheduleResponse, RaceScheduleRow, RaceScheduleUpsertRequest,
-    SharedRaceScheduleResponse, RACE_SCHEDULE_COLUMNS,
+    load_schedule_entries, replace_schedule_entries, RaceScheduleEntry, RaceScheduleResponse,
+    RaceScheduleRow, RaceScheduleUpsertRequest, SharedRaceScheduleResponse, RACE_SCHEDULE_COLUMNS,
 };
 
 const SHARE_URL_BASE: &str = "/race-schedules";
@@ -71,9 +71,15 @@ async fn list_schedules(
     .fetch_all(&state.db)
     .await?;
 
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.schedule_id).collect();
+    let mut entries = load_schedule_entries(&state.db, &ids).await?;
+
     Ok(Json(
         rows.into_iter()
-            .map(|row| row.into_response(SHARE_URL_BASE))
+            .map(|row| {
+                let own = entries.remove(&row.schedule_id).unwrap_or_default();
+                row.into_response(SHARE_URL_BASE, own)
+            })
             .collect(),
     ))
 }
@@ -87,16 +93,16 @@ async fn upsert_schedule(
     require_owner(&state, &auth_user, &account_id).await?;
     let (name, entries) = validate_schedule(&body)?;
 
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, RaceScheduleRow>(&format!(
         r#"
         INSERT INTO race_schedules (
-            account_id, user_id_owner, name, card_id, scenario_id, style, entries, note
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            account_id, user_id_owner, name, card_id, scenario_id, style, note
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (account_id, name) DO UPDATE SET
             card_id = EXCLUDED.card_id,
             scenario_id = EXCLUDED.scenario_id,
             style = EXCLUDED.style,
-            entries = EXCLUDED.entries,
             note = EXCLUDED.note,
             updated_at = NOW()
         RETURNING {RACE_SCHEDULE_COLUMNS}
@@ -108,12 +114,14 @@ async fn upsert_schedule(
     .bind(body.card_id)
     .bind(body.scenario_id)
     .bind(&body.style)
-    .bind(sqlx::types::Json(&entries))
     .bind(&body.note)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE)))
+    replace_schedule_entries(&mut tx, row.schedule_id, &entries).await?;
+    tx.commit().await?;
+
+    Ok(Json(row.into_response(SHARE_URL_BASE, entries)))
 }
 
 async fn delete_schedule(
@@ -177,7 +185,12 @@ async fn update_share(
     .await?
     .ok_or_else(|| AppError::NotFound("No such schedule".into()))?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE)))
+    let entries = load_schedule_entries(&state.db, &[row.schedule_id])
+        .await?
+        .remove(&row.schedule_id)
+        .unwrap_or_default();
+
+    Ok(Json(row.into_response(SHARE_URL_BASE, entries)))
 }
 
 async fn get_shared_schedule(
@@ -209,8 +222,13 @@ async fn get_shared_schedule(
         .as_ref()
         .is_some_and(|user| row.user_id_owner == Some(user.user_id));
 
+    let entries = load_schedule_entries(&state.db, &[row.schedule_id])
+        .await?
+        .remove(&row.schedule_id)
+        .unwrap_or_default();
+
     Ok(Json(SharedRaceScheduleResponse {
-        schedule: row.into_response(SHARE_URL_BASE),
+        schedule: row.into_response(SHARE_URL_BASE, entries),
         trainer_name,
         mine,
     }))

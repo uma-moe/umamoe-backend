@@ -12,9 +12,9 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{
-    valid_style, valid_visibility, CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest,
-    ShareVisibilityRequest, SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS,
-    SKILL_BUCKETS,
+    load_plan_parts, replace_plan_parts, valid_style, valid_visibility, CareerPlanParts,
+    CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest, ShareVisibilityRequest,
+    SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS, SKILL_BUCKETS,
 };
 
 const SHARE_URL_BASE: &str = "/career-plans";
@@ -70,9 +70,15 @@ async fn list_plans(
     .fetch_all(&state.db)
     .await?;
 
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.plan_id).collect();
+    let mut parts = load_plan_parts(&state.db, &ids).await?;
+
     Ok(Json(
         rows.into_iter()
-            .map(|row| row.into_response(SHARE_URL_BASE))
+            .map(|row| {
+                let own = parts.remove(&row.plan_id).unwrap_or_default();
+                row.into_response(SHARE_URL_BASE, own)
+            })
             .collect(),
     ))
 }
@@ -85,17 +91,23 @@ async fn upsert_plan(
 ) -> Result<Json<CareerPlanResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     let name = validate_plan(&body)?;
+    let parts = CareerPlanParts::from_request(&body.targets, &body.deck, &body.parents)
+        .map_err(|err| AppError::BadRequest(format!("invalid plan body: {err}")))?;
 
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
         INSERT INTO career_plans (
             account_id, user_id_owner, name, card_id, scenario_id, style,
-            targets, deck, parents, note
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            speed, stamina, power, guts, wiz, parent_note, note
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT (account_id, card_id, scenario_id, style, name) DO UPDATE SET
-            targets = EXCLUDED.targets,
-            deck = EXCLUDED.deck,
-            parents = EXCLUDED.parents,
+            speed = EXCLUDED.speed,
+            stamina = EXCLUDED.stamina,
+            power = EXCLUDED.power,
+            guts = EXCLUDED.guts,
+            wiz = EXCLUDED.wiz,
+            parent_note = EXCLUDED.parent_note,
             note = EXCLUDED.note,
             updated_at = NOW()
         RETURNING {CAREER_PLAN_COLUMNS}
@@ -107,14 +119,20 @@ async fn upsert_plan(
     .bind(body.card_id)
     .bind(body.scenario_id)
     .bind(&body.style)
-    .bind(&body.targets)
-    .bind(&body.deck)
-    .bind(&body.parents)
+    .bind(parts.targets.speed)
+    .bind(parts.targets.stamina)
+    .bind(parts.targets.power)
+    .bind(parts.targets.guts)
+    .bind(parts.targets.wiz)
+    .bind(parts.parent_note())
     .bind(&body.note)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE)))
+    replace_plan_parts(&mut tx, row.plan_id, &parts).await?;
+    tx.commit().await?;
+
+    Ok(Json(row.into_response(SHARE_URL_BASE, parts)))
 }
 
 async fn delete_plan(
@@ -177,7 +195,12 @@ async fn update_share(
     .await?
     .ok_or_else(|| AppError::NotFound("No such plan".into()))?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE)))
+    let parts = load_plan_parts(&state.db, &[row.plan_id])
+        .await?
+        .remove(&row.plan_id)
+        .unwrap_or_default();
+
+    Ok(Json(row.into_response(SHARE_URL_BASE, parts)))
 }
 
 async fn get_shared_plan(
@@ -209,8 +232,13 @@ async fn get_shared_plan(
         .as_ref()
         .is_some_and(|user| row.user_id_owner == Some(user.user_id));
 
+    let parts = load_plan_parts(&state.db, &[row.plan_id])
+        .await?
+        .remove(&row.plan_id)
+        .unwrap_or_default();
+
     Ok(Json(SharedCareerPlanResponse {
-        plan: row.into_response(SHARE_URL_BASE),
+        plan: row.into_response(SHARE_URL_BASE, parts),
         trainer_name,
         mine,
     }))

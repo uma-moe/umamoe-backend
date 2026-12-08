@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::FromRow;
+use sqlx::{FromRow, PgPool};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// A stored race schedule (the in-career Agenda). Unique on `(account_id, name)`.
@@ -15,7 +16,6 @@ pub struct RaceScheduleRow {
     pub card_id: Option<i32>,
     pub scenario_id: Option<i32>,
     pub style: Option<String>,
-    pub entries: Value,
     pub note: Option<String>,
     pub visibility: String,
     pub share_id: Option<String>,
@@ -24,8 +24,9 @@ pub struct RaceScheduleRow {
 }
 
 /// Column list shared by every `race_schedules` query that maps into `RaceScheduleRow`.
+/// The races live in `race_schedule_entries` and are loaded separately.
 pub const RACE_SCHEDULE_COLUMNS: &str = "schedule_id, account_id, user_id_owner, name, card_id, \
-     scenario_id, style, entries, note, visibility, share_id, created_at, updated_at";
+     scenario_id, style, note, visibility, share_id, created_at, updated_at";
 
 /// One race on a schedule. `(year, program_id)` is the game's identity; `turn`, `name`
 /// and `grade` are denormalized from the race catalog when the entry is authored.
@@ -65,7 +66,7 @@ pub struct RaceScheduleResponse {
     pub card_id: Option<i32>,
     pub scenario_id: Option<i32>,
     pub style: Option<String>,
-    pub entries: Value,
+    pub entries: Vec<RaceScheduleEntry>,
     pub note: Option<String>,
     pub visibility: String,
     pub share_id: Option<String>,
@@ -83,7 +84,11 @@ pub struct SharedRaceScheduleResponse {
 
 impl RaceScheduleRow {
     #[must_use]
-    pub fn into_response(self, share_url_base: &str) -> RaceScheduleResponse {
+    pub fn into_response(
+        self,
+        share_url_base: &str,
+        entries: Vec<RaceScheduleEntry>,
+    ) -> RaceScheduleResponse {
         let share_path = self
             .share_id
             .as_ref()
@@ -95,7 +100,7 @@ impl RaceScheduleRow {
             card_id: self.card_id,
             scenario_id: self.scenario_id,
             style: self.style,
-            entries: self.entries,
+            entries,
             note: self.note,
             visibility: self.visibility,
             share_id: self.share_id,
@@ -104,4 +109,76 @@ impl RaceScheduleRow {
             updated_at: self.updated_at,
         }
     }
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct EntryRow {
+    schedule_id: Uuid,
+    year: i16,
+    program_id: i32,
+    turn: String,
+    name: String,
+    grade: String,
+}
+
+/// Loads the race rows for a set of schedules, ordered by career turn.
+pub async fn load_schedule_entries(
+    db: &PgPool,
+    schedule_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<RaceScheduleEntry>>, sqlx::Error> {
+    if schedule_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let rows = sqlx::query_as::<_, EntryRow>(
+        "SELECT schedule_id, year, program_id, turn, name, grade FROM race_schedule_entries \
+         WHERE schedule_id = ANY($1) ORDER BY schedule_id, year, turn, program_id",
+    )
+    .bind(schedule_ids)
+    .fetch_all(db)
+    .await?;
+
+    let mut entries: HashMap<Uuid, Vec<RaceScheduleEntry>> = HashMap::new();
+    for row in rows {
+        entries
+            .entry(row.schedule_id)
+            .or_default()
+            .push(RaceScheduleEntry {
+                year: i32::from(row.year),
+                program_id: row.program_id,
+                turn: Some(row.turn),
+                name: Some(row.name),
+                grade: Some(row.grade),
+            });
+    }
+    Ok(entries)
+}
+
+/// Replaces a schedule's race rows. Call inside the transaction that wrote the schedule row.
+pub async fn replace_schedule_entries(
+    tx: &mut sqlx::PgConnection,
+    schedule_id: Uuid,
+    entries: &[RaceScheduleEntry],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM race_schedule_entries WHERE schedule_id = $1")
+        .bind(schedule_id)
+        .execute(&mut *tx)
+        .await?;
+
+    for entry in entries {
+        sqlx::query(
+            "INSERT INTO race_schedule_entries \
+             (schedule_id, year, program_id, turn, name, grade) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(schedule_id)
+        .bind(entry.year as i16)
+        .bind(entry.program_id)
+        .bind(entry.turn.clone().unwrap_or_default())
+        .bind(entry.name.clone().unwrap_or_default())
+        .bind(entry.grade.clone().unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    Ok(())
 }

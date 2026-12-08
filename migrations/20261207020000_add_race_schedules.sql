@@ -9,7 +9,6 @@ CREATE TABLE IF NOT EXISTS race_schedules (
     card_id INT,
     scenario_id INT,
     style VARCHAR(16),
-    entries JSONB NOT NULL DEFAULT '[]'::jsonb,
     note TEXT,
     visibility VARCHAR(16) NOT NULL DEFAULT 'private'
         CHECK (visibility IN ('private', 'unlisted', 'public')),
@@ -24,3 +23,15 @@ CREATE INDEX IF NOT EXISTS idx_race_schedules_account
 
 CREATE INDEX IF NOT EXISTS idx_race_schedules_share
     ON race_schedules (share_id) WHERE share_id IS NOT NULL;
+
+-- One row per scheduled race. `(year, program_id)` is the identity the game reserves (contract D3);
+-- turn, name and grade are denormalized so the picker can sort and label without a lookup.
+CREATE TABLE IF NOT EXISTS race_schedule_entries (
+    schedule_id UUID NOT NULL REFERENCES race_schedules (schedule_id) ON DELETE CASCADE,
+    year SMALLINT NOT NULL,
+    program_id INT NOT NULL,
+    turn TEXT NOT NULL,
+    name TEXT NOT NULL,
+    grade TEXT NOT NULL,
+    PRIMARY KEY (schedule_id, year, program_id)
+);
