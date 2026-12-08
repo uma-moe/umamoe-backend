@@ -708,18 +708,11 @@ pub async fn get_circle(
     };
 
     let mut circle = if let Some(viewer_id) = params.viewer_id {
-        // Query by viewer_id - first check if viewer exists in circle_member_fans_monthly
-        let member_record = sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT circle_id 
-            FROM circle_member_fans_monthly 
-            WHERE viewer_id = $1 
-            LIMIT 1
-            "#,
-        )
-        .bind(viewer_id)
-        .fetch_optional(&state.db)
-        .await?;
+        let member_record = if let Some((year, month, _)) = historical_month {
+            find_viewer_circle_id_for_month(&state.db, viewer_id, year, month).await?
+        } else {
+            find_current_active_circle_id(&state.db, viewer_id).await?
+        };
 
         match member_record {
             Some(circle_id) => {
@@ -727,11 +720,13 @@ pub async fn get_circle(
                 fetch_circle_by_id(&state.db, circle_id).await?
             }
             None => {
-                // Viewer not found - add to tasks for later fetching
-                add_viewer_to_tasks(&state.db, viewer_id).await?;
+                if historical_month.is_none() && !state.user_writes_disabled {
+                    // Viewer not found in an active circle - add to tasks for later fetching
+                    add_viewer_to_tasks(&state.db, viewer_id).await?;
+                }
 
                 return Err(AppError::NotFound(format!(
-                    "Viewer {} not found in any circle. Added to task queue for fetching.",
+                    "Viewer {} not found in any active circle.",
                     viewer_id
                 )));
             }
@@ -1734,6 +1729,162 @@ async fn fetch_boundary_points_last_month(
     Ok(points)
 }
 
+const CURRENT_ACTIVE_CIRCLE_ID_SQL: &str = r#"
+WITH viewer_rows AS (
+    SELECT
+        cmf.id,
+        cmf.circle_id,
+        cmf.year,
+        cmf.month,
+        cmf.daily_fans,
+        cmf.last_updated,
+        COALESCE(c.archived, false) AS archived,
+        EXTRACT(
+            DAY FROM (
+                make_date(cmf.year, cmf.month, 1) + interval '1 month' - interval '1 day'
+            )
+        )::int AS month_days
+    FROM circle_member_fans_monthly cmf
+    JOIN circles c ON c.circle_id = cmf.circle_id
+    WHERE cmf.viewer_id = $1
+),
+latest_month AS (
+    SELECT vr.*
+    FROM viewer_rows vr
+    WHERE (vr.year, vr.month) = (
+        SELECT vr2.year, vr2.month
+        FROM viewer_rows vr2
+        ORDER BY vr2.year DESC, vr2.month DESC
+        LIMIT 1
+    )
+),
+ranked AS (
+    SELECT
+        lm.id,
+        lm.circle_id,
+        lm.last_updated,
+        lm.archived,
+        COALESCE(latest_day.last_active_day, 0) AS last_active_day,
+        COALESCE(latest_day.last_active_fans, 0) AS last_active_fans,
+        (
+            EXISTS (
+                SELECT 1
+                FROM circle_member_fans_monthly other
+                WHERE other.circle_id = lm.circle_id
+                  AND other.viewer_id <> $1
+                  AND (other.year, other.month) > (lm.year, lm.month)
+            )
+            OR (
+                COALESCE(latest_day.last_active_day, 0) > 0
+                AND EXISTS (
+                    SELECT 1
+                    FROM circle_member_fans_monthly other
+                    WHERE other.circle_id = lm.circle_id
+                      AND other.year = lm.year
+                      AND other.month = lm.month
+                      AND other.viewer_id <> $1
+                      AND EXISTS (
+                          SELECT 1
+                          FROM unnest(other.daily_fans) WITH ORDINALITY AS od(val, ord)
+                          WHERE od.val > 0
+                            AND od.ord > latest_day.last_active_day
+                            AND od.ord <= lm.month_days
+                      )
+                )
+            )
+        ) AS has_left
+    FROM latest_month lm
+    LEFT JOIN LATERAL (
+        SELECT
+            d.ord::int AS last_active_day,
+            d.val AS last_active_fans
+        FROM unnest(lm.daily_fans) WITH ORDINALITY AS d(val, ord)
+        WHERE d.val > 0
+          AND d.ord <= lm.month_days
+        ORDER BY d.ord DESC
+        LIMIT 1
+    ) latest_day ON TRUE
+),
+selected AS (
+    SELECT circle_id, archived, has_left
+    FROM ranked
+    ORDER BY
+        last_active_day DESC,
+        (NOT archived) DESC,
+        (NOT has_left) DESC,
+        last_active_fans DESC,
+        last_updated DESC NULLS LAST,
+        id DESC
+    LIMIT 1
+)
+SELECT circle_id
+FROM selected
+WHERE NOT archived
+  AND NOT has_left
+"#;
+
+const VIEWER_CIRCLE_ID_FOR_MONTH_SQL: &str = r#"
+SELECT cmf.circle_id
+FROM circle_member_fans_monthly cmf
+JOIN circles c ON c.circle_id = cmf.circle_id
+LEFT JOIN LATERAL (
+    SELECT
+        d.ord::int AS last_active_day,
+        d.val AS last_active_fans
+    FROM unnest(cmf.daily_fans) WITH ORDINALITY AS d(val, ord)
+    WHERE d.val > 0
+      AND d.ord <= EXTRACT(
+          DAY FROM (
+              make_date(cmf.year, cmf.month, 1) + interval '1 month' - interval '1 day'
+          )
+      )::int
+    ORDER BY d.ord DESC
+    LIMIT 1
+) latest_day ON TRUE
+WHERE cmf.viewer_id = $1
+  AND cmf.year = $2
+  AND cmf.month = $3
+ORDER BY
+    COALESCE(latest_day.last_active_day, 0) DESC,
+    (NOT COALESCE(c.archived, false)) DESC,
+    COALESCE(latest_day.last_active_fans, 0) DESC,
+    cmf.last_updated DESC NULLS LAST,
+    cmf.id DESC
+LIMIT 1
+"#;
+
+/// Resolve the viewer's current active circle, returning `None` if their latest
+/// recorded club has been disbanded (`circles.archived`) or has since been
+/// updated for other members without this viewer.
+pub(crate) async fn find_current_active_circle_id(
+    pool: &PgPool,
+    viewer_id: i64,
+) -> Result<Option<i64>, AppError> {
+    let circle_id = sqlx::query_scalar::<_, i64>(CURRENT_ACTIVE_CIRCLE_ID_SQL)
+        .bind(viewer_id)
+        .fetch_optional(pool)
+        .await?;
+
+    Ok(circle_id)
+}
+
+/// Resolve the latest circle a viewer belonged to during a specific `(year, month)`.
+async fn find_viewer_circle_id_for_month(
+    pool: &PgPool,
+    viewer_id: i64,
+    year: i32,
+    month: i32,
+) -> Result<Option<i64>, AppError> {
+    let circle_id = sqlx::query_scalar::<_, i64>(VIEWER_CIRCLE_ID_FOR_MONTH_SQL)
+        .bind(viewer_id)
+        .bind(year)
+        .bind(month)
+        .fetch_optional(pool)
+        .await?;
+
+    Ok(circle_id)
+}
+
 /// Fetch circle by ID
 async fn fetch_circle_by_id(pool: &PgPool, circle_id: i64) -> Result<Circle, AppError> {
     let circle = sqlx::query_as::<_, Circle>(&circle_select_sql("c.circle_id = $1"))
@@ -2593,5 +2744,357 @@ mod tests {
 
         crate::cache::invalidate(list_key);
         crate::cache::invalidate(detail_key);
+    }
+
+    #[test]
+    fn active_circle_lookup_filters_disbanded_and_left_clubs() {
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("COALESCE(c.archived, false)"));
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("last_active_day DESC"));
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("(NOT archived) DESC"));
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("(NOT has_left) DESC"));
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("WHERE NOT archived"));
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("AND NOT has_left"));
+        assert!(CURRENT_ACTIVE_CIRCLE_ID_SQL.contains("last_updated DESC NULLS LAST"));
+        assert!(VIEWER_CIRCLE_ID_FOR_MONTH_SQL.contains("AND cmf.year = $2"));
+        assert!(VIEWER_CIRCLE_ID_FOR_MONTH_SQL.contains("AND cmf.month = $3"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CIRCLE_ACTIVE_TEST_DATABASE_URL pointing to local PostgreSQL"]
+    async fn active_circle_resolution_handles_mid_month_switches_leaves_and_disbands()
+    -> anyhow::Result<()> {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let database_url = std::env::var("CIRCLE_ACTIVE_TEST_DATABASE_URL")?;
+        let url = url::Url::parse(&database_url)?;
+        anyhow::ensure!(
+            matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+            "this check requires a local database"
+        );
+
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await?;
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TEMP TABLE circles (
+                circle_id BIGINT PRIMARY KEY, name TEXT NOT NULL, comment TEXT,
+                leader_viewer_id BIGINT, member_count INT, join_style INT, policy INT,
+                created_at TIMESTAMP, last_updated TIMESTAMP, monthly_rank INT,
+                monthly_point BIGINT, last_month_rank INT, last_month_point BIGINT,
+                archived BOOLEAN DEFAULT FALSE, yesterday_updated TIMESTAMP, yesterday_points BIGINT,
+                yesterday_rank INT, live_points BIGINT, live_rank INT, last_live_update TIMESTAMP
+            );
+            CREATE TEMP TABLE circle_live_ranks (
+                circle_id BIGINT, live_rank BIGINT, live_yesterday_rank BIGINT
+            );
+            CREATE TEMP TABLE circle_ranks_monthly_archive (
+                circle_id BIGINT, year INT, month INT, rank INT, total_points BIGINT,
+                member_count INT, circle_name TEXT, PRIMARY KEY (circle_id, year, month)
+            );
+            CREATE TEMP TABLE trainer (
+                account_id TEXT PRIMARY KEY, name TEXT NOT NULL, follower_num INT,
+                best_team_class INT, team_class INT, team_evaluation_point BIGINT,
+                leader_chara_dress_id INT, rank_score BIGINT, release_num_info JSONB,
+                trophy_num_info JSONB, team_stadium_user JSONB, own_follow_num INT,
+                enable_circle_scout INT, comment TEXT
+            );
+            CREATE TEMP TABLE viewer_suspicion_scores (viewer_id BIGINT, suspicion_score INTEGER);
+            CREATE TEMP TABLE circle_member_fans_monthly (
+                id BIGSERIAL PRIMARY KEY, circle_id BIGINT NOT NULL, viewer_id BIGINT NOT NULL,
+                year INTEGER NOT NULL, month INTEGER NOT NULL, daily_fans BIGINT[] NOT NULL,
+                last_updated TIMESTAMP
+            );
+            CREATE TEMP TABLE user_fan_rankings_monthly (
+                viewer_id BIGINT, trainer_name TEXT, year INT, month INT, total_fans BIGINT,
+                monthly_gain BIGINT, active_days INT, avg_daily DOUBLE PRECISION,
+                avg_3d DOUBLE PRECISION, avg_7d DOUBLE PRECISION, avg_monthly DOUBLE PRECISION,
+                rank INT, circle_id BIGINT, circle_name TEXT, next_month_start BIGINT
+            );
+            CREATE TEMP TABLE user_fan_rankings_gains (
+                viewer_id BIGINT, trainer_name TEXT, gain_3d BIGINT, gain_7d BIGINT, gain_30d BIGINT,
+                rank_3d INT, rank_7d INT, rank_30d INT, circle_id BIGINT, circle_name TEXT
+            );
+            CREATE TEMP TABLE user_fan_rankings_alltime (
+                viewer_id BIGINT, trainer_name TEXT, total_fans BIGINT, total_gain BIGINT,
+                active_days INT, avg_day DOUBLE PRECISION, avg_week DOUBLE PRECISION,
+                avg_month DOUBLE PRECISION, rank INT, rank_total_fans INT, rank_total_gain INT,
+                rank_avg_day INT, rank_avg_week INT, rank_avg_month INT,
+                circle_id BIGINT, circle_name TEXT
+            );
+            CREATE TEMP TABLE user_privacy_settings (
+                account_id TEXT PRIMARY KEY, profile_hidden BOOLEAN NOT NULL DEFAULT FALSE,
+                hidden_sections TEXT[] NOT NULL DEFAULT '{}'
+            );
+            CREATE TEMP TABLE inheritance (
+                inheritance_id INT, account_id TEXT, main_parent_id INT, parent_left_id INT,
+                parent_right_id INT, parent_rank INT, parent_rarity INT, blue_sparks INT[],
+                pink_sparks INT[], green_sparks INT[], white_sparks INT[], win_count INT,
+                white_count INT, main_blue_factors INT, main_pink_factors INT, main_green_factors INT,
+                main_white_factors INT[], main_white_count INT, left_blue_factors INT,
+                left_pink_factors INT, left_green_factors INT, left_white_factors INT[],
+                left_white_count INT, right_blue_factors INT, right_pink_factors INT,
+                right_green_factors INT, right_white_factors INT[], right_white_count INT,
+                main_win_saddles INT[], left_win_saddles INT[], right_win_saddles INT[],
+                race_results INT[], blue_stars_sum INT, pink_stars_sum INT,
+                green_stars_sum INT, white_stars_sum INT, scenario_id INT
+            );
+            CREATE TEMP TABLE support_card (
+                account_id TEXT, support_card_id INT, limit_break_count INT, experience INT
+            );
+            CREATE TEMP TABLE borrow_interaction_totals_v2 (
+                trainer_id TEXT, borrow_key TEXT, inheritance_id BIGINT, support_card_id INT,
+                support_card_limit_break INT, support_card_experience INT,
+                view_count BIGINT, copy_count BIGINT, theoretical_copy_count INT,
+                last_known_follower_num INT, last_viewed_at TIMESTAMPTZ,
+                last_copied_at TIMESTAMPTZ, last_recheck_at TIMESTAMPTZ
+            );
+            CREATE TEMP TABLE team_stadium (
+                id INT, trainer_id TEXT, distance_type INT, member_id INT, trained_chara_id INT,
+                running_style INT, card_id BIGINT, speed INT, power INT, stamina INT, wiz INT,
+                guts INT, fans INT, rank_score BIGINT, skills INT[], creation_time TIMESTAMP,
+                scenario_id INT, factors INT[], support_cards INT[], proper_ground_turf INT,
+                proper_ground_dirt INT, proper_running_style_nige INT,
+                proper_running_style_senko INT, proper_running_style_sashi INT,
+                proper_running_style_oikomi INT, proper_distance_short INT,
+                proper_distance_mile INT, proper_distance_middle INT, proper_distance_long INT,
+                rarity INT, talent_level INT, team_rating INT
+            );
+            CREATE TEMP TABLE veteran_characters (
+                id UUID, account_id TEXT, trained_chara_id BIGINT, card_id INT, scenario_id INT,
+                route_id INT, rarity INT, succession_trained_chara_id_1 BIGINT,
+                succession_trained_chara_id_2 BIGINT, succession_num INT, speed INT, stamina INT,
+                power INT, wiz INT, guts INT, fans INT, rank_score BIGINT, rank INT,
+                chara_grade INT, talent_level INT, running_style INT, race_cloth_id INT,
+                nickname_id INT, wins INT, proper_ground_turf INT, proper_ground_dirt INT,
+                proper_running_style_nige INT, proper_running_style_senko INT,
+                proper_running_style_sashi INT, proper_running_style_oikomi INT,
+                proper_distance_short INT, proper_distance_mile INT,
+                proper_distance_middle INT, proper_distance_long INT,
+                skill_array JSONB, support_card_list JSONB, factor_info_array JSONB,
+                win_saddle_id_array JSONB, succession_chara_array JSONB,
+                register_time TIMESTAMPTZ, create_time TIMESTAMPTZ,
+                ingested_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
+            );
+            CREATE TEMP TABLE veteran_pins (account_id TEXT, trained_chara_id BIGINT);
+            CREATE TEMP TABLE trainer_cm_results (
+                account_id TEXT, cm_id INT, round_no INT, league INT, group_id INT,
+                wins INT, losses INT, final_rank INT, team_json JSONB,
+                recorded_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
+            );
+            CREATE TEMP TABLE trainer_achievements (
+                account_id TEXT, kind TEXT, item_id INT, meta_json JSONB,
+                unlocked_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
+            );
+            CREATE TEMP TABLE trainer_run_analytics_rollup (
+                account_id TEXT, run_mode TEXT, run_count BIGINT,
+                best_rank_score BIGINT, total_sparks_3star BIGINT, last_run_at TIMESTAMPTZ
+            );
+            CREATE TEMP TABLE trainer_loh_results (
+                account_id TEXT, heroes_id INT, region TEXT, stage INT, stage_step INT,
+                league_rank INT, league_score INT, ranking INT, perfect_league_score INT,
+                is_finalist BOOLEAN, hero_gauge INT, hero_skill_id INT, honor_chara_id INT,
+                team_name TEXT, own_team_json JSONB, final_info_json JSONB,
+                updated_at TIMESTAMPTZ
+            );
+            CREATE TEMP TABLE tasks (
+                id SERIAL PRIMARY KEY, task_type TEXT, task_data JSONB, status TEXT,
+                created_at TIMESTAMP, updated_at TIMESTAMP
+            );
+
+            -- Clubs
+            INSERT INTO circles (circle_id, name, member_count, monthly_rank, monthly_point, archived) VALUES
+                (857445833, 'EsTel - chan', 30, 500, 0, TRUE),
+                (179816717, 'KhoaMunGai', 30, 228, 1500000000, FALSE),
+                (900000001, 'OldActiveClub', 30, 100, 2000000000, FALSE),
+                (100000002, 'NewActiveClub', 29, 150, 1800000000, FALSE),
+                (300000003, 'DisbandedSolo', 10, 800, 0, TRUE),
+                (400000004, 'StaleSmallClub', 5, 12000, 50000000, FALSE);
+
+            -- Trainers
+            INSERT INTO trainer (account_id, name) VALUES
+                ('193646143597', 'Ditsy'),
+                ('100000000002', 'MidMonthMover'),
+                ('100000000003', 'SameDayMover'),
+                ('100000000004', 'SameDayDisbandMover'),
+                ('100000000005', 'DisbandedClubless'),
+                ('100000000006', 'LeftActiveClubless'),
+                ('100000000007', 'LeftPrevMonthClubless'),
+                ('100000000008', 'RolloverStillActive'),
+                ('100000000009', 'BoomerangMember'),
+                ('100000000010', 'ZeroFanActiveMember');
+
+            -- Active peers in OldActiveClub & NewActiveClub (through day 8 of Dec 2026)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 999000000001, 2026, 12, ARRAY[100,110,120,130,140,150,160,170], TIMESTAMP '2026-12-08 18:00:00'),
+                (100000002, 999000000002, 2026, 12, ARRAY[200,210,220,230,240,250,260,270], TIMESTAMP '2026-12-08 18:00:00'),
+                (179816717, 999000000003, 2026, 12, ARRAY[300,310,320,330,340,350,360,370], TIMESTAMP '2026-12-08 18:00:00');
+
+            -- 1) Exact 193646143597 scenario: old disbanded club inserted FIRST (higher circle_id),
+            --    active club joined mid-month inserted SECOND (lower circle_id).
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (857445833, 193646143597, 2026, 12, ARRAY[1000,1010,1020,0,0,0,0,0], TIMESTAMP '2026-12-03 12:00:00'),
+                (179816717, 193646143597, 2026, 12, ARRAY[0,0,0,1040,1060,1080,1090,1100], TIMESTAMP '2026-12-08 18:00:00');
+
+            -- 2) Left active club mid-month and joined another active club (old club inserted first, NULL last_updated)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 100000000002, 2026, 12, ARRAY[500,510,520,0,0,0,0,0], NULL),
+                (100000002, 100000000002, 2026, 12, ARRAY[0,0,0,530,540,550,560,570], TIMESTAMP '2026-12-08 18:00:00');
+
+            -- 3) Same-day switch between two active clubs with tied fans, newer last_updated on NewActiveClub
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 100000000003, 2026, 12, ARRAY[500,510,520,530,540,550,560,570], TIMESTAMP '2026-12-08 08:00:00'),
+                (100000002, 100000000003, 2026, 12, ARRAY[0,0,0,0,0,0,0,570], TIMESTAMP '2026-12-08 18:00:00');
+
+            -- 4) Same-day disband + join active club (even if disbanded row had slightly newer timestamp)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (300000003, 100000000004, 2026, 12, ARRAY[500,510,520,530,540,550,560,570], TIMESTAMP '2026-12-08 18:05:00'),
+                (100000002, 100000000004, 2026, 12, ARRAY[0,0,0,0,0,0,0,570], TIMESTAMP '2026-12-08 18:00:00');
+
+            -- 5) Disbanded latest club, no new club yet (must NOT revert to prior active club in Nov OR earlier in Dec)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 100000000005, 2026, 11, ARRAY[100,200,300], TIMESTAMP '2026-11-30 12:00:00'),
+                (900000001, 100000000005, 2026, 12, ARRAY[310,320,0,0,0,0,0,0], TIMESTAMP '2026-12-02 12:00:00'),
+                (300000003, 100000000005, 2026, 12, ARRAY[0,0,330,340,350,0,0,0], TIMESTAMP '2026-12-05 12:00:00');
+
+            -- 6) Left active club mid-month (day 3) and has not joined another club; peers are at day 8
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 100000000006, 2026, 12, ARRAY[100,110,120,0,0,0,0,0], TIMESTAMP '2026-12-03 12:00:00');
+
+            -- 7) Left active club at end of previous month (Nov 2026); peers already have Dec 2026 rows
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 100000000007, 2026, 11, ARRAY[100,110,120], TIMESTAMP '2026-11-30 12:00:00');
+
+            -- 8) Still active in a small club not yet scraped in Dec 2026 (no peer in Dec 2026)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (400000004, 100000000008, 2026, 11, ARRAY[100,110,120], TIMESTAMP '2026-11-30 12:00:00'),
+                (400000004, 999000000008, 2026, 11, ARRAY[200,210,220], TIMESTAMP '2026-11-30 12:00:00');
+
+            -- 9) Boomerang: OldActiveClub (days 1..2) -> NewActiveClub (days 3..5) -> OldActiveClub (days 6..8)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (900000001, 100000000009, 2026, 12, ARRAY[100,110,0,0,0,150,160,170], TIMESTAMP '2026-12-08 18:00:00'),
+                (100000002, 100000000009, 2026, 12, ARRAY[0,0,120,130,140,0,0,0], TIMESTAMP '2026-12-05 18:00:00');
+
+            -- 10) Zero-fan active member in NewActiveClub (daily_fans all zero)
+            INSERT INTO circle_member_fans_monthly (circle_id, viewer_id, year, month, daily_fans, last_updated) VALUES
+                (100000002, 100000000010, 2026, 12, ARRAY[0,0,0,0,0,0,0,0], TIMESTAMP '2026-12-08 18:00:00');
+            "#,
+        )
+        .execute(&db)
+        .await?;
+
+        // Direct helper assertions across all 10 scenarios
+        assert_eq!(find_current_active_circle_id(&db, 193646143597).await?, Some(179816717));
+        assert_eq!(find_current_active_circle_id(&db, 100000000002).await?, Some(100000002));
+        assert_eq!(find_current_active_circle_id(&db, 100000000003).await?, Some(100000002));
+        assert_eq!(find_current_active_circle_id(&db, 100000000004).await?, Some(100000002));
+        assert_eq!(find_current_active_circle_id(&db, 100000000005).await?, None);
+        assert_eq!(find_current_active_circle_id(&db, 100000000006).await?, None);
+        assert_eq!(find_current_active_circle_id(&db, 100000000007).await?, None);
+        assert_eq!(find_current_active_circle_id(&db, 100000000008).await?, Some(400000004));
+        assert_eq!(find_current_active_circle_id(&db, 100000000009).await?, Some(900000001));
+        assert_eq!(find_current_active_circle_id(&db, 100000000010).await?, Some(100000002));
+
+        // Historical month lookup still returns disbanded/past circles for that month
+        assert_eq!(
+            find_viewer_circle_id_for_month(&db, 100000000005, 2026, 11).await?,
+            Some(900000001)
+        );
+        assert_eq!(
+            find_viewer_circle_id_for_month(&db, 100000000005, 2026, 12).await?,
+            Some(300000003)
+        );
+
+        // Full HTTP assertions through profile + circles handlers
+        let state = bulk_test_state(db.clone());
+        let app = Router::new()
+            .nest("/api/v4/circles", router())
+            .nest("/api/v4/user/profile", crate::handlers::profile::router())
+            .with_state(state);
+
+        // Profile for 193646143597 returns active KhoaMunGai for both circle and circle_history
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v4/user/profile/193646143597")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await?)?;
+        assert_eq!(json["circle"]["circle_id"], 179816717);
+        assert_eq!(json["circle"]["name"], "KhoaMunGai");
+        assert_eq!(json["circle_history"][0]["circle_id"], 179816717);
+
+        // Profile for mid-month mover with NULL last_updated on old club still returns NewActiveClub
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v4/user/profile/100000000002")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await?)?;
+        assert_eq!(json["circle"]["circle_id"], 100000002);
+        assert_eq!(json["circle_history"][0]["circle_id"], 100000002);
+
+        // Profile for disbanded clubless user returns circle: null, while keeping circle_history
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v4/user/profile/100000000005")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await?)?;
+        assert!(json["circle"].is_null());
+        assert_eq!(json["circle_history"][0]["circle_id"], 300000003);
+        assert_eq!(json["circle_history"][1]["circle_id"], 900000001);
+
+        // GET /api/v4/circles?viewer_id=193646143597 returns active KhoaMunGai
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v4/circles?viewer_id=193646143597")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), usize::MAX).await?)?;
+        assert_eq!(json["circle"]["circle_id"], 179816717);
+        assert_eq!(json["circle"]["name"], "KhoaMunGai");
+
+        // GET /api/v4/circles?viewer_id=100000000005 returns 404 (not the disbanded club)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v4/circles?viewer_id=100000000005")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        db.close().await;
+        Ok(())
     }
 }

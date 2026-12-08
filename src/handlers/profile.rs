@@ -71,25 +71,12 @@ pub async fn get_profile(
         .parse()
         .map_err(|_| AppError::BadRequest("Invalid account_id".into()))?;
 
-    // 2) Current circle — find latest circle_member_fans_monthly entry
-    #[derive(FromRow)]
-    struct CurrentCircleRow {
-        circle_id: i64,
-    }
-    let current_circle_row = sqlx::query_as::<_, CurrentCircleRow>(
-        r#"
-        SELECT circle_id
-        FROM circle_member_fans_monthly
-        WHERE viewer_id = $1
-        ORDER BY year DESC, month DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(viewer_id)
-    .fetch_optional(&state.db)
-    .await?;
+    // 2) Current circle — resolve the viewer's current active club (ignoring disbanded
+    //    or previously left clubs when they moved mid-month or left without rejoining)
+    let current_circle_id =
+        crate::handlers::circles::find_current_active_circle_id(&state.db, viewer_id).await?;
 
-    let circle = if let Some(row) = current_circle_row {
+    let circle = if let Some(circle_id) = current_circle_id {
         #[derive(FromRow)]
         struct CircleRow {
             circle_id: i64,
@@ -112,7 +99,7 @@ pub async fn get_profile(
             WHERE circle_id = $1
             "#,
         )
-        .bind(row.circle_id)
+        .bind(circle_id)
         .fetch_optional(&state.db)
         .await?
         .map(|c| CircleInfo {
@@ -159,8 +146,29 @@ pub async fn get_profile(
             ON cra.circle_id = cmf.circle_id
             AND cra.year = cmf.year
             AND cra.month = cmf.month
+        LEFT JOIN LATERAL (
+            SELECT
+                d.ord::int AS last_active_day,
+                d.val AS last_active_fans
+            FROM unnest(cmf.daily_fans) WITH ORDINALITY AS d(val, ord)
+            WHERE d.val > 0
+              AND d.ord <= EXTRACT(
+                  DAY FROM (
+                      make_date(cmf.year, cmf.month, 1) + interval '1 month' - interval '1 day'
+                  )
+              )::int
+            ORDER BY d.ord DESC
+            LIMIT 1
+        ) latest_day ON TRUE
         WHERE cmf.viewer_id = $1
-        ORDER BY cmf.year DESC, cmf.month DESC, cmf.last_updated DESC, cmf.circle_id DESC
+        ORDER BY
+            cmf.year DESC,
+            cmf.month DESC,
+            COALESCE(latest_day.last_active_day, 0) DESC,
+            (NOT COALESCE(c.archived, false)) DESC,
+            COALESCE(latest_day.last_active_fans, 0) DESC,
+            cmf.last_updated DESC NULLS LAST,
+            cmf.id DESC
         "#,
     )
     .bind(viewer_id)
