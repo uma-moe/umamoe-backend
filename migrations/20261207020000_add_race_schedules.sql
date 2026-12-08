@@ -28,7 +28,7 @@ CREATE INDEX IF NOT EXISTS idx_race_schedules_share
 -- month and half are the turn the catalog schedules it at, name and grade are the label.
 CREATE TABLE IF NOT EXISTS race_schedule_entries (
     schedule_id UUID NOT NULL REFERENCES race_schedules (schedule_id) ON DELETE CASCADE,
-    year SMALLINT NOT NULL,
+    year SMALLINT NOT NULL CHECK (year BETWEEN 1 AND 4),
     program_id INT NOT NULL,
     month SMALLINT NOT NULL CHECK (month BETWEEN 1 AND 12),
     half SMALLINT NOT NULL CHECK (half BETWEEN 1 AND 2),

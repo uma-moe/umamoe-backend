@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS career_plan_deck_slots (
     plan_id UUID NOT NULL REFERENCES career_plans (plan_id) ON DELETE CASCADE,
     position SMALLINT NOT NULL,
     role TEXT NOT NULL,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
     support_card_ids INT[] NOT NULL DEFAULT '{}',
+    why TEXT,
     PRIMARY KEY (plan_id, position)
 );

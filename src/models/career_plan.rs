@@ -170,11 +170,6 @@ impl CareerPlanParts {
             parents,
         })
     }
-
-    #[must_use]
-    pub fn parent_note(&self) -> Option<&str> {
-        self.parents.first().and_then(|entry| entry.note.as_deref())
-    }
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -251,6 +246,7 @@ struct DeckRow {
     role: String,
     kind: String,
     support_card_ids: Vec<i32>,
+    why: Option<String>,
 }
 
 /// Loads the deck slots for a set of plans, ordered by slot.
@@ -264,7 +260,7 @@ pub async fn load_deck_slots(
     }
 
     let rows = sqlx::query_as::<_, DeckRow>(
-        "SELECT plan_id, position, role, kind, support_card_ids FROM career_plan_deck_slots \
+        "SELECT plan_id, position, role, kind, support_card_ids, why FROM career_plan_deck_slots \
          WHERE plan_id = ANY($1) ORDER BY plan_id, position",
     )
     .bind(plan_ids)
@@ -276,7 +272,7 @@ pub async fn load_deck_slots(
             role: row.role,
             kind: Some(row.kind),
             picks: row.support_card_ids,
-            why: None,
+            why: row.why,
         });
     }
     Ok(deck)
@@ -296,20 +292,22 @@ pub async fn replace_deck_slots(
     for (position, slot) in deck.iter().enumerate() {
         sqlx::query(
             "INSERT INTO career_plan_deck_slots \
-             (plan_id, position, role, kind, support_card_ids) VALUES ($1, $2, $3, $4, $5)",
+             (plan_id, position, role, kind, support_card_ids, why) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(plan_id)
         .bind(position as i16)
         .bind(&slot.role)
         .bind(slot.kind.clone().unwrap_or_default())
         .bind(&slot.picks)
+        .bind(&slot.why)
         .execute(&mut *tx)
         .await?;
     }
 
     Ok(())
 }
-// ── Typed plan parts, decoded from the JSONB columns ────────────────────────
+// ── Typed plan parts ───────────────────────────────────────────────────────
 
 /// `targets`: five minimum stat targets plus the desired skill list. A plan is a floor, not a
 /// range, so reaching the number during a career is the check.
@@ -518,6 +516,48 @@ mod tests {
         assert_eq!(slots[0].kind.as_deref(), Some("speed"));
         assert_eq!(slots[0].picks, vec![30010, 30012], "picks keep their order");
         assert_eq!(slots[1].role, "friend");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn deck_slots_keep_their_reason(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let mut parts = sample_parts();
+        parts.deck[0].why = Some("bond at speed".into());
+        let plan_id = insert_plan(&pool, &parts).await?;
+
+        let deck = load_deck_slots(&pool, &[plan_id]).await?;
+        let slots = deck.get(&plan_id).expect("deck loaded for the plan");
+        assert_eq!(slots[0].why.as_deref(), Some("bond at speed"));
+        assert_eq!(slots[1].why, None);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn replacing_plan_skills_drops_what_was_there(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = insert_plan(&pool, &sample_parts()).await?;
+
+        let mut tx = pool.begin().await?;
+        replace_plan_skills(
+            &mut tx,
+            plan_id,
+            &CareerPlanSkills {
+                needed: vec![200399],
+                nice: Vec::new(),
+                avoid: Vec::new(),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+
+        let skills = load_plan_skills(&pool, &[plan_id])
+            .await?
+            .remove(&plan_id)
+            .expect("skills loaded for the plan");
+        assert_eq!(skills.needed, vec![200399]);
+        assert!(skills.nice.is_empty(), "the old nice bucket is gone");
+        assert!(skills.avoid.is_empty());
         Ok(())
     }
 

@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::models::career_plan::{
     CareerPlanDeckSlot, CareerPlanParents, CareerPlanRow, CareerPlanTargets, DEFAULT_PLAN_NAME,
@@ -119,10 +118,6 @@ pub struct CareerRecommendation {
     pub inventory_state: InventoryState,
     pub stale: bool,
     pub warnings: Vec<RecommendationWarning>,
-}
-
-pub fn decode_targets(value: &Value) -> CareerPlanTargets {
-    serde_json::from_value(value.clone()).unwrap_or_default()
 }
 
 /// Picks the plan that answers a recommendation, in the contract's order: the player's plan
@@ -257,7 +252,10 @@ pub fn resolve(
     missing.sort_unstable();
     missing.dedup();
 
-    if !owned.is_empty() && friend_candidates.is_empty() {
+    if plan.deck.iter().any(|slot| slot.role == "friend")
+        && !owned.is_empty()
+        && friend_candidates.is_empty()
+    {
         warnings.push(RecommendationWarning {
             code: "friend_slot_owned",
             message: "The player owns every card listed for the friend slot".to_owned(),

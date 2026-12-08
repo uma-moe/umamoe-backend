@@ -23,9 +23,15 @@ const MAX_DECK_SLOTS: usize = 12;
 const MAX_TARGET_STAT: i64 = 2000;
 /// Cap on a plan or schedule name, in characters.
 pub(crate) const MAX_NAME_CHARS: usize = 64;
+/// Cap on free text: a plan note, a parent note, a slot explanation.
+pub(crate) const MAX_NOTE_CHARS: usize = 500;
+const MAX_SLOT_ROLE_CHARS: usize = 32;
+const MAX_SLOT_KIND_CHARS: usize = 32;
+const MAX_SLOT_WHY_CHARS: usize = 200;
 /// Cap on each skill bucket and each parent factor array.
 const MAX_IDS_PER_LIST: usize = 100;
-const MAX_PARENT_TARGETS: usize = 2;
+/// A plan describes one parent pairing: your veteran plus the criteria for the other side.
+const MAX_PARENT_TARGETS: usize = 1;
 
 pub fn router() -> Router<crate::AppState> {
     Router::new()
@@ -317,6 +323,9 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
             "deck holds at most {MAX_DECK_SLOTS} slots"
         )));
     }
+    for (index, slot) in deck.iter().enumerate() {
+        validate_deck_slot(slot, &format!("deck[{index}]"))?;
+    }
     let parents = body
         .parents
         .as_array()
@@ -329,10 +338,13 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
     for (index, parent) in parents.iter().enumerate() {
         validate_parent(parent, &format!("parents[{index}]"))?;
     }
-    if body.note.as_deref().is_some_and(|note| note.len() > 500) {
-        return Err(AppError::BadRequest(
-            "note is at most 500 characters".into(),
-        ));
+    match body.note.as_deref() {
+        Some(note) if note.chars().count() > MAX_NOTE_CHARS => {
+            return Err(AppError::BadRequest(format!(
+                "note is at most {MAX_NOTE_CHARS} characters"
+            )));
+        }
+        _ => {}
     }
     Ok(name)
 }
@@ -357,7 +369,11 @@ fn validate_parent(parent: &Value, field: &str) -> Result<(), AppError> {
     let factors = object.iter().filter(|(key, _)| key.as_str() != "note");
     validate_id_lists(factors, field, &PARENT_FACTOR_KEYS)?;
     match object.get("note") {
-        None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(text)) if text.chars().count() <= MAX_NOTE_CHARS => Ok(()),
+        Some(Value::String(_)) => Err(AppError::BadRequest(format!(
+            "{field}.note is at most {MAX_NOTE_CHARS} characters"
+        ))),
         Some(_) => Err(AppError::BadRequest(format!(
             "{field}.note must be a string or null"
         ))),
@@ -404,6 +420,58 @@ fn validate_id_lists<'a>(
                 "{field}.{key} must hold positive integer ids"
             )));
         }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            let id = id.as_i64().unwrap_or_default();
+            if !seen.insert(id) {
+                return Err(AppError::BadRequest(format!(
+                    "{field}.{key} repeats id {id}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deck slots: role, kind and the picked support card ids, all bounded.
+fn validate_deck_slot(slot: &Value, field: &str) -> Result<(), AppError> {
+    let object = as_object(slot, field)?;
+    for (key, cap) in [("role", MAX_SLOT_ROLE_CHARS), ("kind", MAX_SLOT_KIND_CHARS)] {
+        match object.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) if text.chars().count() <= cap => {}
+            Some(Value::String(_)) => {
+                return Err(AppError::BadRequest(format!(
+                    "{field}.{key} is at most {cap} characters"
+                )));
+            }
+            Some(_) => {
+                return Err(AppError::BadRequest(format!(
+                    "{field}.{key} must be a string"
+                )));
+            }
+        }
+    }
+    match object.get("why") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) if text.chars().count() <= MAX_SLOT_WHY_CHARS => {}
+        Some(Value::String(_)) => {
+            return Err(AppError::BadRequest(format!(
+                "{field}.why is at most {MAX_SLOT_WHY_CHARS} characters"
+            )));
+        }
+        Some(_) => {
+            return Err(AppError::BadRequest(format!(
+                "{field}.why must be a string or null"
+            )));
+        }
+    }
+    if let Some(picks) = object.get("picks") {
+        validate_id_lists(
+            [(&"picks".to_owned(), picks)],
+            field,
+            &["picks"],
+        )?;
     }
     Ok(())
 }
@@ -488,6 +556,46 @@ mod tests {
         assert!(validate_plan(&body).is_err());
     }
 
+    #[test]
+    fn duplicate_ids_are_refused_in_every_bucket() {
+        for skills in [
+            json!({ "needed": [1, 1] }),
+            json!({ "nice": [7, 7] }),
+            json!({ "avoid": [3, 3] }),
+        ] {
+            assert!(
+                validate_plan(&with_skills(skills.clone())).is_err(),
+                "{skills} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn deck_slots_are_bounded_and_check_their_picks() {
+        for bad in [
+            json!([{ "role": "train", "picks": [1, 1] }]),
+            json!([{ "role": "train", "picks": [-1] }]),
+            json!([{ "role": "train", "picks": "none" }]),
+            json!([{ "role": "x".repeat(MAX_SLOT_ROLE_CHARS + 1) }]),
+            json!([{ "role": "train", "why": "x".repeat(MAX_SLOT_WHY_CHARS + 1) }]),
+            json!(["speed"]),
+        ] {
+            let mut body = plan_body();
+            body.deck = bad.clone();
+            assert!(validate_plan(&body).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_long_note_is_refused_by_characters_not_bytes() {
+        let mut body = plan_body();
+        body.note = Some("x".repeat(MAX_NOTE_CHARS + 1));
+        assert!(validate_plan(&body).is_err());
+
+        body.note = Some("\u{3042}".repeat(MAX_NOTE_CHARS));
+        assert!(validate_plan(&body).is_ok(), "500 Japanese characters fit");
+    }
+
     fn with_skills(skills: Value) -> CareerPlanUpsertRequest {
         let mut body = plan_body();
         body.targets["skills"] = skills;
@@ -519,7 +627,7 @@ mod tests {
     #[test]
     fn parents_must_carry_factor_ids() {
         let mut body = plan_body();
-        body.parents = json!([{ "blue": [1, 2] }, { "pink": [14], "note": "mile" }]);
+        body.parents = json!([{ "blue": [1, 2], "pink": [14], "note": "mile" }]);
         assert!(validate_plan(&body).is_ok());
 
         for bad in [
@@ -528,8 +636,9 @@ mod tests {
             json!([{ "pink": "mile" }]),
             json!([{ "green": [1] }]),
             json!([{ "blue": [1], "note": 5 }]),
+            json!([{ "blue": [1, 1] }]),
             json!(["speed"]),
-            json!([{}, {}, {}]),
+            json!([{}, {}]),
         ] {
             let mut body = plan_body();
             body.parents = bad.clone();

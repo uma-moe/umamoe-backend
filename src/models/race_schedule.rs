@@ -114,7 +114,10 @@ impl RaceScheduleRow {
 /// `MM_HH`, the turn shape the career export and the race catalog both use.
 #[must_use]
 pub fn parse_turn(text: &str) -> Option<(i16, i16)> {
-    let (month, half) = text.trim().split_once('_')?;
+    let (month, half) = text.split_once('_')?;
+    if month.len() != 2 || half.len() != 2 {
+        return None;
+    }
     let month: i16 = month.parse().ok()?;
     let half: i16 = half.parse().ok()?;
     if !(1..=12).contains(&month) || !(1..=2).contains(&half) {

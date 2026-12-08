@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::errors::AppError;
-use crate::handlers::career_plans::{generate_share_id, validate_name};
+use crate::handlers::career_plans::{generate_share_id, validate_name, MAX_NOTE_CHARS};
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{valid_style, valid_visibility, ShareVisibilityRequest};
@@ -275,10 +275,14 @@ fn validate_schedule(
             "style must be nige, senko, sashi or oikomi".into(),
         ));
     }
-    if body.note.as_deref().is_some_and(|note| note.len() > 500) {
-        return Err(AppError::BadRequest(
-            "note is at most 500 characters".into(),
-        ));
+    if body
+        .note
+        .as_deref()
+        .is_some_and(|note| note.chars().count() > MAX_NOTE_CHARS)
+    {
+        return Err(AppError::BadRequest(format!(
+            "note is at most {MAX_NOTE_CHARS} characters"
+        )));
     }
     let raw_entries: &[Value] = match &body.entries {
         Value::Null => &[],
@@ -317,9 +321,9 @@ fn validate_entry(raw: &Value, index: usize) -> Result<RaceScheduleEntry, AppErr
     let entry: RaceScheduleEntry = serde_json::from_value(raw.clone()).map_err(|err| {
         AppError::BadRequest(format!("entries[{index}] is not a race entry: {err}"))
     })?;
-    if entry.year <= 0 || entry.program_id <= 0 {
+    if entry.year <= 0 || entry.year > 4 || entry.program_id <= 0 {
         return Err(AppError::BadRequest(format!(
-            "entries[{index}] needs a positive year and program_id"
+            "entries[{index}] needs a year between 1 and 4 and a positive program_id"
         )));
     }
     let Some(turn) = entry.turn.as_deref() else {
@@ -424,6 +428,8 @@ mod tests {
             json!([{ "year": 0, "program_id": 100201 }]),
             json!([{ "year": 2, "program_id": -1 }]),
             json!([{ "year": 2, "program_id": 100201, "turn": 5 }]),
+            json!([{ "year": 5, "program_id": 100201, "turn": "04_02" }]),
+            json!([{ "year": 70000, "program_id": 100201, "turn": "04_02" }]),
             json!([{ "year": 2, "program_id": 100201, "name": "x".repeat(MAX_ENTRY_NAME_CHARS + 1) }]),
             json!([derby(), derby()]),
             json!(vec![derby(); MAX_SCHEDULE_ENTRIES + 1]),
