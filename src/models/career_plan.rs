@@ -4,13 +4,14 @@ use serde_json::Value;
 use sqlx::FromRow;
 use uuid::Uuid;
 
+/// A stored career plan. Identity is `(account_id, card_id, scenario_id, style, name)`;
+/// a plan carries no goal (contract D1), so it resolves on a cold account with the game closed.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct CareerPlanRow {
     pub plan_id: Uuid,
     pub account_id: String,
     pub user_id_owner: Option<Uuid>,
-    pub champions_id: i32,
-    pub ordinal: Option<i32>,
+    pub name: String,
     pub card_id: i32,
     pub scenario_id: i32,
     pub style: String,
@@ -24,11 +25,16 @@ pub struct CareerPlanRow {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Column list shared by every `career_plans` query that maps into `CareerPlanRow`.
+pub const CAREER_PLAN_COLUMNS: &str = "plan_id, account_id, user_id_owner, name, card_id, \
+     scenario_id, style, targets, deck, parents, note, visibility, share_id, created_at, updated_at";
+
+/// Body of `PUT /api/v4/career-plans/:account_id`. Upserts on `(name, card_id, scenario_id, style)`.
+/// `targets`, `deck` and `parents` stay raw JSON so validation can name the offending field.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CareerPlanUpsertRequest {
-    pub champions_id: i32,
-    #[serde(default)]
-    pub ordinal: Option<i32>,
+    #[serde(default = "default_plan_name")]
+    pub name: String,
     pub card_id: i32,
     pub scenario_id: i32,
     #[serde(default = "default_style")]
@@ -42,8 +48,9 @@ pub struct CareerPlanUpsertRequest {
     pub note: Option<String>,
 }
 
+/// Body of the `PATCH .../share` routes for plans and race schedules.
 #[derive(Debug, Clone, Deserialize)]
-pub struct CareerPlanShareRequest {
+pub struct ShareVisibilityRequest {
     pub visibility: String,
 }
 
@@ -51,8 +58,7 @@ pub struct CareerPlanShareRequest {
 pub struct CareerPlanResponse {
     pub plan_id: Uuid,
     pub account_id: String,
-    pub champions_id: i32,
-    pub ordinal: Option<i32>,
+    pub name: String,
     pub card_id: i32,
     pub scenario_id: i32,
     pub style: String,
@@ -84,8 +90,7 @@ impl CareerPlanRow {
         CareerPlanResponse {
             plan_id: self.plan_id,
             account_id: self.account_id,
-            champions_id: self.champions_id,
-            ordinal: self.ordinal,
+            name: self.name,
             card_id: self.card_id,
             scenario_id: self.scenario_id,
             style: self.style,
@@ -100,6 +105,74 @@ impl CareerPlanRow {
             updated_at: self.updated_at,
         }
     }
+}
+
+// ── Typed plan parts, decoded from the JSONB columns ────────────────────────
+
+/// `targets`: five stat goals plus the desired skill list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CareerPlanTargets {
+    #[serde(default)]
+    pub speed: i32,
+    #[serde(default)]
+    pub stamina: i32,
+    #[serde(default)]
+    pub power: i32,
+    #[serde(default)]
+    pub guts: i32,
+    #[serde(default)]
+    pub wiz: i32,
+    #[serde(default)]
+    pub skills: CareerPlanSkills,
+}
+
+/// `targets.skills`: skill ids in the site's needed / nice-to-have / avoid buckets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CareerPlanSkills {
+    #[serde(default)]
+    pub needed: Vec<i32>,
+    #[serde(default)]
+    pub nice: Vec<i32>,
+    #[serde(default)]
+    pub avoid: Vec<i32>,
+}
+
+/// The bucket names `targets.skills` accepts.
+pub const SKILL_BUCKETS: [&str; 3] = ["needed", "nice", "avoid"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CareerPlanDeckSlot {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub picks: Vec<i32>,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+/// One parent target. `blue`, `pink` and `white` are the game's factor ids.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CareerPlanParents {
+    #[serde(default)]
+    pub blue: Vec<i32>,
+    #[serde(default)]
+    pub pink: Vec<i32>,
+    #[serde(default)]
+    pub white: Vec<i32>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// The factor arrays a parent target accepts.
+pub const PARENT_FACTOR_KEYS: [&str; 3] = ["blue", "pink", "white"];
+
+/// The name a plan gets when the client does not send one, and the second resolution step.
+pub const DEFAULT_PLAN_NAME: &str = "default";
+
+fn default_plan_name() -> String {
+    DEFAULT_PLAN_NAME.to_owned()
 }
 
 fn default_style() -> String {

@@ -10,6 +10,7 @@ pub mod connect_completion;
 pub mod docs;
 pub mod partner;
 pub mod profile;
+pub mod race_schedules;
 pub mod rankings;
 pub mod recommendations;
 pub mod search;

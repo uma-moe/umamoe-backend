@@ -7,6 +7,7 @@ pub mod companion;
 mod inheritance;
 mod partner;
 pub mod profile;
+pub mod race_schedule;
 mod rankings;
 mod search;
 mod sharing;

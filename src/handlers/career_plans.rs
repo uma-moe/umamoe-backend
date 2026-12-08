@@ -5,20 +5,26 @@ use axum::{
 };
 use rand::{distributions::Alphanumeric, Rng};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{
-    valid_style, valid_visibility, CareerPlanResponse, CareerPlanRow, CareerPlanShareRequest,
-    CareerPlanUpsertRequest, SharedCareerPlanResponse,
+    valid_style, valid_visibility, CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest,
+    ShareVisibilityRequest, SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS,
+    SKILL_BUCKETS,
 };
 
 const SHARE_URL_BASE: &str = "/career-plans";
 const MAX_DECK_SLOTS: usize = 12;
 const MAX_TARGET_STAT: i64 = 2000;
+/// Cap on a plan or schedule name, in characters.
+pub(crate) const MAX_NAME_CHARS: usize = 64;
+/// Cap on each skill bucket and each parent factor array.
+const MAX_IDS_PER_LIST: usize = 100;
+const MAX_PARENT_TARGETS: usize = 2;
 
 pub fn router() -> Router<crate::AppState> {
     Router::new()
@@ -31,9 +37,11 @@ pub fn router() -> Router<crate::AppState> {
 #[derive(Debug, Deserialize, Default)]
 pub struct PlanListQuery {
     #[serde(default)]
-    pub champions_id: Option<i32>,
-    #[serde(default)]
     pub card_id: Option<i32>,
+    #[serde(default)]
+    pub scenario_id: Option<i32>,
+    #[serde(default)]
+    pub style: Option<String>,
 }
 
 async fn list_plans(
@@ -44,20 +52,21 @@ async fn list_plans(
 ) -> Result<Json<Vec<CareerPlanResponse>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    let rows = sqlx::query_as::<_, CareerPlanRow>(
+    let rows = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
-        SELECT plan_id, account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
-               targets, deck, parents, note, visibility, share_id, created_at, updated_at
+        SELECT {CAREER_PLAN_COLUMNS}
         FROM career_plans
         WHERE account_id = $1
-          AND ($2::int IS NULL OR champions_id = $2)
-          AND ($3::int IS NULL OR card_id = $3)
+          AND ($2::int IS NULL OR card_id = $2)
+          AND ($3::int IS NULL OR scenario_id = $3)
+          AND ($4::text IS NULL OR style = $4)
         ORDER BY updated_at DESC
-        "#,
-    )
+        "#
+    ))
     .bind(&account_id)
-    .bind(query.champions_id)
     .bind(query.card_id)
+    .bind(query.scenario_id)
+    .bind(query.style)
     .fetch_all(&state.db)
     .await?;
 
@@ -75,29 +84,26 @@ async fn upsert_plan(
     Json(body): Json<CareerPlanUpsertRequest>,
 ) -> Result<Json<CareerPlanResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    validate_plan(&body)?;
+    let name = validate_plan(&body)?;
 
-    let row = sqlx::query_as::<_, CareerPlanRow>(
+    let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
         INSERT INTO career_plans (
-            account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
+            account_id, user_id_owner, name, card_id, scenario_id, style,
             targets, deck, parents, note
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        ON CONFLICT (account_id, champions_id, card_id, scenario_id, style) DO UPDATE SET
-            ordinal = EXCLUDED.ordinal,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (account_id, card_id, scenario_id, style, name) DO UPDATE SET
             targets = EXCLUDED.targets,
             deck = EXCLUDED.deck,
             parents = EXCLUDED.parents,
             note = EXCLUDED.note,
             updated_at = NOW()
-        RETURNING plan_id, account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
-                  targets, deck, parents, note, visibility, share_id, created_at, updated_at
-        "#,
-    )
+        RETURNING {CAREER_PLAN_COLUMNS}
+        "#
+    ))
     .bind(&account_id)
     .bind(auth_user.user_id)
-    .bind(body.champions_id)
-    .bind(body.ordinal)
+    .bind(name)
     .bind(body.card_id)
     .bind(body.scenario_id)
     .bind(&body.style)
@@ -135,7 +141,7 @@ async fn update_share(
     State(state): State<crate::AppState>,
     Path((account_id, plan_id)): Path<(String, Uuid)>,
     auth_user: AuthenticatedUser,
-    Json(body): Json<CareerPlanShareRequest>,
+    Json(body): Json<ShareVisibilityRequest>,
 ) -> Result<Json<CareerPlanResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     if !valid_visibility(&body.visibility) {
@@ -150,7 +156,7 @@ async fn update_share(
         Some(generate_share_id())
     };
 
-    let row = sqlx::query_as::<_, CareerPlanRow>(
+    let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
         UPDATE career_plans
         SET visibility = $3,
@@ -160,10 +166,9 @@ async fn update_share(
             END,
             updated_at = NOW()
         WHERE account_id = $1 AND plan_id = $2
-        RETURNING plan_id, account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
-                  targets, deck, parents, note, visibility, share_id, created_at, updated_at
-        "#,
-    )
+        RETURNING {CAREER_PLAN_COLUMNS}
+        "#
+    ))
     .bind(&account_id)
     .bind(plan_id)
     .bind(&body.visibility)
@@ -180,14 +185,13 @@ async fn get_shared_plan(
     Path(share_id): Path<String>,
     viewer: OptionalUser,
 ) -> Result<Json<SharedCareerPlanResponse>, AppError> {
-    let row = sqlx::query_as::<_, CareerPlanRow>(
+    let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
-        SELECT plan_id, account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
-               targets, deck, parents, note, visibility, share_id, created_at, updated_at
+        SELECT {CAREER_PLAN_COLUMNS}
         FROM career_plans
         WHERE share_id = $1 AND visibility IN ('unlisted', 'public')
-        "#,
-    )
+        "#
+    ))
     .bind(&share_id)
     .fetch_optional(&state.db)
     .await?
@@ -212,10 +216,9 @@ async fn get_shared_plan(
     }))
 }
 
-fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<(), AppError> {
-    if body.champions_id <= 0 {
-        return Err(AppError::BadRequest("champions_id must be positive".into()));
-    }
+/// Validates an upsert body and returns the trimmed name to store.
+fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
+    let name = validate_name(&body.name)?;
     if body.card_id <= 0 || body.scenario_id <= 0 {
         return Err(AppError::BadRequest(
             "card_id and scenario_id must be positive".into(),
@@ -244,11 +247,11 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<(), AppError> {
         }
     }
     if let Some(skills) = targets.get("skills") {
-        if !skills.is_array() {
-            return Err(AppError::BadRequest(
-                "targets.skills must be an array".into(),
-            ));
-        }
+        validate_id_lists(
+            as_object(skills, "targets.skills")?,
+            "targets.skills",
+            &SKILL_BUCKETS,
+        )?;
     }
     let deck = body
         .deck
@@ -259,18 +262,98 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<(), AppError> {
             "deck holds at most {MAX_DECK_SLOTS} slots"
         )));
     }
-    if !body.parents.is_array() {
-        return Err(AppError::BadRequest("parents must be an array".into()));
+    let parents = body
+        .parents
+        .as_array()
+        .ok_or_else(|| AppError::BadRequest("parents must be an array".into()))?;
+    if parents.len() > MAX_PARENT_TARGETS {
+        return Err(AppError::BadRequest(format!(
+            "parents holds at most {MAX_PARENT_TARGETS} targets"
+        )));
+    }
+    for (index, parent) in parents.iter().enumerate() {
+        validate_parent(parent, &format!("parents[{index}]"))?;
     }
     if body.note.as_deref().is_some_and(|note| note.len() > 500) {
         return Err(AppError::BadRequest(
             "note is at most 500 characters".into(),
         ));
     }
+    Ok(name)
+}
+
+/// Trims a plan or schedule name and refuses it when empty or longer than `MAX_NAME_CHARS`.
+pub(crate) fn validate_name(raw: &str) -> Result<&str, AppError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("name must not be empty".into()));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "name is at most {MAX_NAME_CHARS} characters"
+        )));
+    }
+    Ok(name)
+}
+
+/// A parent target: factor id arrays under `blue`, `pink`, `white`, plus an optional `note`.
+fn validate_parent(parent: &Value, field: &str) -> Result<(), AppError> {
+    let object = as_object(parent, field)?;
+    let factors = object.iter().filter(|(key, _)| key.as_str() != "note");
+    validate_id_lists(factors, field, &PARENT_FACTOR_KEYS)?;
+    match object.get("note") {
+        None | Some(Value::Null) | Some(Value::String(_)) => Ok(()),
+        Some(_) => Err(AppError::BadRequest(format!(
+            "{field}.note must be a string or null"
+        ))),
+    }
+}
+
+fn as_object<'a>(
+    value: &'a Value,
+    field: &str,
+) -> Result<&'a serde_json::Map<String, Value>, AppError> {
+    value
+        .as_object()
+        .ok_or_else(|| AppError::BadRequest(format!("{field} must be an object")))
+}
+
+/// Object entries whose keys are drawn from `allowed` and whose values are arrays of positive
+/// ids. Missing keys are fine; they decode as empty lists.
+fn validate_id_lists<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    field: &str,
+    allowed: &[&str],
+) -> Result<(), AppError> {
+    for (key, list) in entries {
+        if !allowed.contains(&key.as_str()) {
+            return Err(AppError::BadRequest(format!(
+                "{field} accepts only {}",
+                allowed.join(", ")
+            )));
+        }
+        let ids = list
+            .as_array()
+            .ok_or_else(|| AppError::BadRequest(format!("{field}.{key} must be an array")))?;
+        if ids.len() > MAX_IDS_PER_LIST {
+            return Err(AppError::BadRequest(format!(
+                "{field}.{key} holds at most {MAX_IDS_PER_LIST} ids"
+            )));
+        }
+        let all_ids = ids.iter().all(|id| {
+            id.as_i64()
+                .is_some_and(|id| (1..=i64::from(i32::MAX)).contains(&id))
+        });
+        if !all_ids {
+            return Err(AppError::BadRequest(format!(
+                "{field}.{key} must hold positive integer ids"
+            )));
+        }
+    }
     Ok(())
 }
 
-fn generate_share_id() -> String {
+pub(crate) fn generate_share_id() -> String {
     rand::thread_rng()
         .sample_iter(&Alphanumeric)
         .take(16)
@@ -284,24 +367,43 @@ mod tests {
 
     fn plan_body() -> CareerPlanUpsertRequest {
         CareerPlanUpsertRequest {
-            champions_id: 23,
-            ordinal: Some(23),
+            name: "cm23 mile senko".to_owned(),
             card_id: 100_602,
             scenario_id: 4,
             style: "senko".to_owned(),
             targets: json!({
                 "speed": 1200, "stamina": 700, "power": 900, "guts": 500, "wiz": 1100,
-                "skills": [200331]
+                "skills": { "needed": [200331], "nice": [], "avoid": [] }
             }),
             deck: json!([{ "role": "train", "kind": "speed", "picks": [30135] }]),
-            parents: json!([{ "blue": ["speed"], "pink": ["mile"], "white": [], "note": null }]),
+            parents: json!([{ "blue": [1], "pink": [14], "white": [], "note": null }]),
             note: Some("dirt mile pace".to_owned()),
         }
     }
 
     #[test]
-    fn a_complete_plan_validates() {
-        assert!(validate_plan(&plan_body()).is_ok());
+    fn a_complete_plan_validates_and_returns_the_trimmed_name() {
+        let mut body = plan_body();
+        body.name = "  cm23 mile senko ".to_owned();
+        assert_eq!(validate_plan(&body).unwrap(), "cm23 mile senko");
+    }
+
+    #[test]
+    fn an_empty_or_whitespace_name_is_refused() {
+        for name in ["", "   ", "\t\n"] {
+            let mut body = plan_body();
+            body.name = name.to_owned();
+            assert!(validate_plan(&body).is_err(), "{name:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn an_overlong_name_is_refused() {
+        let mut body = plan_body();
+        body.name = "x".repeat(MAX_NAME_CHARS + 1);
+        assert!(validate_plan(&body).is_err());
+        body.name = "x".repeat(MAX_NAME_CHARS);
+        assert!(validate_plan(&body).is_ok());
     }
 
     #[test]
@@ -327,6 +429,55 @@ mod tests {
         assert!(validate_plan(&body).is_err());
     }
 
+    fn with_skills(skills: Value) -> CareerPlanUpsertRequest {
+        let mut body = plan_body();
+        body.targets["skills"] = skills;
+        body
+    }
+
+    #[test]
+    fn skills_buckets_accept_partial_objects_and_refuse_other_shapes() {
+        assert!(validate_plan(&with_skills(json!({}))).is_ok());
+        assert!(validate_plan(&with_skills(json!({ "avoid": [1, 2] }))).is_ok());
+
+        for bad in [
+            json!([200331]),
+            json!({ "wanted": [1] }),
+            json!({ "needed": 1 }),
+            json!({ "needed": ["200331"] }),
+            json!({ "nice": [0] }),
+            json!({ "avoid": [-4] }),
+            json!({ "needed": [3_000_000_000_i64] }),
+            json!({ "needed": vec![1; MAX_IDS_PER_LIST + 1] }),
+        ] {
+            assert!(
+                validate_plan(&with_skills(bad.clone())).is_err(),
+                "{bad} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn parents_must_carry_factor_ids() {
+        let mut body = plan_body();
+        body.parents = json!([{ "blue": [1, 2] }, { "pink": [14], "note": "mile" }]);
+        assert!(validate_plan(&body).is_ok());
+
+        for bad in [
+            json!({}),
+            json!([{ "blue": ["speed"] }]),
+            json!([{ "pink": "mile" }]),
+            json!([{ "green": [1] }]),
+            json!([{ "blue": [1], "note": 5 }]),
+            json!(["speed"]),
+            json!([{}, {}, {}]),
+        ] {
+            let mut body = plan_body();
+            body.parents = bad.clone();
+            assert!(validate_plan(&body).is_err(), "{bad} was accepted");
+        }
+    }
+
     #[test]
     fn an_oversized_deck_is_refused() {
         let mut body = plan_body();
@@ -339,6 +490,15 @@ mod tests {
         let mut body = plan_body();
         body.note = Some("x".repeat(501));
         assert!(validate_plan(&body).is_err());
+    }
+
+    #[test]
+    fn a_body_without_a_name_is_named_default() {
+        let body: CareerPlanUpsertRequest = serde_json::from_value(json!({
+            "card_id": 100602, "scenario_id": 4, "targets": {}
+        }))
+        .unwrap();
+        assert_eq!(body.name, "default");
     }
 
     #[test]

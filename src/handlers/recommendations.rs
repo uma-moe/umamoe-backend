@@ -3,34 +3,47 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
+use crate::handlers::race_schedules::find_schedule;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::models::career_plan::CareerPlanRow;
+use crate::models::career_plan::{CareerPlanRow, CAREER_PLAN_COLUMNS};
 use crate::recommendations::{
-    decode_deck, decode_parents, decode_targets, no_plan, resolve, CareerPlan,
-    CareerRecommendation, OwnedCard,
+    choose_plan, decode_deck, decode_parents, decode_schedule_entries, decode_targets,
+    inventory_state, no_plan, resolve, roster_stale, CareerPlan, CareerRecommendation, Inventory,
+    InventoryState, OwnedCard, ResolvedSchedule,
 };
 
 pub fn router() -> Router<crate::AppState> {
     Router::new().route("/career/:account_id", get(get_career_recommendation))
 }
 
+/// `GET /api/v4/recommendations/career/:account_id?card_id=&scenario_id=&style=&name=&schedule_id=`
 #[derive(Debug, Deserialize, Default)]
 pub struct RecommendationQuery {
-    #[serde(default)]
-    pub champions_id: Option<i32>,
-    #[serde(default)]
-    pub ordinal: Option<i32>,
     #[serde(default)]
     pub card_id: Option<i32>,
     #[serde(default)]
     pub scenario_id: Option<i32>,
     #[serde(default)]
     pub style: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub schedule_id: Option<Uuid>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct RosterRow {
+    support_card_id: i32,
+    limit_break: i16,
+    level: i16,
+    source: String,
+    updated_at: DateTime<Utc>,
 }
 
 async fn get_career_recommendation(
@@ -41,56 +54,75 @@ async fn get_career_recommendation(
 ) -> Result<Json<CareerRecommendation>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    if query.champions_id.is_none() && query.ordinal.is_none() {
-        return Err(AppError::BadRequest(
-            "champions_id or ordinal is required".into(),
-        ));
-    }
     let card_id = query
         .card_id
         .ok_or_else(|| AppError::BadRequest("card_id is required".into()))?;
     let scenario_id = query.scenario_id.unwrap_or(1);
     let style = query.style.clone().unwrap_or_else(|| "senko".to_owned());
 
-    let roster = sqlx::query_as::<_, crate::models::companion::SupportRosterEntry>(
-        "SELECT account_id, support_card_id, limit_break, level, experience, updated_at FROM trainer_support_roster WHERE account_id = $1",
-    )
+    let inventory = load_inventory(&state.db, &account_id).await?;
+    let schedule = match query.schedule_id {
+        Some(schedule_id) => find_schedule(&state.db, &account_id, schedule_id)
+            .await?
+            .map(|row| ResolvedSchedule {
+                schedule_id: row.schedule_id.to_string(),
+                name: row.name,
+                entries: decode_schedule_entries(&row.entries),
+            }),
+        None => None,
+    };
+
+    let own = sqlx::query_as::<_, CareerPlanRow>(&format!(
+        r#"
+        SELECT {CAREER_PLAN_COLUMNS}
+        FROM career_plans
+        WHERE account_id = $1 AND card_id = $2 AND scenario_id = $3 AND style = $4
+        "#
+    ))
     .bind(&account_id)
+    .bind(card_id)
+    .bind(scenario_id)
+    .bind(&style)
     .fetch_all(&state.db)
     .await?;
-    let characters: Vec<i32> = sqlx::query_scalar(
-        "SELECT card_id FROM trainer_characters WHERE account_id = $1 ORDER BY card_id",
-    )
-    .bind(&account_id)
-    .fetch_all(&state.db)
-    .await?;
 
-    let owned: Vec<OwnedCard> = roster
-        .into_iter()
-        .map(|entry| OwnedCard {
-            support_card_id: entry.support_card_id,
-            limit_break: entry.limit_break,
-            level: entry.level,
-        })
-        .collect();
+    let community = if own.is_empty() {
+        sqlx::query_as::<_, CareerPlanRow>(&format!(
+            r#"
+            SELECT {CAREER_PLAN_COLUMNS}
+            FROM career_plans
+            WHERE account_id <> $1
+              AND card_id = $2
+              AND scenario_id = $3
+              AND style = $4
+              AND visibility = 'public'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            "#
+        ))
+        .bind(&account_id)
+        .bind(card_id)
+        .bind(scenario_id)
+        .bind(&style)
+        .fetch_optional(&state.db)
+        .await?
+    } else {
+        None
+    };
 
-    let row = find_plan(&state.db, &account_id, &query, card_id, scenario_id, &style).await?;
-
-    let Some(row) = row else {
+    let Some(row) = choose_plan(&own, community.as_ref(), query.name.as_deref()) else {
         return Ok(Json(no_plan(
-            query.champions_id.unwrap_or(0),
-            query.ordinal,
             card_id,
             scenario_id,
             &style,
-            &owned,
+            &inventory,
+            schedule,
         )));
     };
 
     let plan = CareerPlan {
         plan_id: row.plan_id.to_string(),
-        champions_id: row.champions_id,
-        ordinal: row.ordinal,
+        name: row.name.clone(),
         card_id: row.card_id,
         scenario_id: row.scenario_id,
         style: row.style.clone(),
@@ -103,73 +135,58 @@ async fn get_career_recommendation(
         mine: row.account_id == account_id,
     };
 
-    Ok(Json(resolve(&plan, &owned, &characters)))
+    Ok(Json(resolve(&plan, &inventory, schedule)))
 }
 
-async fn find_plan(
-    db: &sqlx::PgPool,
-    account_id: &str,
-    query: &RecommendationQuery,
-    card_id: i32,
-    scenario_id: i32,
-    style: &str,
-) -> Result<Option<CareerPlanRow>, AppError> {
-    let own = sqlx::query_as::<_, CareerPlanRow>(
-        r#"
-        SELECT plan_id, account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
-               targets, deck, parents, note, visibility, share_id, created_at, updated_at
-        FROM career_plans
-        WHERE account_id = $1
-          AND card_id = $2
-          AND scenario_id = $3
-          AND style = $4
-          AND ($5::int IS NULL OR champions_id = $5)
-          AND ($6::int IS NULL OR ordinal = $6)
-        ORDER BY updated_at DESC
-        LIMIT 1
-        "#,
+/// Loads the owned cards and characters, the roster's `source`, and whether it is stale.
+/// The session lookup only runs for a memory roster, since the other states decide `stale` alone.
+async fn load_inventory(db: &sqlx::PgPool, account_id: &str) -> Result<Inventory, AppError> {
+    let roster = sqlx::query_as::<_, RosterRow>(
+        "SELECT support_card_id, limit_break, level, source, updated_at FROM trainer_support_roster WHERE account_id = $1",
     )
     .bind(account_id)
-    .bind(card_id)
-    .bind(scenario_id)
-    .bind(style)
-    .bind(query.champions_id)
-    .bind(query.ordinal)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?;
-    if own.is_some() {
-        return Ok(own);
-    }
-
-    let community = sqlx::query_as::<_, CareerPlanRow>(
-        r#"
-        SELECT plan_id, account_id, user_id_owner, champions_id, ordinal, card_id, scenario_id, style,
-               targets, deck, parents, note, visibility, share_id, created_at, updated_at
-        FROM career_plans
-        WHERE account_id <> $1
-          AND card_id = $2
-          AND scenario_id = $3
-          AND style = $4
-          AND visibility = 'public'
-          AND ($5::int IS NULL OR champions_id = $5)
-          AND ($6::int IS NULL OR ordinal = $6)
-        ORDER BY updated_at DESC
-        LIMIT 1
-        "#,
+    let characters: Vec<i32> = sqlx::query_scalar(
+        "SELECT card_id FROM trainer_characters WHERE account_id = $1 ORDER BY card_id",
     )
     .bind(account_id)
-    .bind(card_id)
-    .bind(scenario_id)
-    .bind(style)
-    .bind(query.champions_id)
-    .bind(query.ordinal)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?;
 
-    Ok(community)
-}
+    let newest = roster.iter().max_by_key(|entry| entry.updated_at);
+    let state = inventory_state(newest.map(|entry| entry.source.as_str()));
+    let updated_at = newest.map(|entry| entry.updated_at);
 
-#[allow(dead_code)]
-fn parse_plan_id(raw: &str) -> Result<Uuid, AppError> {
-    Uuid::parse_str(raw).map_err(|_| AppError::BadRequest("plan_id is not a uuid".into()))
+    let last_session_at = if state == InventoryState::Memory {
+        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            r#"
+            SELECT MAX(cs.last_used_at)
+            FROM companion_sessions cs
+            JOIN linked_accounts la ON la.user_id = cs.user_id
+            WHERE la.account_id = $1
+              AND la.verification_status = 'verified'
+              AND cs.revoked_at IS NULL
+            "#,
+        )
+        .bind(account_id)
+        .fetch_one(db)
+        .await?
+    } else {
+        None
+    };
+
+    Ok(Inventory {
+        cards: roster
+            .into_iter()
+            .map(|entry| OwnedCard {
+                support_card_id: entry.support_card_id,
+                limit_break: entry.limit_break,
+                level: entry.level,
+            })
+            .collect(),
+        characters,
+        state,
+        stale: roster_stale(state, updated_at, last_session_at, Utc::now()),
+    })
 }

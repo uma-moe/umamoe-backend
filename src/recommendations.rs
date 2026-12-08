@@ -1,53 +1,22 @@
 use std::collections::{HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct CareerPlanTargets {
-    #[serde(default)]
-    pub speed: i32,
-    #[serde(default)]
-    pub stamina: i32,
-    #[serde(default)]
-    pub power: i32,
-    #[serde(default)]
-    pub guts: i32,
-    #[serde(default)]
-    pub wiz: i32,
-    #[serde(default)]
-    pub skills: Vec<i32>,
-}
+use crate::models::career_plan::{
+    CareerPlanDeckSlot, CareerPlanParents, CareerPlanRow, CareerPlanTargets, DEFAULT_PLAN_NAME,
+};
+use crate::models::race_schedule::RaceScheduleEntry;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CareerPlanDeckSlot {
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub picks: Vec<i32>,
-    #[serde(default)]
-    pub why: Option<String>,
-}
+/// A roster older than this is stale even if no companion session has run since.
+pub const STALE_AFTER_HOURS: i64 = 3;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CareerPlanParents {
-    #[serde(default)]
-    pub blue: Vec<String>,
-    #[serde(default)]
-    pub pink: Vec<String>,
-    #[serde(default)]
-    pub white: Vec<String>,
-    #[serde(default)]
-    pub note: Option<String>,
-}
-
+/// A career plan decoded for resolution. Carries no goal: trainee, scenario, style and name.
 #[derive(Debug, Clone)]
 pub struct CareerPlan {
     pub plan_id: String,
-    pub champions_id: i32,
-    pub ordinal: Option<i32>,
+    pub name: String,
     pub card_id: i32,
     pub scenario_id: i32,
     pub style: String,
@@ -68,11 +37,29 @@ pub enum PlanSource {
     None,
 }
 
+/// Where the uploaded support roster came from: a live memory read, a login payload, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryState {
+    Memory,
+    Login,
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct OwnedCard {
     pub support_card_id: i32,
     pub limit_break: i16,
     pub level: i16,
+}
+
+/// What the account owns, plus how far it can be trusted.
+#[derive(Debug, Clone)]
+pub struct Inventory {
+    pub cards: Vec<OwnedCard>,
+    pub characters: Vec<i32>,
+    pub state: InventoryState,
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -92,6 +79,14 @@ pub struct ResolvedSlot {
     pub missing: Vec<i32>,
 }
 
+/// The race schedule the player picked, as the panel renders it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResolvedSchedule {
+    pub schedule_id: String,
+    pub name: String,
+    pub entries: Vec<RaceScheduleEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RecommendationWarning {
     pub code: &'static str,
@@ -101,12 +96,11 @@ pub struct RecommendationWarning {
 #[derive(Debug, Clone, Serialize)]
 pub struct CareerRecommendation {
     pub plan_id: Option<String>,
+    pub name: Option<String>,
     pub source: PlanSource,
     pub owner_account_id: Option<String>,
     pub share_id: Option<String>,
     pub can_edit: bool,
-    pub champions_id: i32,
-    pub ordinal: Option<i32>,
     pub card_id: i32,
     pub scenario_id: i32,
     pub style: String,
@@ -116,7 +110,9 @@ pub struct CareerRecommendation {
     pub slots: Vec<ResolvedSlot>,
     pub missing: Vec<i32>,
     pub friend_candidates: Vec<i32>,
-    pub inventory_state: &'static str,
+    pub schedule: Option<ResolvedSchedule>,
+    pub inventory_state: InventoryState,
+    pub stale: bool,
     pub warnings: Vec<RecommendationWarning>,
 }
 
@@ -132,11 +128,74 @@ pub fn decode_parents(value: &Value) -> Vec<CareerPlanParents> {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
 
+pub fn decode_schedule_entries(value: &Value) -> Vec<RaceScheduleEntry> {
+    serde_json::from_value(value.clone()).unwrap_or_default()
+}
+
+/// Picks the plan that answers a recommendation, in the contract's order: the player's plan
+/// with the requested name, then the player's `default`, then the player's most recently
+/// updated plan, then the community plan, then none.
+///
+/// `own` holds the caller's plans for the requested trainee, scenario and style, in any order.
+pub fn choose_plan<'a>(
+    own: &'a [CareerPlanRow],
+    community: Option<&'a CareerPlanRow>,
+    requested_name: Option<&str>,
+) -> Option<&'a CareerPlanRow> {
+    let named = |name: &str| own.iter().find(|plan| plan.name == name);
+    requested_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .and_then(named)
+        .or_else(|| named(DEFAULT_PLAN_NAME))
+        .or_else(|| own.iter().max_by_key(|plan| plan.updated_at))
+        .or(community)
+}
+
+/// Reads the roster's state from the `source` of its most recently written row.
+/// Anything other than `memory` is treated as `login`, so an unknown source is never shown as live.
+pub fn inventory_state(newest_source: Option<&str>) -> InventoryState {
+    match newest_source {
+        None => InventoryState::None,
+        Some("memory") => InventoryState::Memory,
+        Some(_) => InventoryState::Login,
+    }
+}
+
+/// A roster is stale when it predates the account's most recent companion session (the game
+/// has run since it was written) or when it is more than `STALE_AFTER_HOURS` old.
+pub fn is_stale(
+    updated_at: DateTime<Utc>,
+    last_session_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let too_old = now - updated_at > Duration::hours(STALE_AFTER_HOURS);
+    let predates_session = last_session_at.is_some_and(|session| updated_at < session);
+    too_old || predates_session
+}
+
+/// `stale` for the response: a login roster is stale by definition, no roster is not stale
+/// (there is nothing to distrust), and a memory roster goes through `is_stale`.
+pub fn roster_stale(
+    state: InventoryState,
+    updated_at: Option<DateTime<Utc>>,
+    last_session_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    match (state, updated_at) {
+        (InventoryState::None, _) => false,
+        (InventoryState::Login, _) => true,
+        (InventoryState::Memory, Some(updated_at)) => is_stale(updated_at, last_session_at, now),
+        (InventoryState::Memory, None) => true,
+    }
+}
+
 pub fn resolve(
     plan: &CareerPlan,
-    owned: &[OwnedCard],
-    owned_characters: &[i32],
+    inventory: &Inventory,
+    schedule: Option<ResolvedSchedule>,
 ) -> CareerRecommendation {
+    let owned = &inventory.cards;
     let owned_by_id: HashMap<i32, &OwnedCard> = owned
         .iter()
         .map(|card| (card.support_card_id, card))
@@ -211,7 +270,8 @@ pub fn resolve(
         });
     }
 
-    if !owned_characters.is_empty() && !owned_characters.contains(&plan.card_id) {
+    let characters = &inventory.characters;
+    if !characters.is_empty() && !characters.contains(&plan.card_id) {
         warnings.push(RecommendationWarning {
             code: "trainee_not_owned",
             message: format!(
@@ -231,6 +291,7 @@ pub fn resolve(
 
     CareerRecommendation {
         plan_id: Some(plan.plan_id.clone()),
+        name: Some(plan.name.clone()),
         source: if plan.mine {
             PlanSource::Own
         } else {
@@ -239,8 +300,6 @@ pub fn resolve(
         owner_account_id: Some(plan.owner_account_id.clone()),
         share_id: plan.share_id.clone(),
         can_edit: plan.mine,
-        champions_id: plan.champions_id,
-        ordinal: plan.ordinal,
         card_id: plan.card_id,
         scenario_id: plan.scenario_id,
         style: plan.style.clone(),
@@ -250,27 +309,27 @@ pub fn resolve(
         slots,
         missing,
         friend_candidates,
-        inventory_state: if owned.is_empty() { "none" } else { "memory" },
+        schedule,
+        inventory_state: inventory.state,
+        stale: inventory.stale,
         warnings,
     }
 }
 
 pub fn no_plan(
-    champions_id: i32,
-    ordinal: Option<i32>,
     card_id: i32,
     scenario_id: i32,
     style: &str,
-    owned: &[OwnedCard],
+    inventory: &Inventory,
+    schedule: Option<ResolvedSchedule>,
 ) -> CareerRecommendation {
     CareerRecommendation {
         plan_id: None,
+        name: None,
         source: PlanSource::None,
         owner_account_id: None,
         share_id: None,
         can_edit: false,
-        champions_id,
-        ordinal,
         card_id,
         scenario_id,
         style: style.to_owned(),
@@ -280,70 +339,127 @@ pub fn no_plan(
         slots: Vec::new(),
         missing: Vec::new(),
         friend_candidates: Vec::new(),
-        inventory_state: if owned.is_empty() { "none" } else { "memory" },
+        schedule,
+        inventory_state: inventory.state,
+        stale: inventory.stale,
         warnings: vec![RecommendationWarning {
             code: "plan_missing",
-            message: "No plan for this trainee and round yet. Write one and share it for the next trainer."
+            message: "No plan for this trainee and style yet. Write one and share it for the next trainer."
                 .to_owned(),
         }],
     }
 }
 
 #[cfg(test)]
-fn plan(id: &str, card_id: i32, style: &str, mine: bool) -> CareerPlan {
-    CareerPlan {
-        plan_id: id.to_owned(),
-        champions_id: 23,
-        ordinal: Some(23),
-        card_id,
-        scenario_id: 4,
-        style: style.to_owned(),
-        targets: CareerPlanTargets {
-            speed: 1200,
-            stamina: 700,
-            power: 900,
-            guts: 500,
-            wiz: 1100,
-            skills: vec![200_331],
-        },
-        deck: vec![
-            CareerPlanDeckSlot {
-                role: "train".to_owned(),
-                kind: Some("speed".to_owned()),
-                picks: vec![30_135, 30_131],
-                why: Some("speed".to_owned()),
-            },
-            CareerPlanDeckSlot {
-                role: "friend".to_owned(),
-                kind: Some("speed".to_owned()),
-                picks: vec![30_137],
-                why: None,
-            },
-        ],
-        parents: vec![CareerPlanParents {
-            blue: vec!["speed".to_owned()],
-            pink: vec!["mile".to_owned()],
-            white: Vec::new(),
-            note: None,
-        }],
-        note: None,
-        owner_account_id: "123456789012".to_owned(),
-        share_id: Some("abcdefgh12345678".to_owned()),
-        mine,
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::career_plan::CareerPlanSkills;
+    use chrono::TimeZone;
+    use uuid::Uuid;
+
+    fn plan(id: &str, card_id: i32, style: &str, mine: bool) -> CareerPlan {
+        CareerPlan {
+            plan_id: id.to_owned(),
+            name: "default".to_owned(),
+            card_id,
+            scenario_id: 4,
+            style: style.to_owned(),
+            targets: CareerPlanTargets {
+                speed: 1200,
+                stamina: 700,
+                power: 900,
+                guts: 500,
+                wiz: 1100,
+                skills: CareerPlanSkills {
+                    needed: vec![200_331],
+                    ..CareerPlanSkills::default()
+                },
+            },
+            deck: vec![
+                CareerPlanDeckSlot {
+                    role: "train".to_owned(),
+                    kind: Some("speed".to_owned()),
+                    picks: vec![30_135, 30_131],
+                    why: Some("speed".to_owned()),
+                },
+                CareerPlanDeckSlot {
+                    role: "friend".to_owned(),
+                    kind: Some("speed".to_owned()),
+                    picks: vec![30_137],
+                    why: None,
+                },
+            ],
+            parents: vec![CareerPlanParents {
+                blue: vec![1],
+                pink: vec![14],
+                white: Vec::new(),
+                note: None,
+            }],
+            note: None,
+            owner_account_id: "123456789012".to_owned(),
+            share_id: Some("abcdefgh12345678".to_owned()),
+            mine,
+        }
+    }
+
+    fn inventory(cards: Vec<OwnedCard>, characters: Vec<i32>) -> Inventory {
+        let state = if cards.is_empty() {
+            InventoryState::None
+        } else {
+            InventoryState::Memory
+        };
+        Inventory {
+            cards,
+            characters,
+            state,
+            stale: false,
+        }
+    }
+
+    fn card(support_card_id: i32, limit_break: i16, level: i16) -> OwnedCard {
+        OwnedCard {
+            support_card_id,
+            limit_break,
+            level,
+        }
+    }
+
+    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 7, hour, minute, 0).unwrap()
+    }
+
+    fn row(name: &str, account_id: &str, updated_at: DateTime<Utc>) -> CareerPlanRow {
+        CareerPlanRow {
+            plan_id: Uuid::new_v4(),
+            account_id: account_id.to_owned(),
+            user_id_owner: None,
+            name: name.to_owned(),
+            card_id: 100_602,
+            scenario_id: 4,
+            style: "senko".to_owned(),
+            targets: Value::Null,
+            deck: Value::Null,
+            parents: Value::Null,
+            note: None,
+            visibility: "private".to_owned(),
+            share_id: None,
+            created_at: updated_at,
+            updated_at,
+        }
+    }
 
     #[test]
     fn an_own_plan_is_marked_own_and_editable() {
-        let recommendation = resolve(&plan("p1", 100_602, "senko", true), &[], &[]);
+        let recommendation = resolve(
+            &plan("p1", 100_602, "senko", true),
+            &inventory(vec![], vec![]),
+            None,
+        );
 
         assert_eq!(recommendation.source, PlanSource::Own);
         assert!(recommendation.can_edit);
         assert_eq!(recommendation.plan_id.as_deref(), Some("p1"));
+        assert_eq!(recommendation.name.as_deref(), Some("default"));
         assert_eq!(
             recommendation.owner_account_id.as_deref(),
             Some("123456789012")
@@ -353,7 +469,11 @@ mod tests {
 
     #[test]
     fn someone_elses_shared_plan_is_community_and_read_only() {
-        let recommendation = resolve(&plan("p2", 100_602, "senko", false), &[], &[]);
+        let recommendation = resolve(
+            &plan("p2", 100_602, "senko", false),
+            &inventory(vec![], vec![]),
+            None,
+        );
 
         assert_eq!(recommendation.source, PlanSource::Community);
         assert!(!recommendation.can_edit);
@@ -361,30 +481,26 @@ mod tests {
 
     #[test]
     fn an_owned_pick_wins_and_the_rest_are_reported_missing() {
-        let owned = vec![OwnedCard {
-            support_card_id: 30_131,
-            limit_break: 4,
-            level: 50,
-        }];
-
-        let recommendation = resolve(&plan("p1", 100_602, "senko", true), &owned, &[100_602]);
+        let recommendation = resolve(
+            &plan("p1", 100_602, "senko", true),
+            &inventory(vec![card(30_131, 4, 50)], vec![100_602]),
+            None,
+        );
 
         let first = &recommendation.slots[0];
         assert_eq!(first.pick.as_ref().unwrap().support_card_id, 30_131);
         assert_eq!(first.pick.as_ref().unwrap().limit_break, Some(4));
         assert_eq!(first.missing, vec![30_135]);
-        assert_eq!(recommendation.inventory_state, "memory");
+        assert_eq!(recommendation.inventory_state, InventoryState::Memory);
     }
 
     #[test]
     fn the_friend_slot_offers_what_the_player_does_not_own() {
-        let owned = vec![OwnedCard {
-            support_card_id: 30_135,
-            limit_break: 1,
-            level: 20,
-        }];
-
-        let recommendation = resolve(&plan("p1", 100_602, "senko", true), &owned, &[]);
+        let recommendation = resolve(
+            &plan("p1", 100_602, "senko", true),
+            &inventory(vec![card(30_135, 1, 20)], vec![]),
+            None,
+        );
 
         assert_eq!(recommendation.friend_candidates, vec![30_137]);
         assert!(recommendation
@@ -395,22 +511,54 @@ mod tests {
 
     #[test]
     fn a_missing_plan_asks_the_trainer_to_write_one() {
-        let recommendation = no_plan(23, Some(23), 100_602, 4, "senko", &[]);
+        let recommendation = no_plan(100_602, 4, "senko", &inventory(vec![], vec![]), None);
 
         assert_eq!(recommendation.source, PlanSource::None);
         assert_eq!(recommendation.plan_id, None);
         assert!(!recommendation.can_edit);
         assert_eq!(recommendation.warnings[0].code, "plan_missing");
-        assert_eq!(recommendation.inventory_state, "none");
+        assert_eq!(recommendation.inventory_state, InventoryState::None);
+        assert!(recommendation.schedule.is_none());
+    }
+
+    #[test]
+    fn the_picked_schedule_and_staleness_are_carried_through() {
+        let schedule = ResolvedSchedule {
+            schedule_id: "s1".to_owned(),
+            name: "mile g1".to_owned(),
+            entries: vec![RaceScheduleEntry {
+                year: 2,
+                program_id: 100_201,
+                turn: Some("05_02".to_owned()),
+                name: None,
+                grade: Some("G1".to_owned()),
+            }],
+        };
+        let mut owned = inventory(vec![card(30_131, 4, 50)], vec![]);
+        owned.state = InventoryState::Login;
+        owned.stale = true;
+
+        let recommendation = resolve(
+            &plan("p1", 100_602, "senko", true),
+            &owned,
+            Some(schedule.clone()),
+        );
+
+        assert_eq!(recommendation.schedule, Some(schedule));
+        assert_eq!(recommendation.inventory_state, InventoryState::Login);
+        assert!(recommendation.stale);
     }
 
     #[test]
     fn stored_json_decodes_into_plan_parts_and_survives_junk() {
         let targets = decode_targets(&serde_json::json!({
-            "speed": 1200, "stamina": 700, "power": 900, "guts": 500, "wiz": 1100, "skills": [1]
+            "speed": 1200, "stamina": 700, "power": 900, "guts": 500, "wiz": 1100,
+            "skills": { "needed": [1], "avoid": [2] }
         }));
         assert_eq!(targets.speed, 1200);
-        assert_eq!(targets.skills, vec![1]);
+        assert_eq!(targets.skills.needed, vec![1]);
+        assert!(targets.skills.nice.is_empty());
+        assert_eq!(targets.skills.avoid, vec![2]);
 
         assert_eq!(
             decode_targets(&serde_json::json!("junk")),
@@ -423,25 +571,115 @@ mod tests {
         );
         assert!(decode_deck(&serde_json::json!({})).is_empty());
         assert_eq!(
-            decode_parents(&serde_json::json!([{ "blue": ["speed"] }]))[0].blue,
-            vec!["speed"]
+            decode_parents(&serde_json::json!([{ "blue": [1] }]))[0].blue,
+            vec![1]
         );
         assert!(decode_parents(&serde_json::json!(3)).is_empty());
+        assert_eq!(
+            decode_schedule_entries(&serde_json::json!([{ "year": 1, "program_id": 9 }]))[0]
+                .program_id,
+            9
+        );
+        assert!(decode_schedule_entries(&serde_json::json!("junk")).is_empty());
     }
 
     #[test]
     fn a_trainee_missing_from_the_character_list_is_named() {
-        let owned = vec![OwnedCard {
-            support_card_id: 30_131,
-            limit_break: 1,
-            level: 20,
-        }];
-
-        let recommendation = resolve(&plan("p1", 100_602, "senko", true), &owned, &[100_101]);
+        let recommendation = resolve(
+            &plan("p1", 100_602, "senko", true),
+            &inventory(vec![card(30_131, 1, 20)], vec![100_101]),
+            None,
+        );
 
         assert!(recommendation
             .warnings
             .iter()
             .any(|warning| warning.code == "trainee_not_owned"));
+    }
+
+    #[test]
+    fn plan_choice_follows_the_contract_order() {
+        let community = row("theirs", "999999999999", at(12, 0));
+        let mine = "123456789012";
+        let own = vec![
+            row("cm23 mile", mine, at(9, 0)),
+            row("default", mine, at(8, 0)),
+            row("newest", mine, at(11, 0)),
+        ];
+
+        // 1. the requested name, even when trimmed and older than the rest
+        let chosen = choose_plan(&own, Some(&community), Some(" cm23 mile ")).unwrap();
+        assert_eq!(chosen.name, "cm23 mile");
+
+        // 2. an unknown or blank name falls back to `default`
+        for requested in [Some("gone"), Some("  "), None] {
+            let chosen = choose_plan(&own, Some(&community), requested).unwrap();
+            assert_eq!(chosen.name, "default");
+        }
+
+        // 3. without a `default`, the most recently updated own plan
+        let without_default: Vec<_> = own
+            .iter()
+            .filter(|plan| plan.name != "default")
+            .cloned()
+            .collect();
+        let chosen = choose_plan(&without_default, Some(&community), Some("gone")).unwrap();
+        assert_eq!(chosen.name, "newest");
+
+        // 4. no own plans: the community plan
+        let chosen = choose_plan(&[], Some(&community), Some("cm23 mile")).unwrap();
+        assert_eq!(chosen.name, "theirs");
+
+        // 5. nothing at all
+        assert!(choose_plan(&[], None, Some("cm23 mile")).is_none());
+    }
+
+    #[test]
+    fn a_roster_older_than_the_last_session_is_stale() {
+        assert!(is_stale(at(10, 0), Some(at(10, 30)), at(11, 0)));
+    }
+
+    #[test]
+    fn a_roster_older_than_three_hours_is_stale() {
+        assert!(is_stale(at(7, 0), None, at(10, 1)));
+        assert!(is_stale(at(7, 0), Some(at(6, 0)), at(10, 1)));
+    }
+
+    #[test]
+    fn a_roster_both_old_and_behind_the_session_is_stale() {
+        assert!(is_stale(at(6, 0), Some(at(9, 0)), at(10, 0)));
+    }
+
+    #[test]
+    fn a_recent_roster_written_after_the_session_is_fresh() {
+        assert!(!is_stale(at(9, 30), Some(at(9, 0)), at(10, 0)));
+        assert!(!is_stale(at(9, 30), Some(at(9, 30)), at(10, 0)));
+        assert!(!is_stale(at(7, 0), None, at(10, 0)));
+    }
+
+    #[test]
+    fn inventory_state_comes_from_the_newest_source() {
+        assert_eq!(inventory_state(None), InventoryState::None);
+        assert_eq!(inventory_state(Some("memory")), InventoryState::Memory);
+        assert_eq!(inventory_state(Some("login")), InventoryState::Login);
+        assert_eq!(inventory_state(Some("other")), InventoryState::Login);
+    }
+
+    #[test]
+    fn a_login_roster_is_always_stale_and_no_roster_never_is() {
+        let fresh = Some(at(9, 59));
+        assert!(roster_stale(InventoryState::Login, fresh, None, at(10, 0)));
+        assert!(!roster_stale(
+            InventoryState::None,
+            None,
+            Some(at(9, 0)),
+            at(10, 0)
+        ));
+        assert!(!roster_stale(
+            InventoryState::Memory,
+            fresh,
+            None,
+            at(10, 0)
+        ));
     }
 }
