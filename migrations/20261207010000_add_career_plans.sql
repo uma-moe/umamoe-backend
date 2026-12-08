@@ -15,6 +15,12 @@ CREATE TABLE IF NOT EXISTS career_plans (
     power INT NOT NULL DEFAULT 0,
     guts INT NOT NULL DEFAULT 0,
     wiz INT NOT NULL DEFAULT 0,
+    skills_needed INT[] NOT NULL DEFAULT '{}',
+    skills_nice INT[] NOT NULL DEFAULT '{}',
+    skills_avoid INT[] NOT NULL DEFAULT '{}',
+    parent_blue INT[] NOT NULL DEFAULT '{}',
+    parent_pink INT[] NOT NULL DEFAULT '{}',
+    parent_white INT[] NOT NULL DEFAULT '{}',
     parent_note TEXT,
     note TEXT,
     visibility VARCHAR(16) NOT NULL DEFAULT 'private'
@@ -34,13 +40,11 @@ CREATE INDEX IF NOT EXISTS idx_career_plans_account
 CREATE INDEX IF NOT EXISTS idx_career_plans_share
     ON career_plans (share_id) WHERE share_id IS NOT NULL;
 
--- The skills a plan wants, in the three buckets the editor and the SP price use.
-CREATE TABLE IF NOT EXISTS career_plan_skills (
-    plan_id UUID NOT NULL REFERENCES career_plans (plan_id) ON DELETE CASCADE,
-    bucket TEXT NOT NULL CHECK (bucket IN ('needed', 'nice', 'avoid')),
-    skill_id INT NOT NULL,
-    PRIMARY KEY (plan_id, bucket, skill_id)
-);
+CREATE INDEX IF NOT EXISTS idx_career_plans_parent_pink
+    ON career_plans USING GIN (parent_pink);
+
+CREATE INDEX IF NOT EXISTS idx_career_plans_skills_needed
+    ON career_plans USING GIN (skills_needed);
 
 -- One row per deck slot. The picks are the game's support card ids, the first being the slot's
 -- own pick; the rest are substitutes, so the column is an array and not a sixth table.
@@ -51,13 +55,4 @@ CREATE TABLE IF NOT EXISTS career_plan_deck_slots (
     kind TEXT NOT NULL,
     support_card_ids INT[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (plan_id, position)
-);
-
--- Parent targets are the game's factor ids, per spark colour (contract D8). Criteria rather than
--- veteran references, so a shared plan still means something to the trainer who reads it.
-CREATE TABLE IF NOT EXISTS career_plan_parents (
-    plan_id UUID NOT NULL REFERENCES career_plans (plan_id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('blue', 'pink', 'white')),
-    factor_id INT NOT NULL,
-    PRIMARY KEY (plan_id, kind, factor_id)
 );

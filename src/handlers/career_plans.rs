@@ -12,7 +12,7 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{
-    load_plan_parts, replace_plan_parts, valid_style, valid_visibility, CareerPlanParts,
+    load_deck_slots, replace_deck_slots, valid_style, valid_visibility, CareerPlanParts,
     CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest, ShareVisibilityRequest,
     SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS, SKILL_BUCKETS,
 };
@@ -71,13 +71,13 @@ async fn list_plans(
     .await?;
 
     let ids: Vec<Uuid> = rows.iter().map(|row| row.plan_id).collect();
-    let mut parts = load_plan_parts(&state.db, &ids).await?;
+    let mut deck = load_deck_slots(&state.db, &ids).await?;
 
     Ok(Json(
         rows.into_iter()
             .map(|row| {
-                let own = parts.remove(&row.plan_id).unwrap_or_default();
-                row.into_response(SHARE_URL_BASE, own)
+                let slots = deck.remove(&row.plan_id).unwrap_or_default();
+                row.into_response(SHARE_URL_BASE, slots)
             })
             .collect(),
     ))
@@ -95,18 +95,30 @@ async fn upsert_plan(
         .map_err(|err| AppError::BadRequest(format!("invalid plan body: {err}")))?;
 
     let mut tx = state.db.begin().await?;
+    let parent = parts.parents.first().cloned().unwrap_or_default();
     let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
         INSERT INTO career_plans (
             account_id, user_id_owner, name, card_id, scenario_id, style,
-            speed, stamina, power, guts, wiz, parent_note, note
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            speed, stamina, power, guts, wiz,
+            skills_needed, skills_nice, skills_avoid,
+            parent_blue, parent_pink, parent_white, parent_note, note
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+            $12, $13, $14, $15, $16, $17, $18, $19
+        )
         ON CONFLICT (account_id, card_id, scenario_id, style, name) DO UPDATE SET
             speed = EXCLUDED.speed,
             stamina = EXCLUDED.stamina,
             power = EXCLUDED.power,
             guts = EXCLUDED.guts,
             wiz = EXCLUDED.wiz,
+            skills_needed = EXCLUDED.skills_needed,
+            skills_nice = EXCLUDED.skills_nice,
+            skills_avoid = EXCLUDED.skills_avoid,
+            parent_blue = EXCLUDED.parent_blue,
+            parent_pink = EXCLUDED.parent_pink,
+            parent_white = EXCLUDED.parent_white,
             parent_note = EXCLUDED.parent_note,
             note = EXCLUDED.note,
             updated_at = NOW()
@@ -124,15 +136,21 @@ async fn upsert_plan(
     .bind(parts.targets.power)
     .bind(parts.targets.guts)
     .bind(parts.targets.wiz)
-    .bind(parts.parent_note())
+    .bind(&parts.targets.skills.needed)
+    .bind(&parts.targets.skills.nice)
+    .bind(&parts.targets.skills.avoid)
+    .bind(&parent.blue)
+    .bind(&parent.pink)
+    .bind(&parent.white)
+    .bind(&parent.note)
     .bind(&body.note)
     .fetch_one(&mut *tx)
     .await?;
 
-    replace_plan_parts(&mut tx, row.plan_id, &parts).await?;
+    replace_deck_slots(&mut tx, row.plan_id, &parts.deck).await?;
     tx.commit().await?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE, parts)))
+    Ok(Json(row.into_response(SHARE_URL_BASE, parts.deck)))
 }
 
 async fn delete_plan(
@@ -195,12 +213,12 @@ async fn update_share(
     .await?
     .ok_or_else(|| AppError::NotFound("No such plan".into()))?;
 
-    let parts = load_plan_parts(&state.db, &[row.plan_id])
+    let deck = load_deck_slots(&state.db, &[row.plan_id])
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
 
-    Ok(Json(row.into_response(SHARE_URL_BASE, parts)))
+    Ok(Json(row.into_response(SHARE_URL_BASE, deck)))
 }
 
 async fn get_shared_plan(
@@ -232,13 +250,13 @@ async fn get_shared_plan(
         .as_ref()
         .is_some_and(|user| row.user_id_owner == Some(user.user_id));
 
-    let parts = load_plan_parts(&state.db, &[row.plan_id])
+    let deck = load_deck_slots(&state.db, &[row.plan_id])
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
 
     Ok(Json(SharedCareerPlanResponse {
-        plan: row.into_response(SHARE_URL_BASE, parts),
+        plan: row.into_response(SHARE_URL_BASE, deck),
         trainer_name,
         mine,
     }))

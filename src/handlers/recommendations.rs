@@ -11,7 +11,7 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::handlers::race_schedules::find_schedule;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::models::career_plan::{load_plan_parts, CareerPlanRow, CAREER_PLAN_COLUMNS};
+use crate::models::career_plan::{load_deck_slots, CareerPlanRow, CAREER_PLAN_COLUMNS};
 use crate::models::race_schedule::load_schedule_entries;
 use crate::recommendations::{
     choose_plan, inventory_state, no_plan, resolve, roster_stale, CareerPlan, CareerRecommendation,
@@ -127,7 +127,7 @@ async fn get_career_recommendation(
         )));
     };
 
-    let parts = load_plan_parts(&state.db, &[row.plan_id])
+    let deck = load_deck_slots(&state.db, &[row.plan_id])
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
@@ -138,9 +138,9 @@ async fn get_career_recommendation(
         card_id: row.card_id,
         scenario_id: row.scenario_id,
         style: row.style.clone(),
-        targets: parts.targets,
-        deck: parts.deck,
-        parents: parts.parents,
+        targets: row.targets(),
+        deck,
+        parents: row.parents(),
         note: row.note.clone(),
         owner_account_id: row.account_id.clone(),
         share_id: row.share_id.clone(),

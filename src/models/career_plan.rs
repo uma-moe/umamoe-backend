@@ -21,6 +21,12 @@ pub struct CareerPlanRow {
     pub power: i32,
     pub guts: i32,
     pub wiz: i32,
+    pub skills_needed: Vec<i32>,
+    pub skills_nice: Vec<i32>,
+    pub skills_avoid: Vec<i32>,
+    pub parent_blue: Vec<i32>,
+    pub parent_pink: Vec<i32>,
+    pub parent_white: Vec<i32>,
     pub parent_note: Option<String>,
     pub note: Option<String>,
     pub visibility: String,
@@ -32,7 +38,8 @@ pub struct CareerPlanRow {
 /// Column list shared by every `career_plans` query that maps into `CareerPlanRow`.
 /// The skill, deck and parent rows live in their own tables and are loaded separately.
 pub const CAREER_PLAN_COLUMNS: &str = "plan_id, account_id, user_id_owner, name, card_id, \
-     scenario_id, style, speed, stamina, power, guts, wiz, parent_note, note, visibility, \
+     scenario_id, style, speed, stamina, power, guts, wiz, skills_needed, skills_nice, \
+     skills_avoid, parent_blue, parent_pink, parent_white, parent_note, note, visibility, \
      share_id, created_at, updated_at";
 
 /// Body of `PUT /api/v4/career-plans/:account_id`. Upserts on `(name, card_id, scenario_id, style)`.
@@ -88,22 +95,43 @@ pub struct SharedCareerPlanResponse {
 
 impl CareerPlanRow {
     #[must_use]
-    pub fn into_response(self, share_url_base: &str, parts: CareerPlanParts) -> CareerPlanResponse {
+    pub fn targets(&self) -> CareerPlanTargets {
+        CareerPlanTargets {
+            speed: self.speed,
+            stamina: self.stamina,
+            power: self.power,
+            guts: self.guts,
+            wiz: self.wiz,
+            skills: CareerPlanSkills {
+                needed: self.skills_needed.clone(),
+                nice: self.skills_nice.clone(),
+                avoid: self.skills_avoid.clone(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn parents(&self) -> Vec<CareerPlanParents> {
+        vec![CareerPlanParents {
+            blue: self.parent_blue.clone(),
+            pink: self.parent_pink.clone(),
+            white: self.parent_white.clone(),
+            note: self.parent_note.clone(),
+        }]
+    }
+
+    #[must_use]
+    pub fn into_response(
+        self,
+        share_url_base: &str,
+        deck: Vec<CareerPlanDeckSlot>,
+    ) -> CareerPlanResponse {
         let share_path = self
             .share_id
             .as_ref()
             .map(|share_id| format!("{share_url_base}/{share_id}"));
-        // The note is a column; the wire carries it on the parent target, which is the only
-        // field a plan has for it.
-        let mut parents = parts.parents;
-        match parents.first_mut() {
-            Some(first) => first.note = self.parent_note.clone(),
-            None if self.parent_note.is_some() => parents.push(CareerPlanParents {
-                note: self.parent_note.clone(),
-                ..CareerPlanParents::default()
-            }),
-            None => {}
-        }
+        let targets = self.targets();
+        let parents = self.parents();
         CareerPlanResponse {
             plan_id: self.plan_id,
             account_id: self.account_id,
@@ -111,8 +139,8 @@ impl CareerPlanRow {
             card_id: self.card_id,
             scenario_id: self.scenario_id,
             style: self.style,
-            targets: parts.targets,
-            deck: parts.deck,
+            targets,
+            deck,
             parents,
             note: self.note,
             visibility: self.visibility,
@@ -156,13 +184,6 @@ impl CareerPlanParts {
 }
 
 #[derive(Debug, Clone, FromRow)]
-struct SkillRow {
-    plan_id: Uuid,
-    bucket: String,
-    skill_id: i32,
-}
-
-#[derive(Debug, Clone, FromRow)]
 struct DeckRow {
     plan_id: Uuid,
     position: i16,
@@ -171,129 +192,47 @@ struct DeckRow {
     support_card_ids: Vec<i32>,
 }
 
-#[derive(Debug, Clone, FromRow)]
-struct FactorRow {
-    plan_id: Uuid,
-    kind: String,
-    factor_id: i32,
-}
-
-fn assemble(
-    skills: Vec<SkillRow>,
-    deck: Vec<DeckRow>,
-    factors: Vec<FactorRow>,
-) -> HashMap<Uuid, CareerPlanParts> {
-    let mut parts: HashMap<Uuid, CareerPlanParts> = HashMap::new();
-    for row in skills {
-        let entry = parts.entry(row.plan_id).or_default();
-        match row.bucket.as_str() {
-            "needed" => entry.targets.skills.needed.push(row.skill_id),
-            "nice" => entry.targets.skills.nice.push(row.skill_id),
-            _ => entry.targets.skills.avoid.push(row.skill_id),
-        }
-    }
-    for row in deck {
-        let entry = parts.entry(row.plan_id).or_default();
-        entry.deck.push(CareerPlanDeckSlot {
-            role: row.role,
-            kind: Some(row.kind),
-            picks: row.support_card_ids,
-            why: None,
-        });
-    }
-    let mut notes: HashMap<Uuid, CareerPlanParents> = HashMap::new();
-    for row in factors {
-        let entry = notes
-            .entry(row.plan_id)
-            .or_insert_with(|| CareerPlanParents {
-                blue: Vec::new(),
-                pink: Vec::new(),
-                white: Vec::new(),
-                note: None,
-            });
-        match row.kind.as_str() {
-            "blue" => entry.blue.push(row.factor_id),
-            "pink" => entry.pink.push(row.factor_id),
-            _ => entry.white.push(row.factor_id),
-        }
-    }
-    for (plan_id, parents) in notes {
-        parts.entry(plan_id).or_default().parents.push(parents);
-    }
-    parts
-}
-
-/// Loads the skill, deck and parent rows for a set of plans, keyed by plan id.
-pub async fn load_plan_parts(
+/// Loads the deck slots for a set of plans, ordered by slot.
+pub async fn load_deck_slots(
     db: &PgPool,
     plan_ids: &[Uuid],
-) -> Result<HashMap<Uuid, CareerPlanParts>, sqlx::Error> {
+) -> Result<HashMap<Uuid, Vec<CareerPlanDeckSlot>>, sqlx::Error> {
+    let mut deck: HashMap<Uuid, Vec<CareerPlanDeckSlot>> = HashMap::new();
     if plan_ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(deck);
     }
 
-    let skills = sqlx::query_as::<_, SkillRow>(
-        "SELECT plan_id, bucket, skill_id FROM career_plan_skills \
-         WHERE plan_id = ANY($1) ORDER BY plan_id, skill_id",
-    )
-    .bind(plan_ids)
-    .fetch_all(db)
-    .await?;
-    let deck = sqlx::query_as::<_, DeckRow>(
+    let rows = sqlx::query_as::<_, DeckRow>(
         "SELECT plan_id, position, role, kind, support_card_ids FROM career_plan_deck_slots \
          WHERE plan_id = ANY($1) ORDER BY plan_id, position",
     )
     .bind(plan_ids)
     .fetch_all(db)
     .await?;
-    let factors = sqlx::query_as::<_, FactorRow>(
-        "SELECT plan_id, kind, factor_id FROM career_plan_parents \
-         WHERE plan_id = ANY($1) ORDER BY plan_id, kind, factor_id",
-    )
-    .bind(plan_ids)
-    .fetch_all(db)
-    .await?;
 
-    Ok(assemble(skills, deck, factors))
+    for row in rows {
+        deck.entry(row.plan_id).or_default().push(CareerPlanDeckSlot {
+            role: row.role,
+            kind: Some(row.kind),
+            picks: row.support_card_ids,
+            why: None,
+        });
+    }
+    Ok(deck)
 }
 
-/// Replaces a plan's child rows. Call inside the transaction that wrote the plan row.
-pub async fn replace_plan_parts(
+/// Replaces a plan's deck rows. Call inside the transaction that wrote the plan row.
+pub async fn replace_deck_slots(
     tx: &mut sqlx::PgConnection,
     plan_id: Uuid,
-    parts: &CareerPlanParts,
+    deck: &[CareerPlanDeckSlot],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM career_plan_skills WHERE plan_id = $1")
-        .bind(plan_id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query("DELETE FROM career_plan_deck_slots WHERE plan_id = $1")
         .bind(plan_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM career_plan_parents WHERE plan_id = $1")
-        .bind(plan_id)
-        .execute(&mut *tx)
-        .await?;
 
-    for (bucket, skills) in [
-        ("needed", &parts.targets.skills.needed),
-        ("nice", &parts.targets.skills.nice),
-        ("avoid", &parts.targets.skills.avoid),
-    ] {
-        for skill_id in skills {
-            sqlx::query(
-                "INSERT INTO career_plan_skills (plan_id, bucket, skill_id) VALUES ($1, $2, $3)",
-            )
-            .bind(plan_id)
-            .bind(bucket)
-            .bind(skill_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
-
-    for (position, slot) in parts.deck.iter().enumerate() {
+    for (position, slot) in deck.iter().enumerate() {
         sqlx::query(
             "INSERT INTO career_plan_deck_slots \
              (plan_id, position, role, kind, support_card_ids) VALUES ($1, $2, $3, $4, $5)",
@@ -307,29 +246,8 @@ pub async fn replace_plan_parts(
         .await?;
     }
 
-    if let Some(parent) = parts.parents.first() {
-        for (kind, factors) in [
-            ("blue", &parent.blue),
-            ("pink", &parent.pink),
-            ("white", &parent.white),
-        ] {
-            for factor_id in factors {
-                sqlx::query(
-                    "INSERT INTO career_plan_parents (plan_id, kind, factor_id) \
-                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                )
-                .bind(plan_id)
-                .bind(kind)
-                .bind(factor_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-    }
-
     Ok(())
 }
-
 // ── Typed plan parts, decoded from the JSONB columns ────────────────────────
 
 /// `targets`: five stat goals plus the desired skill list.
@@ -412,6 +330,7 @@ pub fn valid_style(value: &str) -> bool {
     matches!(value, "nige" | "senko" | "sashi" | "oikomi")
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,18 +349,6 @@ mod tests {
         Ok(())
     }
 
-    async fn new_plan(pool: &PgPool, parent_note: Option<&str>) -> sqlx::Result<Uuid> {
-        let plan_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO career_plans \
-             (account_id, name, card_id, scenario_id, style, parent_note) \
-             VALUES ('900000000001', 'db test', 100602, 4, 'senko', $1) RETURNING plan_id",
-        )
-        .bind(parent_note)
-        .fetch_one(pool)
-        .await?;
-        Ok(plan_id)
-    }
-
     fn sample_parts() -> CareerPlanParts {
         CareerPlanParts {
             targets: CareerPlanTargets {
@@ -456,71 +363,119 @@ mod tests {
                     avoid: vec![200361],
                 },
             },
-            deck: vec![CareerPlanDeckSlot {
-                role: "train".into(),
-                kind: Some("speed".into()),
-                picks: vec![30010, 30012],
-                why: None,
-            }],
+            deck: vec![
+                CareerPlanDeckSlot {
+                    role: "train".into(),
+                    kind: Some("speed".into()),
+                    picks: vec![30010, 30012],
+                    why: None,
+                },
+                CareerPlanDeckSlot {
+                    role: "friend".into(),
+                    kind: Some("friend".into()),
+                    picks: vec![30057],
+                    why: None,
+                },
+            ],
             parents: vec![CareerPlanParents {
                 blue: vec![10],
                 pink: vec![320],
                 white: vec![200330],
-                note: None,
+                note: Some("mile with Teio".into()),
             }],
         }
     }
 
-    #[sqlx::test(migrations = false)]
-    async fn plan_parts_round_trip_through_their_tables(pool: PgPool) -> sqlx::Result<()> {
-        apply_schema(&pool).await?;
-        let plan_id = new_plan(&pool, Some("mile with Teio")).await?;
-        let parts = sample_parts();
+    async fn insert_plan(pool: &PgPool, parts: &CareerPlanParts) -> sqlx::Result<Uuid> {
+        let parent = parts.parents.first().cloned().unwrap_or_default();
+        let plan_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO career_plans (account_id, name, card_id, scenario_id, style, \
+             speed, stamina, power, guts, wiz, \
+             skills_needed, skills_nice, skills_avoid, \
+             parent_blue, parent_pink, parent_white, parent_note) \
+             VALUES ('900000000001', 'db test', 100602, 4, 'senko', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             RETURNING plan_id",
+        )
+        .bind(parts.targets.speed)
+        .bind(parts.targets.stamina)
+        .bind(parts.targets.power)
+        .bind(parts.targets.guts)
+        .bind(parts.targets.wiz)
+        .bind(&parts.targets.skills.needed)
+        .bind(&parts.targets.skills.nice)
+        .bind(&parts.targets.skills.avoid)
+        .bind(&parent.blue)
+        .bind(&parent.pink)
+        .bind(&parent.white)
+        .bind(&parent.note)
+        .fetch_one(pool)
+        .await?;
 
         let mut tx = pool.begin().await?;
-        replace_plan_parts(&mut tx, plan_id, &parts).await?;
+        replace_deck_slots(&mut tx, plan_id, &parts.deck).await?;
         tx.commit().await?;
+        Ok(plan_id)
+    }
 
-        let loaded = load_plan_parts(&pool, &[plan_id]).await?;
-        let loaded = loaded.get(&plan_id).expect("parts loaded for the plan");
+    async fn load_plan(pool: &PgPool, plan_id: Uuid) -> sqlx::Result<CareerPlanRow> {
+        sqlx::query_as::<_, CareerPlanRow>(&format!(
+            "SELECT {CAREER_PLAN_COLUMNS} FROM career_plans WHERE plan_id = $1"
+        ))
+        .bind(plan_id)
+        .fetch_one(pool)
+        .await
+    }
 
-        assert_eq!(loaded.targets.skills.needed, vec![200331, 200341], "buckets keep their own ids");
-        assert_eq!(loaded.targets.skills.avoid, vec![200361]);
-        assert_eq!(loaded.deck.len(), 1);
-        assert_eq!(loaded.deck[0].picks, vec![30010, 30012], "picks keep their order");
-        assert_eq!(loaded.parents[0].pink, vec![320]);
+    #[sqlx::test(migrations = false)]
+    async fn plan_columns_carry_targets_and_parents(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = insert_plan(&pool, &sample_parts()).await?;
+
+        let row = load_plan(&pool, plan_id).await?;
+        let targets = row.targets();
+        let parents = row.parents();
+
+        assert_eq!(targets.speed, 1200);
+        assert_eq!(targets.skills.needed, vec![200331, 200341]);
+        assert_eq!(targets.skills.avoid, vec![200361]);
+        assert_eq!(parents[0].pink, vec![320]);
+        assert_eq!(parents[0].note.as_deref(), Some("mile with Teio"));
         Ok(())
     }
 
     #[sqlx::test(migrations = false)]
-    async fn replacing_parts_drops_what_was_there(pool: PgPool) -> sqlx::Result<()> {
+    async fn deck_slots_load_in_position_order(pool: PgPool) -> sqlx::Result<()> {
         apply_schema(&pool).await?;
-        let plan_id = new_plan(&pool, None).await?;
-        let mut tx = pool.begin().await?;
-        replace_plan_parts(&mut tx, plan_id, &sample_parts()).await?;
-        tx.commit().await?;
+        let plan_id = insert_plan(&pool, &sample_parts()).await?;
 
-        let mut second = sample_parts();
-        second.targets.skills.needed = vec![200399];
-        second.deck.clear();
-        let mut tx = pool.begin().await?;
-        replace_plan_parts(&mut tx, plan_id, &second).await?;
-        tx.commit().await?;
+        let deck = load_deck_slots(&pool, &[plan_id]).await?;
+        let slots = deck.get(&plan_id).expect("deck loaded for the plan");
 
-        let loaded = load_plan_parts(&pool, &[plan_id]).await?;
-        let loaded = loaded.get(&plan_id).expect("parts loaded for the plan");
-        assert_eq!(loaded.targets.skills.needed, vec![200399]);
-        assert!(loaded.deck.is_empty(), "the old deck rows are gone");
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].kind.as_deref(), Some("speed"));
+        assert_eq!(slots[0].picks, vec![30010, 30012], "picks keep their order");
+        assert_eq!(slots[1].role, "friend");
         Ok(())
     }
 
     #[sqlx::test(migrations = false)]
-    async fn deleting_a_plan_takes_its_rows(pool: PgPool) -> sqlx::Result<()> {
+    async fn replacing_deck_slots_drops_what_was_there(pool: PgPool) -> sqlx::Result<()> {
         apply_schema(&pool).await?;
-        let plan_id = new_plan(&pool, None).await?;
+        let plan_id = insert_plan(&pool, &sample_parts()).await?;
+
         let mut tx = pool.begin().await?;
-        replace_plan_parts(&mut tx, plan_id, &sample_parts()).await?;
+        replace_deck_slots(&mut tx, plan_id, &[]).await?;
         tx.commit().await?;
+
+        let deck = load_deck_slots(&pool, &[plan_id]).await?;
+        assert!(deck.get(&plan_id).map(Vec::is_empty).unwrap_or(true));
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn deleting_a_plan_takes_its_deck(pool: PgPool) -> sqlx::Result<()> {
+        apply_schema(&pool).await?;
+        let plan_id = insert_plan(&pool, &sample_parts()).await?;
 
         sqlx::query("DELETE FROM career_plans WHERE plan_id = $1")
             .bind(plan_id)
@@ -533,27 +488,6 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(orphans, 0, "the cascade removed the deck rows");
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn the_parent_note_returns_on_the_parent_target(pool: PgPool) -> sqlx::Result<()> {
-        apply_schema(&pool).await?;
-        let plan_id = new_plan(&pool, Some("mile with Teio")).await?;
-        let mut tx = pool.begin().await?;
-        replace_plan_parts(&mut tx, plan_id, &sample_parts()).await?;
-        tx.commit().await?;
-
-        let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
-            "SELECT {CAREER_PLAN_COLUMNS} FROM career_plans WHERE plan_id = $1"
-        ))
-        .bind(plan_id)
-        .fetch_one(&pool)
-        .await?;
-        let mut loaded = load_plan_parts(&pool, &[plan_id]).await?;
-        let response = row.into_response("/career-plans", loaded.remove(&plan_id).unwrap_or_default());
-
-        assert_eq!(response.parents[0].note.as_deref(), Some("mile with Teio"));
         Ok(())
     }
 }
