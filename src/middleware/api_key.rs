@@ -32,6 +32,7 @@ const MAX_LOCAL_TARGET_SETS: usize = 4_096;
 const MAX_LOCAL_TARGETS_PER_KEY: usize = 50_000;
 
 pub const CIRCLES_BULK_DEFAULT_ALLOWED_KEYS_FILE: &str = "/config/circles-bulk/allowed-keys.txt";
+pub const SIMULATOR_DEFAULT_ALLOWED_KEYS_FILE: &str = "/config/simulator/allowed-keys.txt";
 
 type CachedApiKey = (Option<ApiKeyRecord>, Instant);
 
@@ -147,6 +148,14 @@ pub fn circles_bulk_allowed_keys_file() -> PathBuf {
         .ok()
         .filter(|path| !path.trim().is_empty())
         .unwrap_or_else(|| CIRCLES_BULK_DEFAULT_ALLOWED_KEYS_FILE.to_string())
+        .into()
+}
+
+pub fn simulator_allowed_keys_file() -> PathBuf {
+    std::env::var("SIMULATOR_ALLOWED_KEYS_FILE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| SIMULATOR_DEFAULT_ALLOWED_KEYS_FILE.to_string())
         .into()
 }
 

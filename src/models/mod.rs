@@ -1,6 +1,7 @@
 // Re-export all model types from submodules
 pub mod auth;
 mod circles;
+pub mod cm_teams;
 mod common;
 pub mod companion;
 mod inheritance;

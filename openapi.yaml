@@ -26,6 +26,8 @@ tags:
     description: Trainer profile (circle history, fan history, inheritance)
   - name: Shame
     description: Suspicious activity analysis and viewer reports
+  - name: Champions Meeting
+    description: Protected internal Champions Meeting APIs
   - name: System
     description: Health check and version info
 
@@ -36,6 +38,11 @@ components:
       in: header
       name: X-API-Key
       description: API key for server-to-server access and usage tracking.
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Signed-in uma.moe session JWT.
     BrowserProofAuth:
       type: apiKey
       in: header
@@ -1503,6 +1510,108 @@ components:
           format: date-time
           nullable: true
 
+    CmOwner:
+      type: object
+      required: [id, names]
+      properties:
+        id:
+          type: string
+          description: Anonymous snapshot owner key (for example `p42`)
+        names:
+          type: array
+          items:
+            type: string
+
+    CmTeam:
+      type: object
+      required: [id, owner, members, wins, n, ci, memberWins]
+      properties:
+        id:
+          type: string
+          description: 64-hex anonymous SimData team ID
+        owner:
+          $ref: "#/components/schemas/CmOwner"
+        members:
+          type: array
+          description: Full SimData build objects when `include_builds=true`, or lean `{id, card, chara, style}` stubs when `include_builds=false`.
+          items:
+            type: object
+        wins:
+          type: integer
+        n:
+          type: integer
+        ci:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: number
+        memberWins:
+          type: array
+          items:
+            type: integer
+        newToday:
+          type: boolean
+        historical:
+          type: boolean
+        benched:
+          type: boolean
+        benchReason:
+          type: string
+        benchDate:
+          type: string
+        evaluatedSnapshotId:
+          type: string
+
+    CmAccountTeams:
+      type: object
+      required: [viewerId, ownerKey, owner, teamIds, teams]
+      properties:
+        viewerId:
+          type: string
+        ownerKey:
+          type: string
+          nullable: true
+        owner:
+          allOf:
+            - $ref: "#/components/schemas/CmOwner"
+          nullable: true
+        teamIds:
+          type: array
+          items:
+            type: string
+        teams:
+          type: array
+          items:
+            $ref: "#/components/schemas/CmTeam"
+
+    CmTeamsResponse:
+      type: object
+      required: [snapshotId, campaignId, viewerIds, includeBuilds, accounts, teamIds, teams]
+      properties:
+        snapshotId:
+          type: string
+        campaignId:
+          type: string
+        viewerIds:
+          type: array
+          items:
+            type: string
+        includeBuilds:
+          type: boolean
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/CmAccountTeams"
+        teamIds:
+          type: array
+          items:
+            type: string
+        teams:
+          type: array
+          items:
+            $ref: "#/components/schemas/CmTeam"
+
 security:
   - ApiKeyAuth: []
   - BrowserProofAuth: []
@@ -2279,6 +2388,85 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ShameViewerReport"
+
+  # ── Champions Meeting ───────────────────────────────────────
+  /api/v4/cm/teams:
+    get:
+      tags: [Champions Meeting]
+      summary: Look up Champions Meeting teams for a player
+      operationId: getCmPlayerTeams
+      description: |
+        Protected internal API that resolves a trainer `viewer_id` to their anonymous Champions Meeting `ownerKey` and teams in an enabled snapshot.
+        - **Authorized internal/partner API keys** (`X-API-Key`) must supply `viewer_id`.
+        - **Signed-in uma.moe users** must present both a Turnstile-verified `X-Browser-Proof` (or Turnstile token) and a website session JWT (`Authorization: Bearer <jwt>`), and may only view their own verified linked accounts.
+        Responses always return `Cache-Control: private, no-store`.
+      security:
+        - ApiKeyAuth: []
+        - BrowserProofAuth: []
+          BearerAuth: []
+      parameters:
+        - name: snapshot_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Specific enabled snapshot ID (for example `cm23-2026-12-06`). Defaults to the latest enabled snapshot for `campaign_id` or overall.
+        - name: campaign_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Campaign slug (for example `cm23`, alias `cm_id`) used to select its latest enabled snapshot.
+        - name: viewer_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Numeric trainer ID. Required for API-key callers; optional for signed-in users (must match one of their verified linked accounts if provided).
+        - name: include_builds
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: true
+          description: Set `false` for lean member stubs (`{id, card, chara, style}`) instead of full member build objects.
+      responses:
+        "200":
+          description: Matched player-to-team mapping and SimData team entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CmTeamsResponse"
+        "400":
+          description: Missing `viewer_id` (for API-key callers) or invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Missing/invalid website session JWT or invalid/revoked API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Missing Turnstile browser proof (`browser_proof_required`), API key not granted access, or requesting another user's `viewer_id`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Requested enabled CM snapshot or campaign not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: Authentication or Champions Meeting data temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   # ── System ──────────────────────────────────────────────────
   /api/health:

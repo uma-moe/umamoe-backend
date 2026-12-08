@@ -4,6 +4,7 @@ pub mod auth;
 pub mod borrow;
 pub mod carat_planner;
 pub mod circles;
+pub mod cm_teams;
 pub mod companion;
 pub mod connect_completion;
 pub mod docs;

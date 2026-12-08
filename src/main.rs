@@ -602,6 +602,21 @@ async fn main() -> anyhow::Result<()> {
         .layer(cors.clone())
         .with_state(state.clone());
 
+    // Authenticated CM player-to-team lookup: simulator-granted API keys may query any viewer_id;
+    // website users must pass Turnstile and have a signed-in JWT, and only see their own verified
+    // linked accounts. Kept off the internal unprotected listener.
+    let cm_teams_routes = handlers::cm_teams::router(&state)
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::turnstile::api_protection_middleware,
+        ))
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_http())
+                .layer(cors.clone()),
+        )
+        .with_state(state.clone());
+
     // Suggestions forward to a private Discord channel; the webhook URL stays on the server.
     let suggestion_routes = handlers::suggestions::routes()
         .route_layer(axum::middleware::from_fn_with_state(
@@ -632,6 +647,7 @@ async fn main() -> anyhow::Result<()> {
     // Merge public and protected routes
     let app = version_routes
         .merge(simulator_routes)
+        .merge(cm_teams_routes)
         .merge(suggestion_routes)
         .merge(circles_bulk_routes)
         .merge(open_routes)
