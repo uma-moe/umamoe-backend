@@ -12,6 +12,11 @@ use crate::models::race_schedule::RaceScheduleEntry;
 /// A roster older than this is stale even if no companion session has run since.
 pub const STALE_AFTER_HOURS: i64 = 3;
 
+/// How long after a roster write a companion session may still be counted as the same visit.
+/// Uploading touches the session, so a session timestamp minutes after the write is not evidence
+/// that the game has run since the roster was read.
+pub const SESSION_GRACE_MINUTES: i64 = 5;
+
 /// A career plan decoded for resolution. Carries no goal: trainee, scenario, style and name.
 #[derive(Debug, Clone)]
 pub struct CareerPlan {
@@ -170,7 +175,8 @@ pub fn is_stale(
     now: DateTime<Utc>,
 ) -> bool {
     let too_old = now - updated_at > Duration::hours(STALE_AFTER_HOURS);
-    let predates_session = last_session_at.is_some_and(|session| updated_at < session);
+    let predates_session = last_session_at
+        .is_some_and(|session| session > updated_at + Duration::minutes(SESSION_GRACE_MINUTES));
     too_old || predates_session
 }
 
@@ -681,5 +687,13 @@ mod tests {
             None,
             at(10, 0)
         ));
+    }
+
+    #[test]
+    fn a_session_inside_the_upload_grace_does_not_make_a_fresh_roster_stale() {
+        let written = at(10, 0);
+        assert!(!is_stale(written, Some(at(10, 1)), at(10, 2)));
+        assert!(!is_stale(written, Some(at(10, 4)), at(10, 5)));
+        assert!(is_stale(written, Some(at(10, 30)), at(10, 31)));
     }
 }
