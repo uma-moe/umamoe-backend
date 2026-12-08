@@ -107,8 +107,8 @@ jobs:
         run: |
           set -euo pipefail
           git rev-parse HEAD
-          sha384sum migrations/20251117000000_optimize_stats.sql
-          ls -la migrations/20260502000002_restore_circle_live_ranks_tally.sql
+          sha384sum migrations/00000000000000_baseline.sql
+          test -s migrations/00000000000000_baseline.sql
           test ! -e migrations/20260531000001_restore_circle_live_ranks_tally.sql
 
       - name: Build backend image
