@@ -15,8 +15,9 @@ use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{valid_style, valid_visibility, ShareVisibilityRequest};
 use crate::models::race_schedule::{
-    load_schedule_entries, replace_schedule_entries, RaceScheduleEntry, RaceScheduleResponse,
-    RaceScheduleRow, RaceScheduleUpsertRequest, SharedRaceScheduleResponse, RACE_SCHEDULE_COLUMNS,
+    load_schedule_entries, parse_turn, replace_schedule_entries, RaceScheduleEntry,
+    RaceScheduleResponse, RaceScheduleRow, RaceScheduleUpsertRequest,
+    SharedRaceScheduleResponse, RACE_SCHEDULE_COLUMNS,
 };
 
 const SHARE_URL_BASE: &str = "/race-schedules";
@@ -321,6 +322,16 @@ fn validate_entry(raw: &Value, index: usize) -> Result<RaceScheduleEntry, AppErr
             "entries[{index}] needs a positive year and program_id"
         )));
     }
+    let Some(turn) = entry.turn.as_deref() else {
+        return Err(AppError::BadRequest(format!(
+            "entries[{index}] needs a turn, the MM_HH the catalog schedules it at"
+        )));
+    };
+    if parse_turn(turn).is_none() {
+        return Err(AppError::BadRequest(format!(
+            "entries[{index}].turn must be MM_HH, month 01-12 and half 01 or 02"
+        )));
+    }
     for (field, value, cap) in [
         ("turn", &entry.turn, MAX_ENTRY_TURN_CHARS),
         ("name", &entry.name, MAX_ENTRY_NAME_CHARS),
@@ -362,12 +373,29 @@ mod tests {
 
     #[test]
     fn a_complete_schedule_validates_into_typed_entries() {
-        let body = schedule_body(json!([derby(), { "year": 3, "program_id": 100301 }]));
+        let body = schedule_body(json!([
+            derby(),
+            { "year": 3, "program_id": 100301, "turn": "10_02" }
+        ]));
         let (name, entries) = validate_schedule(&body).unwrap();
         assert_eq!(name, "mile g1");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].turn.as_deref(), Some("05_02"));
         assert_eq!(entries[1].grade, None);
+    }
+
+    #[test]
+    fn a_turn_must_be_mm_hh() {
+        for turn in [Value::Null, json!("5"), json!("13_01"), json!("05_3"), json!("05_03")] {
+            let entry = json!({ "year": 2, "program_id": 100201, "turn": turn });
+            assert!(
+                validate_schedule(&schedule_body(json!([entry]))).is_err(),
+                "{turn} was accepted"
+            );
+        }
+
+        let accepted = json!([{ "year": 2, "program_id": 100201, "turn": "12_02" }]);
+        assert!(validate_schedule(&schedule_body(accepted)).is_ok());
     }
 
     #[test]

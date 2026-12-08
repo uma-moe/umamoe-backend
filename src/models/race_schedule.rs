@@ -111,12 +111,25 @@ impl RaceScheduleRow {
     }
 }
 
+/// `MM_HH`, the turn shape the career export and the race catalog both use.
+#[must_use]
+pub fn parse_turn(text: &str) -> Option<(i16, i16)> {
+    let (month, half) = text.trim().split_once('_')?;
+    let month: i16 = month.parse().ok()?;
+    let half: i16 = half.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=2).contains(&half) {
+        return None;
+    }
+    Some((month, half))
+}
+
 #[derive(Debug, Clone, FromRow)]
 struct EntryRow {
     schedule_id: Uuid,
     year: i16,
     program_id: i32,
-    turn: String,
+    month: i16,
+    half: i16,
     name: String,
     grade: String,
 }
@@ -131,8 +144,9 @@ pub async fn load_schedule_entries(
     }
 
     let rows = sqlx::query_as::<_, EntryRow>(
-        "SELECT schedule_id, year, program_id, turn, name, grade FROM race_schedule_entries \
-         WHERE schedule_id = ANY($1) ORDER BY schedule_id, year, turn, program_id",
+        "SELECT schedule_id, year, program_id, month, half, name, grade \
+         FROM race_schedule_entries \
+         WHERE schedule_id = ANY($1) ORDER BY schedule_id, year, month, half, program_id",
     )
     .bind(schedule_ids)
     .fetch_all(db)
@@ -140,16 +154,13 @@ pub async fn load_schedule_entries(
 
     let mut entries: HashMap<Uuid, Vec<RaceScheduleEntry>> = HashMap::new();
     for row in rows {
-        entries
-            .entry(row.schedule_id)
-            .or_default()
-            .push(RaceScheduleEntry {
-                year: i32::from(row.year),
-                program_id: row.program_id,
-                turn: Some(row.turn),
-                name: Some(row.name),
-                grade: Some(row.grade),
-            });
+        entries.entry(row.schedule_id).or_default().push(RaceScheduleEntry {
+            year: i32::from(row.year),
+            program_id: row.program_id,
+            turn: Some(format!("{:02}_{:02}", row.month, row.half)),
+            name: Some(row.name),
+            grade: Some(row.grade),
+        });
     }
     Ok(entries)
 }
@@ -166,14 +177,22 @@ pub async fn replace_schedule_entries(
         .await?;
 
     for entry in entries {
+        let (month, half) = entry.turn.as_deref().and_then(parse_turn).ok_or_else(|| {
+            sqlx::Error::Protocol(format!(
+                "race {} has no MM_HH turn to store",
+                entry.program_id
+            ))
+        })?;
         sqlx::query(
             "INSERT INTO race_schedule_entries \
-             (schedule_id, year, program_id, turn, name, grade) VALUES ($1, $2, $3, $4, $5, $6)",
+             (schedule_id, year, program_id, month, half, name, grade) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(schedule_id)
         .bind(entry.year as i16)
         .bind(entry.program_id)
-        .bind(entry.turn.clone().unwrap_or_default())
+        .bind(month)
+        .bind(half)
         .bind(entry.name.clone().unwrap_or_default())
         .bind(entry.grade.clone().unwrap_or_default())
         .execute(&mut *tx)
@@ -182,7 +201,6 @@ pub async fn replace_schedule_entries(
 
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
