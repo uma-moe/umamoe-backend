@@ -54,6 +54,7 @@ pub fn public_router() -> Router<AppState> {
             "/browser-proof",
             post(crate::middleware::turnstile::exchange_browser_proof),
         )
+        .route("/dev-session", get(dev_session))
         .route("/login/:provider", get(login))
         .route("/callback/:provider", get(callback))
 }
@@ -610,8 +611,46 @@ async fn callback(
 }
 
 /// GET /api/auth/me — return current authenticated user
-async fn get_me(
-    user: AuthenticatedUser,
+#[derive(serde::Serialize)]
+pub struct DevSessionResponse {
+    pub token: String,
+    pub user_id: Uuid,
+}
+
+/// Local development stand-in for the OAuth login: mints a session for a seeded user so a local
+/// frontend can exercise authenticated paths without a provider callback. Answers 404 unless
+/// DEBUG_MODE is on, so a production deployment never exposes it.
+async fn dev_session(
+    State(state): State<AppState>,
+) -> Result<Json<DevSessionResponse>, AppError> {
+    if std::env::var("DEBUG_MODE").unwrap_or_default() != "true" {
+        return Err(AppError::NotFound("Not found".into()));
+    }
+
+    let user_id = std::env::var("DEV_AUTH_USER_ID")
+        .ok()
+        .and_then(|value| Uuid::parse_str(value.trim()).ok())
+        .unwrap_or_else(|| {
+            Uuid::parse_str("00000000-0000-4000-8000-000000000001")
+                .expect("the seeded development user id is valid")
+        });
+
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(&state.db)
+        .await?;
+    if !exists {
+        return Err(AppError::NotFound(
+            "DEV_AUTH_USER_ID is not a user in this database".into(),
+        ));
+    }
+
+    let token = crate::auth::create_token(user_id)
+        .map_err(|err| AppError::DatabaseError(format!("could not mint a dev session: {err}")))?;
+    Ok(Json(DevSessionResponse { token, user_id }))
+}
+
+async fn get_me(    user: AuthenticatedUser,
     State(state): State<AppState>,
 ) -> Result<Json<UserResponse>, AppError> {
     let row = sqlx::query_as::<_, crate::models::auth::User>("SELECT * FROM users WHERE id = $1")
