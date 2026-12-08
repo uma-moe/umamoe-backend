@@ -125,18 +125,6 @@ pub fn decode_targets(value: &Value) -> CareerPlanTargets {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
 
-pub fn decode_deck(value: &Value) -> Vec<CareerPlanDeckSlot> {
-    serde_json::from_value(value.clone()).unwrap_or_default()
-}
-
-pub fn decode_parents(value: &Value) -> Vec<CareerPlanParents> {
-    serde_json::from_value(value.clone()).unwrap_or_default()
-}
-
-pub fn decode_schedule_entries(value: &Value) -> Vec<RaceScheduleEntry> {
-    serde_json::from_value(value.clone()).unwrap_or_default()
-}
-
 /// Picks the plan that answers a recommendation, in the contract's order: the player's plan
 /// with the requested name, then the player's `default`, then the player's most recently
 /// updated plan, then the community plan, then none.
@@ -371,11 +359,11 @@ mod tests {
             scenario_id: 4,
             style: style.to_owned(),
             targets: CareerPlanTargets {
-                speed: 1200,
-                stamina: 700,
-                power: 900,
-                guts: 500,
-                wiz: 1100,
+                min_speed: 1200,
+                min_stamina: 700,
+                min_power: 900,
+                min_guts: 500,
+                min_wiz: 1100,
                 skills: CareerPlanSkills {
                     needed: vec![200_331],
                     ..CareerPlanSkills::default()
@@ -443,14 +431,11 @@ mod tests {
             card_id: 100_602,
             scenario_id: 4,
             style: "senko".to_owned(),
-            speed: 0,
-            stamina: 0,
-            power: 0,
-            guts: 0,
-            wiz: 0,
-            skills_needed: Vec::new(),
-            skills_nice: Vec::new(),
-            skills_avoid: Vec::new(),
+            min_speed: 0,
+            min_stamina: 0,
+            min_power: 0,
+            min_guts: 0,
+            min_wiz: 0,
             parent_blue: Vec::new(),
             parent_pink: Vec::new(),
             parent_white: Vec::new(),
@@ -562,40 +547,6 @@ mod tests {
         assert_eq!(recommendation.schedule, Some(schedule));
         assert_eq!(recommendation.inventory_state, InventoryState::Login);
         assert!(recommendation.stale);
-    }
-
-    #[test]
-    fn stored_json_decodes_into_plan_parts_and_survives_junk() {
-        let targets = decode_targets(&serde_json::json!({
-            "speed": 1200, "stamina": 700, "power": 900, "guts": 500, "wiz": 1100,
-            "skills": { "needed": [1], "avoid": [2] }
-        }));
-        assert_eq!(targets.speed, 1200);
-        assert_eq!(targets.skills.needed, vec![1]);
-        assert!(targets.skills.nice.is_empty());
-        assert_eq!(targets.skills.avoid, vec![2]);
-
-        assert_eq!(
-            decode_targets(&serde_json::json!("junk")),
-            CareerPlanTargets::default()
-        );
-        assert!(
-            decode_deck(&serde_json::json!([{ "role": "train", "picks": [1, 2] }]))[0]
-                .picks
-                .eq(&vec![1, 2])
-        );
-        assert!(decode_deck(&serde_json::json!({})).is_empty());
-        assert_eq!(
-            decode_parents(&serde_json::json!([{ "blue": [1] }]))[0].blue,
-            vec![1]
-        );
-        assert!(decode_parents(&serde_json::json!(3)).is_empty());
-        assert_eq!(
-            decode_schedule_entries(&serde_json::json!([{ "year": 1, "program_id": 9 }]))[0]
-                .program_id,
-            9
-        );
-        assert!(decode_schedule_entries(&serde_json::json!("junk")).is_empty());
     }
 
     #[test]

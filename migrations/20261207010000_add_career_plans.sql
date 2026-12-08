@@ -10,14 +10,11 @@ CREATE TABLE IF NOT EXISTS career_plans (
     card_id INT NOT NULL,
     scenario_id INT NOT NULL,
     style VARCHAR(16) NOT NULL,
-    speed INT NOT NULL DEFAULT 0,
-    stamina INT NOT NULL DEFAULT 0,
-    power INT NOT NULL DEFAULT 0,
-    guts INT NOT NULL DEFAULT 0,
-    wiz INT NOT NULL DEFAULT 0,
-    skills_needed INT[] NOT NULL DEFAULT '{}',
-    skills_nice INT[] NOT NULL DEFAULT '{}',
-    skills_avoid INT[] NOT NULL DEFAULT '{}',
+    min_speed INT NOT NULL DEFAULT 0,
+    min_stamina INT NOT NULL DEFAULT 0,
+    min_power INT NOT NULL DEFAULT 0,
+    min_guts INT NOT NULL DEFAULT 0,
+    min_wiz INT NOT NULL DEFAULT 0,
     parent_blue INT[] NOT NULL DEFAULT '{}',
     parent_pink INT[] NOT NULL DEFAULT '{}',
     parent_white INT[] NOT NULL DEFAULT '{}',
@@ -43,8 +40,17 @@ CREATE INDEX IF NOT EXISTS idx_career_plans_share
 CREATE INDEX IF NOT EXISTS idx_career_plans_parent_pink
     ON career_plans USING GIN (parent_pink);
 
-CREATE INDEX IF NOT EXISTS idx_career_plans_skills_needed
-    ON career_plans USING GIN (skills_needed);
+-- A plan's wanted skills, in the three buckets the editor and the SP price use. Its own table
+-- because skills are read across plans and a plan may name none at all.
+CREATE TABLE IF NOT EXISTS career_plan_skills (
+    plan_id UUID NOT NULL REFERENCES career_plans (plan_id) ON DELETE CASCADE,
+    bucket TEXT NOT NULL CHECK (bucket IN ('needed', 'nice', 'avoid')),
+    skill_id INT NOT NULL,
+    PRIMARY KEY (plan_id, bucket, skill_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_career_plan_skills_skill
+    ON career_plan_skills (skill_id);
 
 -- One row per deck slot. The picks are the game's support card ids, the first being the slot's
 -- own pick; the rest are substitutes, so the column is an array and not a sixth table.

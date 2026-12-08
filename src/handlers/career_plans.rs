@@ -12,9 +12,10 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{
-    load_deck_slots, replace_deck_slots, valid_style, valid_visibility, CareerPlanParts,
-    CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest, ShareVisibilityRequest,
-    SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS, SKILL_BUCKETS,
+    load_deck_slots, load_plan_skills, replace_deck_slots, replace_plan_skills, valid_style,
+    valid_visibility, CareerPlanParts, CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest,
+    ShareVisibilityRequest, SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS,
+    SKILL_BUCKETS,
 };
 
 const SHARE_URL_BASE: &str = "/career-plans";
@@ -72,12 +73,14 @@ async fn list_plans(
 
     let ids: Vec<Uuid> = rows.iter().map(|row| row.plan_id).collect();
     let mut deck = load_deck_slots(&state.db, &ids).await?;
+    let mut skills = load_plan_skills(&state.db, &ids).await?;
 
     Ok(Json(
         rows.into_iter()
             .map(|row| {
                 let slots = deck.remove(&row.plan_id).unwrap_or_default();
-                row.into_response(SHARE_URL_BASE, slots)
+                let wanted = skills.remove(&row.plan_id).unwrap_or_default();
+                row.into_response(SHARE_URL_BASE, wanted, slots)
             })
             .collect(),
     ))
@@ -100,22 +103,18 @@ async fn upsert_plan(
         r#"
         INSERT INTO career_plans (
             account_id, user_id_owner, name, card_id, scenario_id, style,
-            speed, stamina, power, guts, wiz,
-            skills_needed, skills_nice, skills_avoid,
+            min_speed, min_stamina, min_power, min_guts, min_wiz,
             parent_blue, parent_pink, parent_white, parent_note, note
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-            $12, $13, $14, $15, $16, $17, $18, $19
+            $12, $13, $14, $15, $16
         )
         ON CONFLICT (account_id, card_id, scenario_id, style, name) DO UPDATE SET
-            speed = EXCLUDED.speed,
-            stamina = EXCLUDED.stamina,
-            power = EXCLUDED.power,
-            guts = EXCLUDED.guts,
-            wiz = EXCLUDED.wiz,
-            skills_needed = EXCLUDED.skills_needed,
-            skills_nice = EXCLUDED.skills_nice,
-            skills_avoid = EXCLUDED.skills_avoid,
+            min_speed = EXCLUDED.min_speed,
+            min_stamina = EXCLUDED.min_stamina,
+            min_power = EXCLUDED.min_power,
+            min_guts = EXCLUDED.min_guts,
+            min_wiz = EXCLUDED.min_wiz,
             parent_blue = EXCLUDED.parent_blue,
             parent_pink = EXCLUDED.parent_pink,
             parent_white = EXCLUDED.parent_white,
@@ -131,14 +130,11 @@ async fn upsert_plan(
     .bind(body.card_id)
     .bind(body.scenario_id)
     .bind(&body.style)
-    .bind(parts.targets.speed)
-    .bind(parts.targets.stamina)
-    .bind(parts.targets.power)
-    .bind(parts.targets.guts)
-    .bind(parts.targets.wiz)
-    .bind(&parts.targets.skills.needed)
-    .bind(&parts.targets.skills.nice)
-    .bind(&parts.targets.skills.avoid)
+    .bind(parts.targets.min_speed)
+    .bind(parts.targets.min_stamina)
+    .bind(parts.targets.min_power)
+    .bind(parts.targets.min_guts)
+    .bind(parts.targets.min_wiz)
     .bind(&parent.blue)
     .bind(&parent.pink)
     .bind(&parent.white)
@@ -147,10 +143,15 @@ async fn upsert_plan(
     .fetch_one(&mut *tx)
     .await?;
 
+    replace_plan_skills(&mut tx, row.plan_id, &parts.targets.skills).await?;
     replace_deck_slots(&mut tx, row.plan_id, &parts.deck).await?;
     tx.commit().await?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE, parts.deck)))
+    Ok(Json(row.into_response(
+        SHARE_URL_BASE,
+        parts.targets.skills,
+        parts.deck,
+    )))
 }
 
 async fn delete_plan(
@@ -217,8 +218,12 @@ async fn update_share(
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
+    let skills = load_plan_skills(&state.db, &[row.plan_id])
+        .await?
+        .remove(&row.plan_id)
+        .unwrap_or_default();
 
-    Ok(Json(row.into_response(SHARE_URL_BASE, deck)))
+    Ok(Json(row.into_response(SHARE_URL_BASE, skills, deck)))
 }
 
 async fn get_shared_plan(
@@ -254,9 +259,13 @@ async fn get_shared_plan(
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
+    let skills = load_plan_skills(&state.db, &[row.plan_id])
+        .await?
+        .remove(&row.plan_id)
+        .unwrap_or_default();
 
     Ok(Json(SharedCareerPlanResponse {
-        plan: row.into_response(SHARE_URL_BASE, deck),
+        plan: row.into_response(SHARE_URL_BASE, skills, deck),
         trainer_name,
         mine,
     }))
@@ -279,7 +288,7 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
         .targets
         .as_object()
         .ok_or_else(|| AppError::BadRequest("targets must be an object".into()))?;
-    for key in ["speed", "stamina", "power", "guts", "wiz"] {
+    for key in ["min_speed", "min_stamina", "min_power", "min_guts", "min_wiz"] {
         let value = targets.get(key).and_then(serde_json::Value::as_i64);
         let Some(value) = value else {
             return Err(AppError::BadRequest(format!(
@@ -418,7 +427,8 @@ mod tests {
             scenario_id: 4,
             style: "senko".to_owned(),
             targets: json!({
-                "speed": 1200, "stamina": 700, "power": 900, "guts": 500, "wiz": 1100,
+                "min_speed": 1200, "min_stamina": 700, "min_power": 900,
+                "min_guts": 500, "min_wiz": 1100,
                 "skills": { "needed": [200331], "nice": [], "avoid": [] }
             }),
             deck: json!([{ "role": "train", "kind": "speed", "picks": [30135] }]),
@@ -463,7 +473,7 @@ mod tests {
     fn a_target_above_the_cap_is_refused() {
         let mut body = plan_body();
         body.targets = json!({
-            "speed": 4000, "stamina": 700, "power": 900, "guts": 500, "wiz": 1100
+            "min_speed": 4000, "min_stamina": 700, "min_power": 900, "min_guts": 500, "min_wiz": 1100
         });
         assert!(validate_plan(&body).is_err());
     }
@@ -471,7 +481,10 @@ mod tests {
     #[test]
     fn a_missing_stat_is_refused() {
         let mut body = plan_body();
-        body.targets = json!({ "speed": 1200, "stamina": 700, "power": 900, "guts": 500 });
+        body.targets = json!({
+            "min_speed": 1200, "min_stamina": 700, "min_power": 900,
+            "min_wiz": 1100
+        });
         assert!(validate_plan(&body).is_err());
     }
 
