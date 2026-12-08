@@ -38,7 +38,7 @@ use crate::{
         LohAccountResponse, LohBorderPoint, LohCharaStatEntry, LohRankingEntry, LohResultEntry,
         PublicReplayShareResponse, PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
         RecordAutomationAttestationRequest, RegionQuery, ReplayListQuery, ReplayShareResponse,
-        RunListQuery, RunShareResponse, SupportRosterEntry, TrainerCharacterEntry,
+        RunListQuery, RunShareResponse, SupportRosterEntry, TrainerTraineeEntry,
         TrainerEventRecord, TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary,
         TtCutoffRow, TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse,
         TtVolumeTermSummary, UpdateCompanionSyncPrefsRequest, UpdateReplayShareRequest,
@@ -82,7 +82,7 @@ pub fn protected_router() -> Router<AppState> {
             get(get_sync_prefs).put(update_sync_prefs),
         )
         .route("/roster/:account_id", get(get_support_roster))
-        .route("/characters/:account_id", get(get_characters))
+        .route("/trainees/:account_id", get(get_trainees))
         .route("/gacha/:account_id", get(get_gacha_pulls))
         .route("/analytics/:account_id", get(get_analytics))
         .route("/runs/:account_id", get(list_runs))
@@ -873,7 +873,7 @@ async fn update_sync_prefs(
         INSERT INTO companion_sync_prefs (
             account_id, sync_support_roster, sync_cm_results, sync_achievements,
             sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-            sync_loh_results, sync_events, sync_characters, allow_anon_aggregates, updated_at
+            sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
         ON CONFLICT (account_id) DO UPDATE SET
             sync_support_roster = EXCLUDED.sync_support_roster,
@@ -885,12 +885,12 @@ async fn update_sync_prefs(
             sync_profile_live = EXCLUDED.sync_profile_live,
             sync_loh_results = EXCLUDED.sync_loh_results,
             sync_events = EXCLUDED.sync_events,
-            sync_characters = EXCLUDED.sync_characters,
+            sync_trainees = EXCLUDED.sync_trainees,
             allow_anon_aggregates = EXCLUDED.allow_anon_aggregates,
             updated_at = NOW()
         RETURNING account_id, sync_support_roster, sync_cm_results, sync_achievements,
                   sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-                  sync_loh_results, sync_events, sync_characters, allow_anon_aggregates, updated_at
+                  sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         "#,
     )
     .bind(&account_id)
@@ -903,7 +903,7 @@ async fn update_sync_prefs(
     .bind(body.sync_profile_live)
     .bind(body.sync_loh_results)
     .bind(body.sync_events)
-    .bind(body.sync_characters)
+    .bind(body.sync_trainees)
     .bind(body.allow_anon_aggregates)
     .fetch_one(&state.db)
     .await?;
@@ -933,14 +933,14 @@ async fn get_support_roster(
     Ok(Json(rows))
 }
 
-async fn get_characters(
+async fn get_trainees(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: AuthenticatedUser,
-) -> Result<Json<Vec<TrainerCharacterEntry>>, AppError> {
+) -> Result<Json<Vec<TrainerTraineeEntry>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    let rows = sqlx::query_as::<_, TrainerCharacterEntry>(
+    let rows = sqlx::query_as::<_, TrainerTraineeEntry>(
         r#"
         SELECT account_id, card_id, talent_level, updated_at
         FROM trainer_trainees
@@ -1640,7 +1640,7 @@ async fn export_companion_data(
     .fetch_all(&state.db)
     .await?;
 
-    let characters = sqlx::query_as::<_, TrainerCharacterEntry>(
+    let trainees = sqlx::query_as::<_, TrainerTraineeEntry>(
         "SELECT account_id, card_id, talent_level, updated_at FROM trainer_trainees WHERE account_id = $1 ORDER BY card_id",
     )
     .bind(&account_id)
@@ -1803,7 +1803,7 @@ async fn export_companion_data(
         exported_at: Utc::now(),
         prefs,
         support_roster,
-        characters,
+        trainees,
         cm_results,
         achievements,
         gacha_pulls,
@@ -1999,7 +1999,7 @@ async fn fetch_sync_prefs_or_default(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, sync_characters, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,

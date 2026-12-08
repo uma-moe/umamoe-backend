@@ -1,7 +1,7 @@
 -- Owned trainees (character cards) uploaded by umamoe-companion from game memory.
 
 ALTER TABLE companion_sync_prefs
-    ADD COLUMN IF NOT EXISTS sync_characters BOOLEAN NOT NULL DEFAULT TRUE;
+    ADD COLUMN IF NOT EXISTS sync_trainees BOOLEAN NOT NULL DEFAULT TRUE;
 
 CREATE TABLE IF NOT EXISTS trainer_trainees (
     account_id VARCHAR(255) NOT NULL,

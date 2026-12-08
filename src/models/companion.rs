@@ -16,7 +16,7 @@ pub struct CompanionSyncPrefs {
     pub sync_loh_results: bool,
     pub sync_events: bool,
     #[serde(default = "default_true")]
-    pub sync_characters: bool,
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -34,7 +34,7 @@ impl CompanionSyncPrefs {
             sync_profile_live: true,
             sync_loh_results: true,
             sync_events: true,
-            sync_characters: true,
+            sync_trainees: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         }
@@ -59,7 +59,7 @@ pub struct UpdateCompanionSyncPrefsRequest {
     #[serde(default = "default_true")]
     pub sync_events: bool,
     #[serde(default = "default_true")]
-    pub sync_characters: bool,
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
 }
 
@@ -74,7 +74,7 @@ pub struct SupportRosterEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct TrainerCharacterEntry {
+pub struct TrainerTraineeEntry {
     pub account_id: String,
     pub card_id: i32,
     pub talent_level: i16,
@@ -388,7 +388,7 @@ pub struct CompanionExportBundle {
     pub exported_at: DateTime<Utc>,
     pub prefs: CompanionSyncPrefs,
     pub support_roster: Vec<SupportRosterEntry>,
-    pub characters: Vec<TrainerCharacterEntry>,
+    pub trainees: Vec<TrainerTraineeEntry>,
     pub cm_results: Vec<CmResultEntry>,
     pub achievements: Vec<AchievementEntry>,
     pub gacha_pulls: Vec<GachaPullEntry>,
