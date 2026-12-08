@@ -148,7 +148,7 @@ async fn load_inventory(db: &sqlx::PgPool, account_id: &str) -> Result<Inventory
     .fetch_all(db)
     .await?;
     let characters: Vec<i32> = sqlx::query_scalar(
-        "SELECT card_id FROM trainer_characters WHERE account_id = $1 ORDER BY card_id",
+        "SELECT card_id FROM trainer_trainees WHERE account_id = $1 ORDER BY card_id",
     )
     .bind(account_id)
     .fetch_all(db)

@@ -943,7 +943,7 @@ async fn get_characters(
     let rows = sqlx::query_as::<_, TrainerCharacterEntry>(
         r#"
         SELECT account_id, card_id, talent_level, updated_at
-        FROM trainer_characters
+        FROM trainer_trainees
         WHERE account_id = $1
         ORDER BY card_id ASC
         "#,
@@ -1641,7 +1641,7 @@ async fn export_companion_data(
     .await?;
 
     let characters = sqlx::query_as::<_, TrainerCharacterEntry>(
-        "SELECT account_id, card_id, talent_level, updated_at FROM trainer_characters WHERE account_id = $1 ORDER BY card_id",
+        "SELECT account_id, card_id, talent_level, updated_at FROM trainer_trainees WHERE account_id = $1 ORDER BY card_id",
     )
     .bind(&account_id)
     .fetch_all(&state.db)
@@ -1852,7 +1852,7 @@ async fn delete_companion_data(
     for sql in [
         "DELETE FROM companion_sync_prefs WHERE account_id = $1",
         "DELETE FROM trainer_support_roster WHERE account_id = $1",
-        "DELETE FROM trainer_characters WHERE account_id = $1",
+        "DELETE FROM trainer_trainees WHERE account_id = $1",
         "DELETE FROM trainer_cm_results WHERE account_id = $1",
         "DELETE FROM trainer_cm_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_achievements WHERE account_id = $1",
