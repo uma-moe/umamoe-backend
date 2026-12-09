@@ -122,7 +122,12 @@ async fn upsert_schedule(
     replace_schedule_entries(&mut tx, row.schedule_id, &entries).await?;
     tx.commit().await?;
 
-    Ok(Json(row.into_response(SHARE_URL_BASE, entries)))
+    let stored = load_schedule_entries(&state.db, &[row.schedule_id])
+        .await?
+        .remove(&row.schedule_id)
+        .unwrap_or_default();
+
+    Ok(Json(row.into_response(SHARE_URL_BASE, stored)))
 }
 
 async fn delete_schedule(

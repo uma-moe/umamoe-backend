@@ -332,7 +332,7 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
         .ok_or_else(|| AppError::BadRequest("parents must be an array".into()))?;
     if parents.len() > MAX_PARENT_TARGETS {
         return Err(AppError::BadRequest(format!(
-            "parents holds at most {MAX_PARENT_TARGETS} targets"
+            "parents holds at most {MAX_PARENT_TARGETS} target"
         )));
     }
     for (index, parent) in parents.iter().enumerate() {
