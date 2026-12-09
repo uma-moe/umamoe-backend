@@ -155,15 +155,18 @@ pub struct CareerPlanParts {
 }
 
 impl CareerPlanParts {
-    /// Reads the request body's validated JSON into the typed parts.
+    /// Reads the request body's validated JSON into the typed parts. A missing (null) `deck` or
+    /// `parents` reads as an empty list.
     pub fn from_request(
         targets: &Value,
         deck: &Value,
         parents: &Value,
     ) -> Result<Self, serde_json::Error> {
         let targets: CareerPlanTargets = serde_json::from_value(targets.clone())?;
-        let deck: Vec<CareerPlanDeckSlot> = serde_json::from_value(deck.clone())?;
-        let parents: Vec<CareerPlanParents> = serde_json::from_value(parents.clone())?;
+        let deck = serde_json::from_value::<Option<Vec<CareerPlanDeckSlot>>>(deck.clone())?
+            .unwrap_or_default();
+        let parents = serde_json::from_value::<Option<Vec<CareerPlanParents>>>(parents.clone())?
+            .unwrap_or_default();
         Ok(Self {
             targets,
             deck,
@@ -268,12 +271,15 @@ pub async fn load_deck_slots(
     .await?;
 
     for row in rows {
-        deck.entry(row.plan_id).or_default().push(CareerPlanDeckSlot {
-            role: row.role,
-            kind: Some(row.kind),
-            picks: row.support_card_ids,
-            why: row.why,
-        });
+        deck.entry(row.plan_id)
+            .or_default()
+            .push(CareerPlanDeckSlot {
+                role: row.role,
+                // The column stores a missing kind as '', so it reads back as None, as it was sent.
+                kind: Some(row.kind).filter(|kind| !kind.is_empty()),
+                picks: row.support_card_ids,
+                why: row.why,
+            });
     }
     Ok(deck)
 }
@@ -390,7 +396,6 @@ pub fn valid_style(value: &str) -> bool {
     matches!(value, "nige" | "senko" | "sashi" | "oikomi")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,12 +405,16 @@ mod tests {
     /// creates, so a test database applies only the migrations these tables come from, read from
     /// the migration files themselves.
     async fn apply_schema(pool: &PgPool) -> sqlx::Result<()> {
-        sqlx::raw_sql(include_str!("../../migrations/20261207010000_add_career_plans.sql"))
-            .execute(pool)
-            .await?;
-        sqlx::raw_sql(include_str!("../../migrations/20261207020000_add_race_schedules.sql"))
-            .execute(pool)
-            .await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261207010000_add_career_plans.sql"
+        ))
+        .execute(pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261207020000_add_race_schedules.sql"
+        ))
+        .execute(pool)
+        .await?;
         Ok(())
     }
 

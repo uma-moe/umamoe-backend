@@ -252,7 +252,10 @@ pub fn resolve(
     missing.sort_unstable();
     missing.dedup();
 
-    if plan.deck.iter().any(|slot| slot.role == "friend")
+    if plan
+        .deck
+        .iter()
+        .any(|slot| slot.role == "friend" && !slot.picks.is_empty())
         && !owned.is_empty()
         && friend_candidates.is_empty()
     {

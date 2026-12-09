@@ -112,6 +112,20 @@ pub(crate) async fn delete_user_in(
             .await?;
     }
 
+    // Career plans and race schedules have no foreign key to users, and shared ones stay
+    // readable by link, so remove them by game account and by author. Their skill, deck and
+    // entry rows cascade.
+    for sql in [
+        "DELETE FROM career_plans WHERE account_id = ANY($1) OR user_id_owner = $2",
+        "DELETE FROM race_schedules WHERE account_id = ANY($1) OR user_id_owner = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(&solely_owned_account_ids)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
     // An abuse record keeps its IP until it expires, but no longer points at the account.
     sqlx::query("UPDATE shadowed_ips SET source_user_id = NULL WHERE source_user_id = $1")
         .bind(user_id)

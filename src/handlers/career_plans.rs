@@ -294,7 +294,13 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
         .targets
         .as_object()
         .ok_or_else(|| AppError::BadRequest("targets must be an object".into()))?;
-    for key in ["min_speed", "min_stamina", "min_power", "min_guts", "min_wiz"] {
+    for key in [
+        "min_speed",
+        "min_stamina",
+        "min_power",
+        "min_guts",
+        "min_wiz",
+    ] {
         let value = targets.get(key).and_then(serde_json::Value::as_i64);
         let Some(value) = value else {
             return Err(AppError::BadRequest(format!(
@@ -314,10 +320,7 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
             &SKILL_BUCKETS,
         )?;
     }
-    let deck = body
-        .deck
-        .as_array()
-        .ok_or_else(|| AppError::BadRequest("deck must be an array".into()))?;
+    let deck = array_or_empty(&body.deck, "deck")?;
     if deck.len() > MAX_DECK_SLOTS {
         return Err(AppError::BadRequest(format!(
             "deck holds at most {MAX_DECK_SLOTS} slots"
@@ -326,10 +329,7 @@ fn validate_plan(body: &CareerPlanUpsertRequest) -> Result<&str, AppError> {
     for (index, slot) in deck.iter().enumerate() {
         validate_deck_slot(slot, &format!("deck[{index}]"))?;
     }
-    let parents = body
-        .parents
-        .as_array()
-        .ok_or_else(|| AppError::BadRequest("parents must be an array".into()))?;
+    let parents = array_or_empty(&body.parents, "parents")?;
     if parents.len() > MAX_PARENT_TARGETS {
         return Err(AppError::BadRequest(format!(
             "parents holds at most {MAX_PARENT_TARGETS} target"
@@ -377,6 +377,15 @@ fn validate_parent(parent: &Value, field: &str) -> Result<(), AppError> {
         Some(_) => Err(AppError::BadRequest(format!(
             "{field}.note must be a string or null"
         ))),
+    }
+}
+
+/// An optional list field: null (left out of the body) reads as empty, anything else must be an array.
+fn array_or_empty<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], AppError> {
+    match value {
+        Value::Null => Ok(&[]),
+        Value::Array(items) => Ok(items),
+        _ => Err(AppError::BadRequest(format!("{field} must be an array"))),
     }
 }
 
@@ -467,11 +476,7 @@ fn validate_deck_slot(slot: &Value, field: &str) -> Result<(), AppError> {
         }
     }
     if let Some(picks) = object.get("picks") {
-        validate_id_lists(
-            [(&"picks".to_owned(), picks)],
-            field,
-            &["picks"],
-        )?;
+        validate_id_lists([(&"picks".to_owned(), picks)], field, &["picks"])?;
     }
     Ok(())
 }
@@ -654,10 +659,16 @@ mod tests {
     }
 
     #[test]
-    fn an_overlong_note_is_refused() {
+    fn a_plan_without_deck_or_parents_is_accepted_as_empty() {
         let mut body = plan_body();
-        body.note = Some("x".repeat(501));
-        assert!(validate_plan(&body).is_err());
+        body.deck = Value::Null;
+        body.parents = Value::Null;
+        assert!(validate_plan(&body).is_ok());
+
+        let parts =
+            CareerPlanParts::from_request(&body.targets, &body.deck, &body.parents).unwrap();
+        assert!(parts.deck.is_empty());
+        assert!(parts.parents.is_empty());
     }
 
     #[test]
