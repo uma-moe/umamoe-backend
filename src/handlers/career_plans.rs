@@ -12,21 +12,22 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{
-    load_deck_slots, load_plan_skills, replace_deck_slots, replace_plan_skills, valid_style,
-    valid_visibility, CareerPlanParts, CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest,
-    ShareVisibilityRequest, SharedCareerPlanResponse, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS,
+    load_deck_slots, replace_deck_slots, valid_style, valid_visibility, CareerPlanParts,
+    CareerPlanResponse, CareerPlanRow, CareerPlanUpsertRequest, ShareVisibilityRequest,
+    SharedCareerPlanResponse, SlotKind, SlotRole, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS,
     SKILL_BUCKETS,
 };
 
 const SHARE_URL_BASE: &str = "/career-plans";
-const MAX_DECK_SLOTS: usize = 12;
+/// A career deck is six cards: five of the player's own plus one borrowed friend card.
+const MAX_DECK_SLOTS: usize = 6;
+/// Cap on stored plans per game account, so one account cannot grow the table without bound.
+const MAX_PLANS_PER_ACCOUNT: i64 = 200;
 const MAX_TARGET_STAT: i64 = 2000;
 /// Cap on a plan or schedule name, in characters.
 pub(crate) const MAX_NAME_CHARS: usize = 64;
 /// Cap on free text: a plan note, a parent note, a slot explanation.
 pub(crate) const MAX_NOTE_CHARS: usize = 500;
-const MAX_SLOT_ROLE_CHARS: usize = 32;
-const MAX_SLOT_KIND_CHARS: usize = 32;
 const MAX_SLOT_WHY_CHARS: usize = 200;
 /// Cap on each skill bucket and each parent factor array.
 const MAX_IDS_PER_LIST: usize = 100;
@@ -79,14 +80,12 @@ async fn list_plans(
 
     let ids: Vec<Uuid> = rows.iter().map(|row| row.plan_id).collect();
     let mut deck = load_deck_slots(&state.db, &ids).await?;
-    let mut skills = load_plan_skills(&state.db, &ids).await?;
 
     Ok(Json(
         rows.into_iter()
             .map(|row| {
                 let slots = deck.remove(&row.plan_id).unwrap_or_default();
-                let wanted = skills.remove(&row.plan_id).unwrap_or_default();
-                row.into_response(SHARE_URL_BASE, wanted, slots)
+                row.into_response(SHARE_URL_BASE, slots)
             })
             .collect(),
     ))
@@ -110,10 +109,11 @@ async fn upsert_plan(
         INSERT INTO career_plans (
             account_id, user_id_owner, name, card_id, scenario_id, style,
             min_speed, min_stamina, min_power, min_guts, min_wiz,
+            skills_needed, skills_nice, skills_avoid,
             parent_blue, parent_pink, parent_white, parent_note, note
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-            $12, $13, $14, $15, $16
+            $12, $13, $14, $15, $16, $17, $18, $19
         )
         ON CONFLICT (account_id, card_id, scenario_id, style, name) DO UPDATE SET
             min_speed = EXCLUDED.min_speed,
@@ -121,6 +121,9 @@ async fn upsert_plan(
             min_power = EXCLUDED.min_power,
             min_guts = EXCLUDED.min_guts,
             min_wiz = EXCLUDED.min_wiz,
+            skills_needed = EXCLUDED.skills_needed,
+            skills_nice = EXCLUDED.skills_nice,
+            skills_avoid = EXCLUDED.skills_avoid,
             parent_blue = EXCLUDED.parent_blue,
             parent_pink = EXCLUDED.parent_pink,
             parent_white = EXCLUDED.parent_white,
@@ -141,6 +144,9 @@ async fn upsert_plan(
     .bind(parts.targets.min_power)
     .bind(parts.targets.min_guts)
     .bind(parts.targets.min_wiz)
+    .bind(&parts.targets.skills.needed)
+    .bind(&parts.targets.skills.nice)
+    .bind(&parts.targets.skills.avoid)
     .bind(&parent.blue)
     .bind(&parent.pink)
     .bind(&parent.white)
@@ -149,15 +155,22 @@ async fn upsert_plan(
     .fetch_one(&mut *tx)
     .await?;
 
-    replace_plan_skills(&mut tx, row.plan_id, &parts.targets.skills).await?;
+    // Counted after the write so an update to an existing plan never trips the cap. Returning
+    // early drops the transaction, which rolls the insert back.
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM career_plans WHERE account_id = $1")
+        .bind(&account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if stored > MAX_PLANS_PER_ACCOUNT {
+        return Err(AppError::BadRequest(format!(
+            "an account holds at most {MAX_PLANS_PER_ACCOUNT} plans"
+        )));
+    }
+
     replace_deck_slots(&mut tx, row.plan_id, &parts.deck).await?;
     tx.commit().await?;
 
-    Ok(Json(row.into_response(
-        SHARE_URL_BASE,
-        parts.targets.skills,
-        parts.deck,
-    )))
+    Ok(Json(row.into_response(SHARE_URL_BASE, parts.deck)))
 }
 
 async fn delete_plan(
@@ -224,12 +237,8 @@ async fn update_share(
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
-    let skills = load_plan_skills(&state.db, &[row.plan_id])
-        .await?
-        .remove(&row.plan_id)
-        .unwrap_or_default();
 
-    Ok(Json(row.into_response(SHARE_URL_BASE, skills, deck)))
+    Ok(Json(row.into_response(SHARE_URL_BASE, deck)))
 }
 
 async fn get_shared_plan(
@@ -265,13 +274,9 @@ async fn get_shared_plan(
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
-    let skills = load_plan_skills(&state.db, &[row.plan_id])
-        .await?
-        .remove(&row.plan_id)
-        .unwrap_or_default();
 
     Ok(Json(SharedCareerPlanResponse {
-        plan: row.into_response(SHARE_URL_BASE, skills, deck),
+        plan: row.into_response(SHARE_URL_BASE, deck),
         trainer_name,
         mine,
     }))
@@ -445,20 +450,21 @@ fn validate_id_lists<'a>(
 /// Deck slots: role, kind and the picked support card ids, all bounded.
 fn validate_deck_slot(slot: &Value, field: &str) -> Result<(), AppError> {
     let object = as_object(slot, field)?;
-    for (key, cap) in [("role", MAX_SLOT_ROLE_CHARS), ("kind", MAX_SLOT_KIND_CHARS)] {
-        match object.get(key) {
-            None | Some(Value::Null) => {}
-            Some(Value::String(text)) if text.chars().count() <= cap => {}
-            Some(Value::String(_)) => {
-                return Err(AppError::BadRequest(format!(
-                    "{field}.{key} is at most {cap} characters"
-                )));
-            }
-            Some(_) => {
-                return Err(AppError::BadRequest(format!(
-                    "{field}.{key} must be a string"
-                )));
-            }
+    let role = object
+        .get("role")
+        .and_then(|role| SlotRole::deserialize(role).ok());
+    if role.is_none() {
+        return Err(AppError::BadRequest(format!(
+            "{field}.role must be train or friend"
+        )));
+    }
+    match object.get("kind") {
+        None | Some(Value::Null) => {}
+        Some(kind) if SlotKind::deserialize(kind).is_ok() => {}
+        Some(_) => {
+            return Err(AppError::BadRequest(format!(
+                "{field}.kind must be speed, stamina, power, guts, wiz, friend or group"
+            )));
         }
     }
     match object.get("why") {
@@ -581,7 +587,9 @@ mod tests {
             json!([{ "role": "train", "picks": [1, 1] }]),
             json!([{ "role": "train", "picks": [-1] }]),
             json!([{ "role": "train", "picks": "none" }]),
-            json!([{ "role": "x".repeat(MAX_SLOT_ROLE_CHARS + 1) }]),
+            json!([{ "picks": [1] }]),
+            json!([{ "role": "support", "picks": [1] }]),
+            json!([{ "role": "train", "kind": "speeed" }]),
             json!([{ "role": "train", "why": "x".repeat(MAX_SLOT_WHY_CHARS + 1) }]),
             json!(["speed"]),
         ] {
@@ -653,8 +661,12 @@ mod tests {
 
     #[test]
     fn an_oversized_deck_is_refused() {
+        let slot = json!({ "role": "train", "kind": "speed" });
         let mut body = plan_body();
-        body.deck = json!(vec![json!({ "kind": "speed" }); MAX_DECK_SLOTS + 1]);
+        body.deck = json!(vec![slot.clone(); MAX_DECK_SLOTS]);
+        assert!(validate_plan(&body).is_ok());
+
+        body.deck = json!(vec![slot; MAX_DECK_SLOTS + 1]);
         assert!(validate_plan(&body).is_err());
     }
 

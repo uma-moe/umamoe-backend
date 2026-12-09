@@ -11,13 +11,11 @@ use crate::errors::AppError;
 use crate::handlers::companion::require_owner;
 use crate::handlers::race_schedules::find_schedule;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::models::career_plan::{
-    load_deck_slots, load_plan_skills, CareerPlanRow, CAREER_PLAN_COLUMNS,
-};
+use crate::models::career_plan::{load_deck_slots, CareerPlanRow, CAREER_PLAN_COLUMNS};
 use crate::models::race_schedule::load_schedule_entries;
 use crate::recommendations::{
     choose_plan, inventory_state, no_plan, resolve, roster_stale, CareerPlan, CareerRecommendation,
-    Inventory, InventoryState, OwnedCard, ResolvedSchedule,
+    Inventory, OwnedCard, ResolvedSchedule,
 };
 
 pub fn router() -> Router<crate::AppState> {
@@ -44,8 +42,13 @@ struct RosterRow {
     support_card_id: i32,
     limit_break: i16,
     level: i16,
-    source: String,
-    updated_at: DateTime<Utc>,
+}
+
+/// The account's last full roster upload, from `trainer_inventory_sync`.
+#[derive(Debug, sqlx::FromRow)]
+struct RosterSyncRow {
+    roster_source: Option<String>,
+    roster_synced_at: Option<DateTime<Utc>>,
 }
 
 async fn get_career_recommendation(
@@ -133,10 +136,6 @@ async fn get_career_recommendation(
         .await?
         .remove(&row.plan_id)
         .unwrap_or_default();
-    let skills = load_plan_skills(&state.db, &[row.plan_id])
-        .await?
-        .remove(&row.plan_id)
-        .unwrap_or_default();
 
     let plan = CareerPlan {
         plan_id: row.plan_id.to_string(),
@@ -144,7 +143,7 @@ async fn get_career_recommendation(
         card_id: row.card_id,
         scenario_id: row.scenario_id,
         style: row.style.clone(),
-        targets: row.targets(skills),
+        targets: row.targets(),
         deck,
         parents: row.parents(),
         note: row.note.clone(),
@@ -156,11 +155,11 @@ async fn get_career_recommendation(
     Ok(Json(resolve(&plan, &inventory, schedule)))
 }
 
-/// Loads the owned cards and characters, the roster's `source`, and whether it is stale.
-/// The session lookup only runs for a memory roster, since the other states decide `stale` alone.
+/// Loads the owned cards and characters, plus the roster's state and whether it is stale,
+/// both read from the account's last full upload.
 async fn load_inventory(db: &sqlx::PgPool, account_id: &str) -> Result<Inventory, AppError> {
     let roster = sqlx::query_as::<_, RosterRow>(
-        "SELECT support_card_id, limit_break, level, source, updated_at FROM trainer_support_roster WHERE account_id = $1",
+        "SELECT support_card_id, limit_break, level FROM trainer_support_roster WHERE account_id = $1",
     )
     .bind(account_id)
     .fetch_all(db)
@@ -171,28 +170,17 @@ async fn load_inventory(db: &sqlx::PgPool, account_id: &str) -> Result<Inventory
     .bind(account_id)
     .fetch_all(db)
     .await?;
+    let sync = sqlx::query_as::<_, RosterSyncRow>(
+        "SELECT roster_source, roster_synced_at FROM trainer_inventory_sync WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?;
 
-    let newest = roster.iter().max_by_key(|entry| entry.updated_at);
-    let state = inventory_state(newest.map(|entry| entry.source.as_str()));
-    let updated_at = newest.map(|entry| entry.updated_at);
-
-    let last_session_at = if state == InventoryState::Memory {
-        sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-            r#"
-            SELECT MAX(cs.last_used_at)
-            FROM companion_sessions cs
-            JOIN linked_accounts la ON la.user_id = cs.user_id
-            WHERE la.account_id = $1
-              AND la.verification_status = 'verified'
-              AND cs.revoked_at IS NULL
-            "#,
-        )
-        .bind(account_id)
-        .fetch_one(db)
-        .await?
-    } else {
-        None
-    };
+    let (source, synced_at) = sync
+        .map(|row| (row.roster_source, row.roster_synced_at))
+        .unwrap_or_default();
+    let state = inventory_state(source.as_deref(), !roster.is_empty());
 
     Ok(Inventory {
         cards: roster
@@ -205,6 +193,6 @@ async fn load_inventory(db: &sqlx::PgPool, account_id: &str) -> Result<Inventory
             .collect(),
         characters,
         state,
-        stale: roster_stale(state, updated_at, last_session_at, Utc::now()),
+        stale: roster_stale(state, synced_at, Utc::now()),
     })
 }

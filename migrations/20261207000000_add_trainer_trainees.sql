@@ -3,10 +3,11 @@
 ALTER TABLE companion_sync_prefs
     ADD COLUMN IF NOT EXISTS sync_trainees BOOLEAN NOT NULL DEFAULT TRUE;
 
+-- Awakening starts at 1 and tops out at 5, the range umamoe-ingest accepts.
 CREATE TABLE IF NOT EXISTS trainer_trainees (
     account_id VARCHAR(255) NOT NULL,
     card_id INT NOT NULL,
-    talent_level SMALLINT NOT NULL DEFAULT 0,
+    talent_level SMALLINT NOT NULL DEFAULT 1 CHECK (talent_level BETWEEN 1 AND 5),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (account_id, card_id)
 );

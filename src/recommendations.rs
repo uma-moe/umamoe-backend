@@ -4,17 +4,13 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use crate::models::career_plan::{
-    CareerPlanDeckSlot, CareerPlanParents, CareerPlanRow, CareerPlanTargets, DEFAULT_PLAN_NAME,
+    CareerPlanDeckSlot, CareerPlanParents, CareerPlanRow, CareerPlanTargets, SlotKind, SlotRole,
+    DEFAULT_PLAN_NAME,
 };
 use crate::models::race_schedule::RaceScheduleEntry;
 
-/// A roster older than this is stale even if no companion session has run since.
+/// A memory roster whose last full upload is older than this is stale.
 pub const STALE_AFTER_HOURS: i64 = 3;
-
-/// How long after a roster write a companion session may still be counted as the same visit.
-/// Uploading touches the session, so a session timestamp minutes after the write is not evidence
-/// that the game has run since the roster was read.
-pub const SESSION_GRACE_MINUTES: i64 = 5;
 
 /// A career plan decoded for resolution. Carries no goal: trainee, scenario, style and name.
 #[derive(Debug, Clone)]
@@ -76,8 +72,8 @@ pub struct ResolvedPick {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ResolvedSlot {
-    pub role: String,
-    pub kind: Option<String>,
+    pub role: SlotRole,
+    pub kind: Option<SlotKind>,
     pub why: Option<String>,
     pub pick: Option<ResolvedPick>,
     pub missing: Vec<i32>,
@@ -140,41 +136,34 @@ pub fn choose_plan<'a>(
         .or(community)
 }
 
-/// Reads the roster's state from the `source` of its most recently written row.
-/// Anything other than `memory` is treated as `login`, so an unknown source is never shown as live.
-pub fn inventory_state(newest_source: Option<&str>) -> InventoryState {
-    match newest_source {
-        None => InventoryState::None,
+/// Reads the roster's state from the account's last full upload (`roster_source`).
+/// Cards with no full upload on record count as `login`, so they are never shown as live, and
+/// an unknown source is treated the same way.
+pub fn inventory_state(roster_source: Option<&str>, has_cards: bool) -> InventoryState {
+    match roster_source {
         Some("memory") => InventoryState::Memory,
         Some(_) => InventoryState::Login,
+        None if has_cards => InventoryState::Login,
+        None => InventoryState::None,
     }
 }
 
-/// A roster is stale when it predates the account's most recent companion session (the game
-/// has run since it was written) or when it is more than `STALE_AFTER_HOURS` old.
-pub fn is_stale(
-    updated_at: DateTime<Utc>,
-    last_session_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> bool {
-    let too_old = now - updated_at > Duration::hours(STALE_AFTER_HOURS);
-    let predates_session = last_session_at
-        .is_some_and(|session| session > updated_at + Duration::minutes(SESSION_GRACE_MINUTES));
-    too_old || predates_session
-}
-
 /// `stale` for the response: a login roster is stale by definition, no roster is not stale
-/// (there is nothing to distrust), and a memory roster goes through `is_stale`.
+/// (there is nothing to distrust), and a memory roster is stale once its last full upload is
+/// more than `STALE_AFTER_HOURS` old.
+///
+/// The backend has no signal for "the game ran again since", so age is the only check.
 pub fn roster_stale(
     state: InventoryState,
-    updated_at: Option<DateTime<Utc>>,
-    last_session_at: Option<DateTime<Utc>>,
+    synced_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> bool {
-    match (state, updated_at) {
+    match (state, synced_at) {
         (InventoryState::None, _) => false,
         (InventoryState::Login, _) => true,
-        (InventoryState::Memory, Some(updated_at)) => is_stale(updated_at, last_session_at, now),
+        (InventoryState::Memory, Some(synced_at)) => {
+            now - synced_at > Duration::hours(STALE_AFTER_HOURS)
+        }
         (InventoryState::Memory, None) => true,
     }
 }
@@ -196,35 +185,51 @@ pub fn resolve(
     let mut warnings = Vec::new();
     let mut friend_candidates = Vec::new();
 
-    for slot in &plan.deck {
-        let chosen = slot
+    // A card can sit in one slot only, so each slot skips cards an earlier slot took.
+    let mut used: HashSet<i32> = HashSet::new();
+    for (index, slot) in plan.deck.iter().enumerate() {
+        let owned_pick = slot
             .picks
             .iter()
             .copied()
-            .find(|card_id| owned_ids.contains(card_id));
-        let pick = match chosen {
+            .find(|card_id| !used.contains(card_id) && owned_ids.contains(card_id));
+        let pick = match owned_pick {
             Some(card_id) => Some(ResolvedPick {
                 support_card_id: card_id,
                 owned: true,
                 limit_break: owned_by_id.get(&card_id).map(|card| card.limit_break),
                 level: owned_by_id.get(&card_id).map(|card| card.level),
             }),
-            None => slot.picks.first().copied().map(|card_id| ResolvedPick {
-                support_card_id: card_id,
-                owned: false,
-                limit_break: None,
-                level: None,
-            }),
+            None => slot
+                .picks
+                .iter()
+                .copied()
+                .find(|card_id| !used.contains(card_id))
+                .map(|card_id| ResolvedPick {
+                    support_card_id: card_id,
+                    owned: false,
+                    limit_break: None,
+                    level: None,
+                }),
         };
-        let missing_here: Vec<i32> = slot
-            .picks
-            .iter()
-            .copied()
-            .filter(|card_id| !owned_ids.contains(card_id))
-            .collect();
+        if let Some(pick) = &pick {
+            used.insert(pick.support_card_id);
+        }
+
+        // Substitutes only cover an unowned first choice, so a slot with an owned pick misses
+        // nothing.
+        let missing_here: Vec<i32> = if owned_pick.is_some() {
+            Vec::new()
+        } else {
+            slot.picks
+                .iter()
+                .copied()
+                .filter(|card_id| !owned_ids.contains(card_id))
+                .collect()
+        };
         missing.extend(missing_here.iter().copied());
 
-        if slot.role == "friend" {
+        if slot.role == SlotRole::Friend {
             friend_candidates.extend(
                 slot.picks
                     .iter()
@@ -236,13 +241,13 @@ pub fn resolve(
         if pick.is_none() {
             warnings.push(RecommendationWarning {
                 code: "slot_without_pick",
-                message: format!("The {} slot lists no support card", slot.role),
+                message: format!("Deck slot {} lists no support card", index + 1),
             });
         }
 
         slots.push(ResolvedSlot {
-            role: slot.role.clone(),
-            kind: slot.kind.clone(),
+            role: slot.role,
+            kind: slot.kind,
             why: slot.why.clone(),
             pick,
             missing: missing_here,
@@ -255,7 +260,7 @@ pub fn resolve(
     if plan
         .deck
         .iter()
-        .any(|slot| slot.role == "friend" && !slot.picks.is_empty())
+        .any(|slot| slot.role == SlotRole::Friend && !slot.picks.is_empty())
         && !owned.is_empty()
         && friend_candidates.is_empty()
     {
@@ -372,14 +377,14 @@ mod tests {
             },
             deck: vec![
                 CareerPlanDeckSlot {
-                    role: "train".to_owned(),
-                    kind: Some("speed".to_owned()),
+                    role: SlotRole::Train,
+                    kind: Some(SlotKind::Speed),
                     picks: vec![30_135, 30_131],
                     why: Some("speed".to_owned()),
                 },
                 CareerPlanDeckSlot {
-                    role: "friend".to_owned(),
-                    kind: Some("speed".to_owned()),
+                    role: SlotRole::Friend,
+                    kind: Some(SlotKind::Speed),
                     picks: vec![30_137],
                     why: None,
                 },
@@ -440,6 +445,9 @@ mod tests {
             parent_blue: Vec::new(),
             parent_pink: Vec::new(),
             parent_white: Vec::new(),
+            skills_needed: Vec::new(),
+            skills_nice: Vec::new(),
+            skills_avoid: Vec::new(),
             parent_note: None,
             note: None,
             visibility: "private".to_owned(),
@@ -481,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn an_owned_pick_wins_and_the_rest_are_reported_missing() {
+    fn an_owned_substitute_wins_and_the_slot_misses_nothing() {
         let recommendation = resolve(
             &plan("p1", 100_602, "senko", true),
             &inventory(vec![card(30_131, 4, 50)], vec![100_602]),
@@ -491,8 +499,48 @@ mod tests {
         let first = &recommendation.slots[0];
         assert_eq!(first.pick.as_ref().unwrap().support_card_id, 30_131);
         assert_eq!(first.pick.as_ref().unwrap().limit_break, Some(4));
-        assert_eq!(first.missing, vec![30_135]);
+        assert!(
+            first.missing.is_empty(),
+            "30135 is not needed once 30131 fills the slot"
+        );
+        assert!(!recommendation.missing.contains(&30_135));
         assert_eq!(recommendation.inventory_state, InventoryState::Memory);
+    }
+
+    #[test]
+    fn a_slot_with_no_owned_pick_misses_its_unowned_picks() {
+        let recommendation = resolve(
+            &plan("p1", 100_602, "senko", true),
+            &inventory(vec![card(1, 4, 50)], vec![]),
+            None,
+        );
+
+        let first = &recommendation.slots[0];
+        assert!(!first.pick.as_ref().unwrap().owned);
+        assert_eq!(first.missing, vec![30_135, 30_131]);
+    }
+
+    #[test]
+    fn two_slots_never_resolve_to_the_same_card() {
+        let mut shared = plan("p1", 100_602, "senko", true);
+        shared.deck[1] = CareerPlanDeckSlot {
+            role: SlotRole::Train,
+            kind: Some(SlotKind::Speed),
+            picks: vec![30_131, 30_140],
+            why: None,
+        };
+        let recommendation = resolve(
+            &shared,
+            &inventory(vec![card(30_131, 4, 50), card(30_140, 2, 40)], vec![]),
+            None,
+        );
+
+        let picked: Vec<i32> = recommendation
+            .slots
+            .iter()
+            .filter_map(|slot| slot.pick.as_ref().map(|pick| pick.support_card_id))
+            .collect();
+        assert_eq!(picked, vec![30_131, 30_140]);
     }
 
     #[test]
@@ -602,59 +650,33 @@ mod tests {
     }
 
     #[test]
-    fn a_roster_older_than_the_last_session_is_stale() {
-        assert!(is_stale(at(10, 0), Some(at(10, 30)), at(11, 0)));
+    fn a_memory_roster_goes_stale_three_hours_after_its_last_full_upload() {
+        let state = InventoryState::Memory;
+        assert!(!roster_stale(state, Some(at(7, 0)), at(10, 0)));
+        assert!(roster_stale(state, Some(at(7, 0)), at(10, 1)));
+        assert!(roster_stale(state, None, at(10, 0)));
     }
 
     #[test]
-    fn a_roster_older_than_three_hours_is_stale() {
-        assert!(is_stale(at(7, 0), None, at(10, 1)));
-        assert!(is_stale(at(7, 0), Some(at(6, 0)), at(10, 1)));
-    }
-
-    #[test]
-    fn a_roster_both_old_and_behind_the_session_is_stale() {
-        assert!(is_stale(at(6, 0), Some(at(9, 0)), at(10, 0)));
-    }
-
-    #[test]
-    fn a_recent_roster_written_after_the_session_is_fresh() {
-        assert!(!is_stale(at(9, 30), Some(at(9, 0)), at(10, 0)));
-        assert!(!is_stale(at(9, 30), Some(at(9, 30)), at(10, 0)));
-        assert!(!is_stale(at(7, 0), None, at(10, 0)));
-    }
-
-    #[test]
-    fn inventory_state_comes_from_the_newest_source() {
-        assert_eq!(inventory_state(None), InventoryState::None);
-        assert_eq!(inventory_state(Some("memory")), InventoryState::Memory);
-        assert_eq!(inventory_state(Some("login")), InventoryState::Login);
-        assert_eq!(inventory_state(Some("other")), InventoryState::Login);
+    fn inventory_state_comes_from_the_last_full_upload() {
+        assert_eq!(inventory_state(None, false), InventoryState::None);
+        assert_eq!(
+            inventory_state(Some("memory"), true),
+            InventoryState::Memory
+        );
+        assert_eq!(inventory_state(Some("login"), true), InventoryState::Login);
+        assert_eq!(inventory_state(Some("other"), true), InventoryState::Login);
+        assert_eq!(
+            inventory_state(None, true),
+            InventoryState::Login,
+            "cards with no full upload on record are never live"
+        );
     }
 
     #[test]
     fn a_login_roster_is_always_stale_and_no_roster_never_is() {
         let fresh = Some(at(9, 59));
-        assert!(roster_stale(InventoryState::Login, fresh, None, at(10, 0)));
-        assert!(!roster_stale(
-            InventoryState::None,
-            None,
-            Some(at(9, 0)),
-            at(10, 0)
-        ));
-        assert!(!roster_stale(
-            InventoryState::Memory,
-            fresh,
-            None,
-            at(10, 0)
-        ));
-    }
-
-    #[test]
-    fn a_session_inside_the_upload_grace_does_not_make_a_fresh_roster_stale() {
-        let written = at(10, 0);
-        assert!(!is_stale(written, Some(at(10, 1)), at(10, 2)));
-        assert!(!is_stale(written, Some(at(10, 4)), at(10, 5)));
-        assert!(is_stale(written, Some(at(10, 30)), at(10, 31)));
+        assert!(roster_stale(InventoryState::Login, fresh, at(10, 0)));
+        assert!(!roster_stale(InventoryState::None, None, at(10, 0)));
     }
 }

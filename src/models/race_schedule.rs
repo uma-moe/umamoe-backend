@@ -157,18 +157,22 @@ pub async fn load_schedule_entries(
 
     let mut entries: HashMap<Uuid, Vec<RaceScheduleEntry>> = HashMap::new();
     for row in rows {
-        entries.entry(row.schedule_id).or_default().push(RaceScheduleEntry {
-            year: i32::from(row.year),
-            program_id: row.program_id,
-            turn: Some(format!("{:02}_{:02}", row.month, row.half)),
-            name: Some(row.name),
-            grade: Some(row.grade),
-        });
+        entries
+            .entry(row.schedule_id)
+            .or_default()
+            .push(RaceScheduleEntry {
+                year: i32::from(row.year),
+                program_id: row.program_id,
+                turn: Some(format!("{:02}_{:02}", row.month, row.half)),
+                name: Some(row.name),
+                grade: Some(row.grade),
+            });
     }
     Ok(entries)
 }
 
-/// Replaces a schedule's race rows. Call inside the transaction that wrote the schedule row.
+/// Replaces a schedule's race rows in one statement. Call inside the transaction that wrote the
+/// schedule row.
 pub async fn replace_schedule_entries(
     tx: &mut sqlx::PgConnection,
     schedule_id: Uuid,
@@ -178,44 +182,58 @@ pub async fn replace_schedule_entries(
         .bind(schedule_id)
         .execute(&mut *tx)
         .await?;
-
-    for entry in entries {
-        let (month, half) = entry.turn.as_deref().and_then(parse_turn).ok_or_else(|| {
-            sqlx::Error::Protocol(format!(
-                "race {} has no MM_HH turn to store",
-                entry.program_id
-            ))
-        })?;
-        sqlx::query(
-            "INSERT INTO race_schedule_entries \
-             (schedule_id, year, program_id, month, half, name, grade) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(schedule_id)
-        .bind(entry.year as i16)
-        .bind(entry.program_id)
-        .bind(month)
-        .bind(half)
-        .bind(entry.name.clone().unwrap_or_default())
-        .bind(entry.grade.clone().unwrap_or_default())
-        .execute(&mut *tx)
-        .await?;
+    if entries.is_empty() {
+        return Ok(());
     }
 
+    let turns = entries
+        .iter()
+        .map(|entry| {
+            entry.turn.as_deref().and_then(parse_turn).ok_or_else(|| {
+                sqlx::Error::Protocol(format!(
+                    "race {} has no MM_HH turn to store",
+                    entry.program_id
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut insert = sqlx::QueryBuilder::new(
+        "INSERT INTO race_schedule_entries \
+         (schedule_id, year, program_id, month, half, name, grade) ",
+    );
+    insert.push_values(
+        entries.iter().zip(turns),
+        |mut row, (entry, (month, half))| {
+            row.push_bind(schedule_id)
+                .push_bind(entry.year as i16)
+                .push_bind(entry.program_id)
+                .push_bind(month)
+                .push_bind(half)
+                .push_bind(entry.name.clone().unwrap_or_default())
+                .push_bind(entry.grade.clone().unwrap_or_default());
+        },
+    );
+    insert.build().execute(&mut *tx).await?;
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::PgPool;
 
     async fn apply_schema(pool: &PgPool) -> sqlx::Result<()> {
-        sqlx::raw_sql(include_str!("../../migrations/20261207010000_add_career_plans.sql"))
-            .execute(pool)
-            .await?;
-        sqlx::raw_sql(include_str!("../../migrations/20261207020000_add_race_schedules.sql"))
-            .execute(pool)
-            .await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261207010000_add_career_plans.sql"
+        ))
+        .execute(pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261207020000_add_race_schedules.sql"
+        ))
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
@@ -253,11 +271,16 @@ mod tests {
         tx.commit().await?;
 
         let loaded = load_schedule_entries(&pool, &[schedule_id]).await?;
-        let loaded = loaded.get(&schedule_id).expect("entries loaded for the schedule");
+        let loaded = loaded
+            .get(&schedule_id)
+            .expect("entries loaded for the schedule");
 
         assert_eq!(loaded.len(), 3, "every authored race survives");
         assert_eq!(
-            loaded.iter().map(|entry| entry.program_id).collect::<Vec<_>>(),
+            loaded
+                .iter()
+                .map(|entry| entry.program_id)
+                .collect::<Vec<_>>(),
             vec![4, 73, 81],
             "ordered by year and turn, not by insertion"
         );

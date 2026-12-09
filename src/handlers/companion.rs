@@ -1853,6 +1853,7 @@ async fn delete_companion_data(
         "DELETE FROM companion_sync_prefs WHERE account_id = $1",
         "DELETE FROM trainer_support_roster WHERE account_id = $1",
         "DELETE FROM trainer_trainees WHERE account_id = $1",
+        "DELETE FROM trainer_inventory_sync WHERE account_id = $1",
         "DELETE FROM trainer_cm_results WHERE account_id = $1",
         "DELETE FROM trainer_cm_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_achievements WHERE account_id = $1",

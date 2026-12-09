@@ -16,8 +16,8 @@ use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{valid_style, valid_visibility, ShareVisibilityRequest};
 use crate::models::race_schedule::{
     load_schedule_entries, parse_turn, replace_schedule_entries, RaceScheduleEntry,
-    RaceScheduleResponse, RaceScheduleRow, RaceScheduleUpsertRequest,
-    SharedRaceScheduleResponse, RACE_SCHEDULE_COLUMNS,
+    RaceScheduleResponse, RaceScheduleRow, RaceScheduleUpsertRequest, SharedRaceScheduleResponse,
+    RACE_SCHEDULE_COLUMNS,
 };
 
 const SHARE_URL_BASE: &str = "/race-schedules";
@@ -26,6 +26,8 @@ const MAX_SCHEDULE_ENTRIES: usize = 80;
 const MAX_ENTRY_TURN_CHARS: usize = 16;
 const MAX_ENTRY_NAME_CHARS: usize = 128;
 const MAX_ENTRY_GRADE_CHARS: usize = 16;
+/// Cap on stored schedules per game account, so one account cannot grow the table without bound.
+const MAX_SCHEDULES_PER_ACCOUNT: i64 = 100;
 
 pub fn router() -> Router<crate::AppState> {
     Router::new()
@@ -118,6 +120,19 @@ async fn upsert_schedule(
     .bind(&body.note)
     .fetch_one(&mut *tx)
     .await?;
+
+    // Counted after the write so an update to an existing schedule never trips the cap.
+    // Returning early drops the transaction, which rolls the insert back.
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM race_schedules WHERE account_id = $1")
+            .bind(&account_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if stored > MAX_SCHEDULES_PER_ACCOUNT {
+        return Err(AppError::BadRequest(format!(
+            "an account holds at most {MAX_SCHEDULES_PER_ACCOUNT} schedules"
+        )));
+    }
 
     replace_schedule_entries(&mut tx, row.schedule_id, &entries).await?;
     tx.commit().await?;
@@ -395,7 +410,13 @@ mod tests {
 
     #[test]
     fn a_turn_must_be_mm_hh() {
-        for turn in [Value::Null, json!("5"), json!("13_01"), json!("05_3"), json!("05_03")] {
+        for turn in [
+            Value::Null,
+            json!("5"),
+            json!("13_01"),
+            json!("05_3"),
+            json!("05_03"),
+        ] {
             let entry = json!({ "year": 2, "program_id": 100201, "turn": turn });
             assert!(
                 validate_schedule(&schedule_body(json!([entry]))).is_err(),

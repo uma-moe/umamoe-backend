@@ -1,4 +1,11 @@
--- Every inventory row records where it came from: 'memory' (live game read) or 'login' (login payload).
+-- Where each owned list last came from in full, once per account: 'memory' (live game read)
+-- or 'login' (login payload). Only a full (replace_all) upload stamps it, so a partial upload
+-- of a few cards cannot make an old roster look live.
 
-ALTER TABLE trainer_support_roster ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'login';
-ALTER TABLE trainer_trainees ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'login';
+CREATE TABLE IF NOT EXISTS trainer_inventory_sync (
+    account_id VARCHAR(255) PRIMARY KEY,
+    roster_source TEXT CHECK (roster_source IN ('memory', 'login')),
+    roster_synced_at TIMESTAMPTZ,
+    trainees_source TEXT CHECK (trainees_source IN ('memory', 'login')),
+    trainees_synced_at TIMESTAMPTZ
+);
