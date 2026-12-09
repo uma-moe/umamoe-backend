@@ -13,7 +13,7 @@ They pass `migrations = false` and apply the migrations under test themselves, b
 
 ## When a migration file changes under a database that already applied it
 
-sqlx records a checksum per migration and refuses to boot when one differs (`Migration version mismatch`). That happens on a branch whose migrations were edited after being applied, which is normal for unmerged work and must not reach a deployed environment. A development database can be brought back in line by dropping the tables the edited migrations create, deleting their rows from `_sqlx_migrations`, and letting the server reapply them on the next start; `20261207000000` and `20261207030000` rename a table and add a column, so there the checksum has to be refreshed in place instead:
+sqlx records a checksum per migration and refuses to boot when one differs (`Migration version mismatch`). That happens on a branch whose migrations were edited after being applied, which is normal for unmerged work and must not reach a deployed environment. A development database can be brought back in line by dropping the tables the edited migrations create, deleting their rows from `_sqlx_migrations`, and letting the server reapply them on the next start; `20261207000000` and `20261207030000` also add columns to tables they do not create (`companion_sync_prefs`, `trainer_support_roster`), so there the checksum has to be refreshed in place instead:
 
 ```sql
 UPDATE _sqlx_migrations SET checksum = decode('<sha384 of the file>', 'hex') WHERE version = 20261207000000;
