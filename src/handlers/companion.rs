@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
+use crate::models::region::RegionParam;
 use crate::{
     errors::AppError,
     middleware::{
@@ -39,9 +40,10 @@ use crate::{
         PublicReplayShareResponse, PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
         RecordAutomationAttestationRequest, RegionQuery, ReplayListQuery, ReplayShareResponse,
         RunListQuery, RunShareResponse, SupportRosterEntry, TrainerEventRecord,
-        TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary, TtCutoffRow,
-        TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse, TtVolumeTermSummary,
-        UpdateCompanionSyncPrefsRequest, UpdateReplayShareRequest, UpdateRunShareRequest,
+        TrainerTraineeEntry, TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary,
+        TtCutoffRow, TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse,
+        TtVolumeTermSummary, UpdateCompanionSyncPrefsRequest, UpdateReplayShareRequest,
+        UpdateRunShareRequest,
     },
     models::profile::ProfileVisibility,
     r2::{self, R2Client, R2Error},
@@ -81,10 +83,14 @@ pub fn protected_router() -> Router<AppState> {
             get(get_sync_prefs).put(update_sync_prefs),
         )
         .route("/roster/:account_id", get(get_support_roster))
+        .route("/trainees/:account_id", get(get_trainees))
         .route("/gacha/:account_id", get(get_gacha_pulls))
         .route("/analytics/:account_id", get(get_analytics))
         .route("/runs/:account_id", get(list_runs))
-        .route("/runs/:account_id/:run_id", get(get_run_detail).delete(delete_run))
+        .route(
+            "/runs/:account_id/:run_id",
+            get(get_run_detail).delete(delete_run),
+        )
         .route("/runs/:account_id/:run_id/share", patch(update_run_share))
         .route("/replays/:account_id", get(list_replays))
         .route(
@@ -406,12 +412,14 @@ async fn get_tt_cutoffs(
     let region = normalize_region(query.region.as_deref())?;
     let resolved_term_id = match query.term_id {
         Some(tid) => Some(tid),
-        None => sqlx::query_scalar::<_, Option<i32>>(
-            "SELECT MAX(term_id) FROM tt_cutoff_snapshots WHERE region = $1",
-        )
-        .bind(&region)
-        .fetch_one(&state.db)
-        .await?,
+        None => {
+            sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT MAX(term_id) FROM tt_cutoff_snapshots WHERE region = $1",
+            )
+            .bind(&region)
+            .fetch_one(&state.db)
+            .await?
+        }
     };
 
     let Some(term_id) = resolved_term_id else {
@@ -632,8 +640,8 @@ async fn create_companion_session(
     let scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
 
     let client_ip = extract_client_ip(&headers, connect_info.map(|ci| ci.0));
-    let created_ip = crate::middleware::api_key::is_valid_taintable_ip(&client_ip)
-        .then_some(client_ip.as_str());
+    let created_ip =
+        crate::middleware::api_key::is_valid_taintable_ip(&client_ip).then_some(client_ip.as_str());
     let user_agent = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -848,7 +856,9 @@ async fn get_sync_prefs(
         user_id: reader.user_id,
     };
     require_owner(&state, &auth_user, &account_id).await?;
-    Ok(Json(fetch_sync_prefs_or_default(&state.db, &account_id).await?))
+    Ok(Json(
+        fetch_sync_prefs_or_default(&state.db, &account_id).await?,
+    ))
 }
 
 async fn update_sync_prefs(
@@ -864,8 +874,8 @@ async fn update_sync_prefs(
         INSERT INTO companion_sync_prefs (
             account_id, sync_support_roster, sync_cm_results, sync_achievements,
             sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-            sync_loh_results, sync_events, allow_anon_aggregates, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+            sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
         ON CONFLICT (account_id) DO UPDATE SET
             sync_support_roster = EXCLUDED.sync_support_roster,
             sync_cm_results = EXCLUDED.sync_cm_results,
@@ -876,11 +886,12 @@ async fn update_sync_prefs(
             sync_profile_live = EXCLUDED.sync_profile_live,
             sync_loh_results = EXCLUDED.sync_loh_results,
             sync_events = EXCLUDED.sync_events,
+            sync_trainees = EXCLUDED.sync_trainees,
             allow_anon_aggregates = EXCLUDED.allow_anon_aggregates,
             updated_at = NOW()
         RETURNING account_id, sync_support_roster, sync_cm_results, sync_achievements,
                   sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-                  sync_loh_results, sync_events, allow_anon_aggregates, updated_at
+                  sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         "#,
     )
     .bind(&account_id)
@@ -893,6 +904,7 @@ async fn update_sync_prefs(
     .bind(body.sync_profile_live)
     .bind(body.sync_loh_results)
     .bind(body.sync_events)
+    .bind(body.sync_trainees)
     .bind(body.allow_anon_aggregates)
     .fetch_one(&state.db)
     .await?;
@@ -903,19 +915,45 @@ async fn update_sync_prefs(
 async fn get_support_roster(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
+    Query(query): Query<RegionParam>,
     auth_user: AuthenticatedUser,
 ) -> Result<Json<Vec<SupportRosterEntry>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
     let rows = sqlx::query_as::<_, SupportRosterEntry>(
         r#"
-        SELECT account_id, support_card_id, limit_break, level, experience, updated_at
+        SELECT account_id, region, support_card_id, limit_break, level, experience, updated_at
         FROM trainer_support_roster
-        WHERE account_id = $1
+        WHERE account_id = $1 AND region = $2
         ORDER BY limit_break DESC, level DESC, support_card_id ASC
         "#,
     )
     .bind(&account_id)
+    .bind(query.region)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn get_trainees(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<RegionParam>,
+    auth_user: AuthenticatedUser,
+) -> Result<Json<Vec<TrainerTraineeEntry>>, AppError> {
+    require_owner(&state, &auth_user, &account_id).await?;
+
+    let rows = sqlx::query_as::<_, TrainerTraineeEntry>(
+        r#"
+        SELECT account_id, region, card_id, talent_level, updated_at
+        FROM trainer_trainees
+        WHERE account_id = $1 AND region = $2
+        ORDER BY card_id ASC
+        "#,
+    )
+    .bind(&account_id)
+    .bind(query.region)
     .fetch_all(&state.db)
     .await?;
 
@@ -1112,7 +1150,12 @@ async fn get_run_detail(
         .share_id
         .as_deref()
         .filter(|_| run.visibility != "private")
-        .map(|sid| format!("{}/runs/{sid}.json.gz", shares_public_base_url(state.r2.as_deref())));
+        .map(|sid| {
+            format!(
+                "{}/runs/{sid}.json.gz",
+                shares_public_base_url(state.r2.as_deref())
+            )
+        });
 
     Ok(Json(TrainingRunDetailResponse {
         run,
@@ -1263,12 +1306,17 @@ async fn delete_run(
         }
         if let Some(share_id) = run.share_id.as_deref() {
             let _ = r2
-                .delete_object(&r2.config.shares_bucket, &format!("runs/{share_id}.json.gz"))
+                .delete_object(
+                    &r2.config.shares_bucket,
+                    &format!("runs/{share_id}.json.gz"),
+                )
                 .await;
         }
     }
 
-    Ok(Json(serde_json::json!({ "deleted": true, "run_id": run_id })))
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "run_id": run_id }),
+    ))
 }
 
 async fn list_replays(
@@ -1482,7 +1530,9 @@ async fn delete_replay(
         .await?;
 
     if let Some(r2) = state.r2.as_deref() {
-        let _ = r2.delete_object(&r2.config.replays_bucket, &replay.r2_key).await;
+        let _ = r2
+            .delete_object(&r2.config.replays_bucket, &replay.r2_key)
+            .await;
         if let Some(share_id) = replay.share_id.as_deref() {
             let _ = r2
                 .delete_object(
@@ -1493,7 +1543,9 @@ async fn delete_replay(
         }
     }
 
-    Ok(Json(serde_json::json!({ "deleted": true, "replay_id": replay_id })))
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "replay_id": replay_id }),
+    ))
 }
 
 async fn get_automation_attestation(
@@ -1587,7 +1639,14 @@ async fn export_companion_data(
     let prefs = fetch_sync_prefs_or_default(&state.db, &account_id).await?;
 
     let support_roster = sqlx::query_as::<_, SupportRosterEntry>(
-        "SELECT account_id, support_card_id, limit_break, level, experience, updated_at FROM trainer_support_roster WHERE account_id = $1 ORDER BY support_card_id",
+        "SELECT account_id, region, support_card_id, limit_break, level, experience, updated_at FROM trainer_support_roster WHERE account_id = $1 ORDER BY region, support_card_id",
+    )
+    .bind(&account_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let trainees = sqlx::query_as::<_, TrainerTraineeEntry>(
+        "SELECT account_id, region, card_id, talent_level, updated_at FROM trainer_trainees WHERE account_id = $1 ORDER BY region, card_id",
     )
     .bind(&account_id)
     .fetch_all(&state.db)
@@ -1749,6 +1808,7 @@ async fn export_companion_data(
         exported_at: Utc::now(),
         prefs,
         support_roster,
+        trainees,
         cm_results,
         achievements,
         gacha_pulls,
@@ -1797,6 +1857,8 @@ async fn delete_companion_data(
     for sql in [
         "DELETE FROM companion_sync_prefs WHERE account_id = $1",
         "DELETE FROM trainer_support_roster WHERE account_id = $1",
+        "DELETE FROM trainer_trainees WHERE account_id = $1",
+        "DELETE FROM trainer_inventory_sync WHERE account_id = $1",
         "DELETE FROM trainer_cm_results WHERE account_id = $1",
         "DELETE FROM trainer_cm_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_achievements WHERE account_id = $1",
@@ -1836,9 +1898,12 @@ async fn delete_companion_data(
             .map_err(map_r2_err)?;
 
         for share_id in run_share_ids {
-            r2.delete_object(&r2.config.shares_bucket, &format!("runs/{share_id}.json.gz"))
-                .await
-                .map_err(map_r2_err)?;
+            r2.delete_object(
+                &r2.config.shares_bucket,
+                &format!("runs/{share_id}.json.gz"),
+            )
+            .await
+            .map_err(map_r2_err)?;
             deleted_r2_objects += 1;
         }
         for share_id in replay_share_ids {
@@ -1865,7 +1930,7 @@ async fn delete_companion_data(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-async fn require_owner(
+pub(crate) async fn require_owner(
     state: &AppState,
     auth_user: &AuthenticatedUser,
     account_id: &str,
@@ -1940,7 +2005,7 @@ async fn fetch_sync_prefs_or_default(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
@@ -1959,7 +2024,9 @@ fn normalize_region(raw: Option<&str>) -> Result<String, AppError> {
         .unwrap_or_else(|| "global".to_string());
     match val.as_str() {
         "global" | "jp" => Ok(val),
-        _ => Err(AppError::BadRequest("region must be 'global' or 'jp'".into())),
+        _ => Err(AppError::BadRequest(
+            "region must be 'global' or 'jp'".into(),
+        )),
     }
 }
 
@@ -2345,7 +2412,8 @@ mod tests {
 
     fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
         let now = Utc::now();
-        let prefix = format!("u/123456789012/runs/{run_mode}/2026-12/00000000-0000-0000-0000-000000000000");
+        let prefix =
+            format!("u/123456789012/runs/{run_mode}/2026-12/00000000-0000-0000-0000-000000000000");
         TrainingRunRow {
             run_id: Uuid::nil(),
             account_id: "123456789012".to_string(),

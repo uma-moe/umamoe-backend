@@ -1,5 +1,6 @@
 // Re-export all model types from submodules
 pub mod auth;
+pub mod career_plan;
 mod circles;
 pub mod cm_teams;
 mod common;
@@ -7,6 +8,8 @@ pub mod companion;
 mod inheritance;
 mod partner;
 pub mod profile;
+pub mod race_schedule;
+pub mod region;
 mod rankings;
 mod search;
 mod sharing;

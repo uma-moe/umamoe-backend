@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::models::region::Region;
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct CompanionSyncPrefs {
     pub account_id: String,
@@ -15,6 +17,8 @@ pub struct CompanionSyncPrefs {
     pub sync_profile_live: bool,
     pub sync_loh_results: bool,
     pub sync_events: bool,
+    #[serde(default = "default_true")]
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -32,6 +36,7 @@ impl CompanionSyncPrefs {
             sync_profile_live: true,
             sync_loh_results: true,
             sync_events: true,
+            sync_trainees: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         }
@@ -55,16 +60,28 @@ pub struct UpdateCompanionSyncPrefsRequest {
     pub sync_loh_results: bool,
     #[serde(default = "default_true")]
     pub sync_events: bool,
+    #[serde(default = "default_true")]
+    pub sync_trainees: bool,
     pub allow_anon_aggregates: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct SupportRosterEntry {
     pub account_id: String,
+    pub region: Region,
     pub support_card_id: i32,
     pub limit_break: i16,
     pub level: i16,
     pub experience: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct TrainerTraineeEntry {
+    pub account_id: String,
+    pub region: Region,
+    pub card_id: i32,
+    pub talent_level: i16,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -375,6 +392,7 @@ pub struct CompanionExportBundle {
     pub exported_at: DateTime<Utc>,
     pub prefs: CompanionSyncPrefs,
     pub support_roster: Vec<SupportRosterEntry>,
+    pub trainees: Vec<TrainerTraineeEntry>,
     pub cm_results: Vec<CmResultEntry>,
     pub achievements: Vec<AchievementEntry>,
     pub gacha_pulls: Vec<GachaPullEntry>,
