@@ -95,11 +95,7 @@ pub fn extract_companion_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Companion tokens are strictly scoped to `/ingest/*` and read-only `GET/HEAD /api/v4/companion/prefs/*`.
-pub fn is_path_allowed_for_companion_session(
-    method: &str,
-    path: &str,
-    scopes: &[String],
-) -> bool {
+pub fn is_path_allowed_for_companion_session(method: &str, path: &str, scopes: &[String]) -> bool {
     let clean = path.split('?').next().unwrap_or(path);
 
     if clean == "/ingest" || clean.starts_with("/ingest/") {
@@ -236,9 +232,13 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert_ne!(hash, token);
 
-        assert!(!is_valid_companion_token_format("uma_k_shortshortshortshort"));
+        assert!(!is_valid_companion_token_format(
+            "uma_k_shortshortshortshort"
+        ));
         assert!(!is_valid_companion_token_format("uma_cmp_short"));
-        assert!(!is_valid_companion_token_format("uma_cmp_invalid space 123456"));
+        assert!(!is_valid_companion_token_format(
+            "uma_cmp_invalid space 123456"
+        ));
     }
 
     #[test]
@@ -256,10 +256,16 @@ mod tests {
             "Authorization",
             HeaderValue::from_str(&format!("bearer {token}")).unwrap(),
         );
-        assert_eq!(extract_companion_token(&bearer_headers), Some(token.as_str()));
+        assert_eq!(
+            extract_companion_token(&bearer_headers),
+            Some(token.as_str())
+        );
 
         let mut explicit_headers = HeaderMap::new();
-        explicit_headers.insert(COMPANION_TOKEN_HEADER, HeaderValue::from_str(&token).unwrap());
+        explicit_headers.insert(
+            COMPANION_TOKEN_HEADER,
+            HeaderValue::from_str(&token).unwrap(),
+        );
         explicit_headers.insert(
             "Authorization",
             HeaderValue::from_static("Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"),

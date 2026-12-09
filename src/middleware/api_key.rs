@@ -269,12 +269,10 @@ pub async fn resolve_api_key(
 
     match full_row {
         Ok(Some(row)) => {
-            let created_at = row
-                .try_get::<DateTime<Utc>, _>("created_at")
-                .or_else(|_| {
-                    row.try_get::<NaiveDateTime, _>("created_at")
-                        .map(|dt| dt.and_utc())
-                })?;
+            let created_at = row.try_get::<DateTime<Utc>, _>("created_at").or_else(|_| {
+                row.try_get::<NaiveDateTime, _>("created_at")
+                    .map(|dt| dt.and_utc())
+            })?;
             Ok(Some(ApiKeyRecord {
                 id: row.try_get("id")?,
                 user_id: row.try_get("user_id")?,
@@ -553,11 +551,8 @@ pub fn forget_cached_api_key(key_id: Uuid) {
 
 /// Drop every cached key belonging to `user_id` so account-wide shadow flips take effect immediately.
 pub fn forget_cached_user_api_keys(user_id: Uuid) {
-    api_key_cache().retain(|_, (record, _)| {
-        record
-            .as_ref()
-            .map_or(true, |key| key.user_id != user_id)
-    });
+    api_key_cache()
+        .retain(|_, (record, _)| record.as_ref().map_or(true, |key| key.user_id != user_id));
 }
 
 /// Persist `shadow_mode = TRUE` across all active keys belonging to `user_id`
@@ -625,7 +620,10 @@ pub fn mark_ip_shadowed_local(client_ip: &str) {
     if cache.len() >= SHADOWED_IP_CACHE_MAX_ENTRIES {
         cache.retain(|_, (_, expires_at)| now < *expires_at);
     }
-    cache.insert(client_ip.trim().to_string(), (true, now + SHADOWED_IP_CACHE_TTL));
+    cache.insert(
+        client_ip.trim().to_string(),
+        (true, now + SHADOWED_IP_CACHE_TTL),
+    );
 }
 
 #[cfg(test)]
@@ -737,7 +735,10 @@ pub async fn is_ip_shadowed_cached(
             // Brief negative backoff avoids hammering an unavailable DB pool on every request.
             let cache = shadowed_ip_cache();
             if cache.len() < SHADOWED_IP_CACHE_MAX_ENTRIES {
-                cache.insert(ip.to_string(), (false, Instant::now() + Duration::from_secs(5)));
+                cache.insert(
+                    ip.to_string(),
+                    (false, Instant::now() + Duration::from_secs(5)),
+                );
             }
             return false;
         }
@@ -814,7 +815,10 @@ pub async fn record_distinct_target(
             "usage:targets",
             &format!("{api_key_id}:{ep_hash}:{}", today.format("%Y-%m-%d")),
         );
-        match store.pfadd_with_expiry(&hll_key, target_id, 36 * 3600).await {
+        match store
+            .pfadd_with_expiry(&hll_key, target_id, 36 * 3600)
+            .await
+        {
             Ok(added) => {
                 if !added {
                     if let Some(cached) = count_cache.get(&count_key) {
@@ -831,7 +835,10 @@ pub async fn record_distinct_target(
                 }
             }
             Err(err) => {
-                warn!("⚠️ Redis distinct_targets HLL failed, using local fallback: {}", err);
+                warn!(
+                    "⚠️ Redis distinct_targets HLL failed, using local fallback: {}",
+                    err
+                );
             }
         }
     }
@@ -1300,8 +1307,10 @@ pub async fn api_key_tracking_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let client_ip =
-        crate::middleware::turnstile::extract_client_ip(request.headers(), connect_info.map(|ci| ci.0));
+    let client_ip = crate::middleware::turnstile::extract_client_ip(
+        request.headers(),
+        connect_info.map(|ci| ci.0),
+    );
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();

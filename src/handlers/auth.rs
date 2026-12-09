@@ -5,7 +5,6 @@ use axum::{
     routing::{delete, get, post},
     Json as AxumJson, Router,
 };
-use std::net::SocketAddr;
 use oauth2::{
     basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointNotSet, EndpointSet, RedirectUrl, Scope, TokenResponse, TokenUrl,
@@ -13,6 +12,7 @@ use oauth2::{
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::SocketAddr;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -1264,8 +1264,8 @@ async fn create_api_key(
     let key_prefix = raw_key[..14].to_string(); // "uma_k_" + first 8 random chars
     let client_ip =
         crate::middleware::turnstile::extract_client_ip(&headers, connect_info.map(|ci| ci.0));
-    let created_ip = crate::middleware::api_key::is_valid_taintable_ip(&client_ip)
-        .then_some(client_ip.as_str());
+    let created_ip =
+        crate::middleware::api_key::is_valid_taintable_ip(&client_ip).then_some(client_ip.as_str());
 
     // Creation-time shadow inheritance:
     // 1) Any existing key of this user (including revoked) has shadow_mode = TRUE

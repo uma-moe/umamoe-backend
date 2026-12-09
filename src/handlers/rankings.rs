@@ -278,9 +278,8 @@ pub async fn get_alltime_rankings(
 
     let (extra_condition, search_id, search_pattern) = parse_search_query(&params.query, "$1");
     let query_cache_part = normalized_query_cache_part(&params.query);
-    let page_cache_key = format!(
-        "rank:alltime:page:{sort_by_str}:{page}:{limit}:{query_cache_part}"
-    );
+    let page_cache_key =
+        format!("rank:alltime:page:{sort_by_str}:{page}:{limit}:{query_cache_part}");
     if let Some(mut cached) = crate::cache::get::<AlltimeRankingsResponse>(&page_cache_key) {
         if let Some(axum::Extension(decision)) = shadow.as_ref() {
             if decision.active {
@@ -406,9 +405,7 @@ pub async fn get_gains_rankings(
 
     let (extra_condition, search_id, search_pattern) = parse_search_query(&params.query, "$1");
     let query_cache_part = normalized_query_cache_part(&params.query);
-    let page_cache_key = format!(
-        "rank:gains:page:{sort_by}:{page}:{limit}:{query_cache_part}"
-    );
+    let page_cache_key = format!("rank:gains:page:{sort_by}:{page}:{limit}:{query_cache_part}");
     if let Some(mut cached) = crate::cache::get::<GainsRankingsResponse>(&page_cache_key) {
         if let Some(axum::Extension(decision)) = shadow.as_ref() {
             if decision.active {

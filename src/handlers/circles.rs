@@ -634,9 +634,8 @@ fn apply_circle_shadow(
 ) {
     if let Some(axum::Extension(decision)) = shadow {
         if decision.active {
-            let (target_year, target_month) = requested_month
-                .map(|(y, m, _)| (y, m))
-                .unwrap_or_else(|| {
+            let (target_year, target_month) =
+                requested_month.map(|(y, m, _)| (y, m)).unwrap_or_else(|| {
                     let current = current_game_month_start(Utc::now());
                     (current.year(), current.month() as i32)
                 });
@@ -2734,11 +2733,16 @@ mod tests {
         crate::cache::set(list_key, &list, ttl).expect("cache list");
         crate::cache::set(detail_key, &detail, ttl).expect("cache detail");
 
-        let cached_list = crate::cache::get::<CircleListResponse>(list_key).expect("list cache hit");
+        let cached_list =
+            crate::cache::get::<CircleListResponse>(list_key).expect("list cache hit");
         assert_eq!(cached_list.circles.len(), 1);
-        assert_eq!(cached_list.circles[0].circle.last_live_update, Some(timestamp));
+        assert_eq!(
+            cached_list.circles[0].circle.last_live_update,
+            Some(timestamp)
+        );
 
-        let cached_detail = crate::cache::get::<CircleResponse>(detail_key).expect("detail cache hit");
+        let cached_detail =
+            crate::cache::get::<CircleResponse>(detail_key).expect("detail cache hit");
         assert_eq!(cached_detail.circle.created_at, Some(timestamp));
         assert_eq!(cached_detail.members[0].last_updated, Some(timestamp));
 
@@ -2761,8 +2765,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires CIRCLE_ACTIVE_TEST_DATABASE_URL pointing to local PostgreSQL"]
-    async fn active_circle_resolution_handles_mid_month_switches_leaves_and_disbands()
-    -> anyhow::Result<()> {
+    async fn active_circle_resolution_handles_mid_month_switches_leaves_and_disbands(
+    ) -> anyhow::Result<()> {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
@@ -2988,16 +2992,46 @@ mod tests {
         .await?;
 
         // Direct helper assertions across all 10 scenarios
-        assert_eq!(find_current_active_circle_id(&db, 193646143597).await?, Some(179816717));
-        assert_eq!(find_current_active_circle_id(&db, 100000000002).await?, Some(100000002));
-        assert_eq!(find_current_active_circle_id(&db, 100000000003).await?, Some(100000002));
-        assert_eq!(find_current_active_circle_id(&db, 100000000004).await?, Some(100000002));
-        assert_eq!(find_current_active_circle_id(&db, 100000000005).await?, None);
-        assert_eq!(find_current_active_circle_id(&db, 100000000006).await?, None);
-        assert_eq!(find_current_active_circle_id(&db, 100000000007).await?, None);
-        assert_eq!(find_current_active_circle_id(&db, 100000000008).await?, Some(400000004));
-        assert_eq!(find_current_active_circle_id(&db, 100000000009).await?, Some(900000001));
-        assert_eq!(find_current_active_circle_id(&db, 100000000010).await?, Some(100000002));
+        assert_eq!(
+            find_current_active_circle_id(&db, 193646143597).await?,
+            Some(179816717)
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000002).await?,
+            Some(100000002)
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000003).await?,
+            Some(100000002)
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000004).await?,
+            Some(100000002)
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000005).await?,
+            None
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000006).await?,
+            None
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000007).await?,
+            None
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000008).await?,
+            Some(400000004)
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000009).await?,
+            Some(900000001)
+        );
+        assert_eq!(
+            find_current_active_circle_id(&db, 100000000010).await?,
+            Some(100000002)
+        );
 
         // Historical month lookup still returns disbanded/past circles for that month
         assert_eq!(

@@ -246,7 +246,10 @@ impl ShadowConfig {
 
     pub fn archive_thresholds(&self, tier: TrustTier) -> (u64, u64) {
         match tier {
-            TrustTier::Probation => (self.archive_probation_alert, self.archive_probation_threshold),
+            TrustTier::Probation => (
+                self.archive_probation_alert,
+                self.archive_probation_threshold,
+            ),
             TrustTier::Standard => (self.archive_alert, self.archive_threshold),
             TrustTier::Established => (
                 self.archive_alert.saturating_mul(2),
@@ -603,7 +606,10 @@ async fn incr_counter(redis: Option<&RedisStore>, key: &str, ttl_seconds: u64) -
         match store.increment_with_expiry(key, ttl_seconds).await {
             Ok(count) => return count,
             Err(err) => {
-                warn!("⚠️ Shadow Redis INCR failed for {}, using local fallback: {}", key, err);
+                warn!(
+                    "⚠️ Shadow Redis INCR failed for {}, using local fallback: {}",
+                    key, err
+                );
             }
         }
     }
@@ -655,9 +661,12 @@ async fn pfadd_and_count(
     if map.len() >= LOCAL_HLL_MAX_KEYS {
         map.retain(|_, (_, exp)| *exp > now);
     }
-    let mut entry = map
-        .entry(key.to_string())
-        .or_insert_with(|| (HashSet::new(), now + StdDuration::from_secs(ttl_seconds.max(1))));
+    let mut entry = map.entry(key.to_string()).or_insert_with(|| {
+        (
+            HashSet::new(),
+            now + StdDuration::from_secs(ttl_seconds.max(1)),
+        )
+    });
     if now >= entry.1 {
         entry.0.clear();
         entry.1 = now + StdDuration::from_secs(ttl_seconds.max(1));
@@ -954,7 +963,10 @@ pub async fn evaluate_shadow_decision_with_config(
                 )
                 .await
                 {
-                    warn!("⚠️ Failed to persist roaming shadow IP {}: {}", client_ip, err);
+                    warn!(
+                        "⚠️ Failed to persist roaming shadow IP {}: {}",
+                        client_ip, err
+                    );
                 }
             }
 
@@ -1374,7 +1386,8 @@ pub async fn evaluate_shadow_decision_with_config(
         if !config.dry_run && !state.user_writes_disabled {
             if shadow_user_in_db {
                 if let Some(key) = api_key {
-                    if let Err(err) = set_user_keys_shadow_mode(&state.db, key.user_id, reason).await
+                    if let Err(err) =
+                        set_user_keys_shadow_mode(&state.db, key.user_id, reason).await
                     {
                         warn!(
                             "⚠️ Failed to persist shadow_mode for user {} ({}): {}",
@@ -1412,15 +1425,7 @@ pub async fn evaluate_shadow_decision_with_config(
         }
 
         return finalize_trigger(
-            state,
-            config,
-            &seed_key,
-            api_key,
-            client_ip,
-            user_agent,
-            path,
-            reason,
-            &date_str,
+            state, config, &seed_key, api_key, client_ip, user_agent, path, reason, &date_str,
             metrics,
         )
         .await;
@@ -1754,20 +1759,53 @@ mod tests {
         );
 
         let cfg = ShadowConfig::default();
-        assert_eq!(TrustTier::Probation.scale_threshold(cfg.daily_request_threshold), 20_000);
-        assert_eq!(TrustTier::Standard.scale_threshold(cfg.daily_request_threshold), 40_000);
-        assert_eq!(TrustTier::Established.scale_threshold(cfg.daily_request_threshold), 120_000);
+        assert_eq!(
+            TrustTier::Probation.scale_threshold(cfg.daily_request_threshold),
+            20_000
+        );
+        assert_eq!(
+            TrustTier::Standard.scale_threshold(cfg.daily_request_threshold),
+            40_000
+        );
+        assert_eq!(
+            TrustTier::Established.scale_threshold(cfg.daily_request_threshold),
+            120_000
+        );
 
-        assert_eq!(TrustTier::Probation.scale_threshold(cfg.distinct_circles_7d_threshold), 6_000);
-        assert_eq!(TrustTier::Standard.scale_threshold(cfg.distinct_circles_7d_threshold), 12_000);
-        assert_eq!(TrustTier::Established.scale_threshold(cfg.distinct_circles_7d_threshold), 36_000);
+        assert_eq!(
+            TrustTier::Probation.scale_threshold(cfg.distinct_circles_7d_threshold),
+            6_000
+        );
+        assert_eq!(
+            TrustTier::Standard.scale_threshold(cfg.distinct_circles_7d_threshold),
+            12_000
+        );
+        assert_eq!(
+            TrustTier::Established.scale_threshold(cfg.distinct_circles_7d_threshold),
+            36_000
+        );
 
-        assert_eq!(TrustTier::Probation.scale_threshold(cfg.search_24h_threshold), 5_000);
-        assert_eq!(TrustTier::Standard.scale_threshold(cfg.search_24h_threshold), 10_000);
-        assert_eq!(TrustTier::Established.scale_threshold(cfg.search_24h_threshold), 30_000);
+        assert_eq!(
+            TrustTier::Probation.scale_threshold(cfg.search_24h_threshold),
+            5_000
+        );
+        assert_eq!(
+            TrustTier::Standard.scale_threshold(cfg.search_24h_threshold),
+            10_000
+        );
+        assert_eq!(
+            TrustTier::Established.scale_threshold(cfg.search_24h_threshold),
+            30_000
+        );
 
-        assert_eq!(TrustTier::Probation.scale_threshold(cfg.distinct_profiles_24h_threshold), 6_000);
-        assert_eq!(TrustTier::Established.scale_threshold(cfg.distinct_profiles_24h_threshold), 36_000);
+        assert_eq!(
+            TrustTier::Probation.scale_threshold(cfg.distinct_profiles_24h_threshold),
+            6_000
+        );
+        assert_eq!(
+            TrustTier::Established.scale_threshold(cfg.distinct_profiles_24h_threshold),
+            36_000
+        );
 
         assert_eq!(cfg.archive_thresholds(TrustTier::Probation), (50, 100));
         assert_eq!(cfg.archive_thresholds(TrustTier::Standard), (150, 300));
@@ -1777,7 +1815,9 @@ mod tests {
     #[tokio::test]
     async fn shared_proxy_ips_are_never_tainted_or_cross_accounted() {
         assert!(!is_valid_taintable_ip("2a06:98c0:3600::103"));
-        assert!(!is_valid_taintable_ip("2a06:98c0:3600:0000:0000:0000:0000:0103"));
+        assert!(!is_valid_taintable_ip(
+            "2a06:98c0:3600:0000:0000:0000:0000:0103"
+        ));
         assert!(!is_valid_taintable_ip("127.0.0.1"));
         assert!(!is_valid_taintable_ip("10.0.0.5"));
         assert!(!is_valid_taintable_ip("::1"));
@@ -1825,7 +1865,10 @@ mod tests {
                 break;
             }
         }
-        assert!(noisy_tripped, "noisy worker must still trip its own user gate");
+        assert!(
+            noisy_tripped,
+            "noisy worker must still trip its own user gate"
+        );
 
         // Unrelated Probation user arriving from the same Cloudflare Workers egress IP
         // must NOT be shadowed by ip_multi_account or tainted_ip_new_key.
@@ -1902,20 +1945,33 @@ mod tests {
             (Method::GET, "/api/carat-planner/presets", ""),
             (Method::GET, "/api/auth/me", ""),
             (Method::GET, "/api/v4/user/profile/123456/visibility", ""),
-            (Method::PUT, "/api/v4/user/profile/123456/veterans/99/pin", ""),
+            (
+                Method::PUT,
+                "/api/v4/user/profile/123456/veterans/99/pin",
+                "",
+            ),
         ] {
             let t = extract_request_telemetry_at(&method, path, query, now);
             assert!(!t.is_scrape_surface, "{method} {path} must be excluded");
         }
 
-        let t_arch =
-            extract_request_telemetry_at(&Method::GET, "/api/v4/circles", "circle_id=55&year=2026&month=8", now);
+        let t_arch = extract_request_telemetry_at(
+            &Method::GET,
+            "/api/v4/circles",
+            "circle_id=55&year=2026&month=8",
+            now,
+        );
         assert!(t_arch.is_scrape_surface);
         assert!(t_arch.is_archive);
         assert_eq!(t_arch.circle_id.as_deref(), Some("55"));
         assert_eq!(t_arch.archive_element.as_deref(), Some("55:2026:8"));
 
-        let t_prof = extract_request_telemetry_at(&Method::GET, "/api/v4/user/profile/987654321012", "", now);
+        let t_prof = extract_request_telemetry_at(
+            &Method::GET,
+            "/api/v4/user/profile/987654321012",
+            "",
+            now,
+        );
         assert!(t_prof.is_scrape_surface);
         assert_eq!(t_prof.profile_account_id.as_deref(), Some("987654321012"));
 
@@ -1934,9 +1990,12 @@ mod tests {
         tokio::fs::create_dir(&root).await.unwrap();
         let allow_file = root.join("allowed-keys.txt");
         let raw_key = "uma_k_whitelisted_trusted_bot_12345";
-        tokio::fs::write(&allow_file, format!("sha256:{}\n", api_key::hash_api_key(raw_key)))
-            .await
-            .unwrap();
+        tokio::fs::write(
+            &allow_file,
+            format!("sha256:{}\n", api_key::hash_api_key(raw_key)),
+        )
+        .await
+        .unwrap();
 
         let state = lazy_state();
         let mut config = ShadowConfig::default();
@@ -2513,7 +2572,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires SHADOW_TEST_DATABASE_URL pointing to local PostgreSQL"]
-    async fn db_migration_flush_retention_taint_inheritance_and_internal_handlers() -> anyhow::Result<()> {
+    async fn db_migration_flush_retention_taint_inheritance_and_internal_handlers(
+    ) -> anyhow::Result<()> {
         let database_url = std::env::var("SHADOW_TEST_DATABASE_URL")?;
         let url = url::Url::parse(&database_url)?;
         anyhow::ensure!(

@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
-use reqwest::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST};
+use reqwest::header::{
+    HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HOST,
+};
 use reqwest::Method;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -120,7 +122,8 @@ impl R2Client {
         let canonical_uri = build_canonical_uri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
 
-        let mut headers = self.signed_headers(Method::PUT.as_str(), &canonical_uri, &[], &body, Utc::now())?;
+        let mut headers =
+            self.signed_headers(Method::PUT.as_str(), &canonical_uri, &[], &body, Utc::now())?;
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_str(content_type)
@@ -160,7 +163,8 @@ impl R2Client {
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<Vec<u8>>, R2Error> {
         let canonical_uri = build_canonical_uri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
-        let headers = self.signed_headers(Method::GET.as_str(), &canonical_uri, &[], &[], Utc::now())?;
+        let headers =
+            self.signed_headers(Method::GET.as_str(), &canonical_uri, &[], &[], Utc::now())?;
 
         let resp = self.http.get(&url).headers(headers).send().await?;
         let status = resp.status();
@@ -181,7 +185,13 @@ impl R2Client {
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), R2Error> {
         let canonical_uri = build_canonical_uri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
-        let headers = self.signed_headers(Method::DELETE.as_str(), &canonical_uri, &[], &[], Utc::now())?;
+        let headers = self.signed_headers(
+            Method::DELETE.as_str(),
+            &canonical_uri,
+            &[],
+            &[],
+            Utc::now(),
+        )?;
 
         let resp = self.http.delete(&url).headers(headers).send().await?;
         let status = resp.status();
@@ -210,12 +220,13 @@ impl R2Client {
             }
 
             let canonical_uri = format!("/{}", encode_segment(bucket));
-            let query_refs: Vec<(&str, &str)> = query_params
-                .iter()
-                .map(|(k, v)| (*k, v.as_str()))
-                .collect();
+            let query_refs: Vec<(&str, &str)> =
+                query_params.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let canonical_query = build_canonical_query(&query_refs);
-            let url = format!("{}{}?{}", self.config.endpoint, canonical_uri, canonical_query);
+            let url = format!(
+                "{}{}?{}",
+                self.config.endpoint, canonical_uri, canonical_query
+            );
             let headers = self.signed_headers(
                 Method::GET.as_str(),
                 &canonical_uri,
@@ -285,7 +296,8 @@ impl R2Client {
             sha256_hex(canonical_request.as_bytes())
         );
 
-        let signing_key = derive_signing_key(&self.config.secret_access_key, &date_stamp, "auto", "s3");
+        let signing_key =
+            derive_signing_key(&self.config.secret_access_key, &date_stamp, "auto", "s3");
         let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
 
         let authorization = format!(
@@ -301,8 +313,7 @@ impl R2Client {
         );
         headers.insert(
             "x-amz-date",
-            HeaderValue::from_str(&amz_date)
-                .map_err(|e| R2Error::InvalidHeader(e.to_string()))?,
+            HeaderValue::from_str(&amz_date).map_err(|e| R2Error::InvalidHeader(e.to_string()))?,
         );
         headers.insert(
             "x-amz-content-sha256",
@@ -392,7 +403,8 @@ fn build_canonical_query(params: &[(&str, &str)]) -> String {
 fn encode_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
-        let is_unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
         if is_unreserved {
             out.push(byte as char);
         } else {
@@ -411,7 +423,9 @@ fn parse_list_objects_v2_xml(xml: &str) -> (Vec<String>, Option<String>) {
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let next_token = if is_truncated {
-        extract_xml_tags(xml, "NextContinuationToken").into_iter().next()
+        extract_xml_tags(xml, "NextContinuationToken")
+            .into_iter()
+            .next()
     } else {
         None
     };
@@ -477,11 +491,16 @@ mod tests {
         let ts = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
         let uri = build_canonical_uri("umamoe-runs", "u/1/raw/2026-12/run.json.gz");
 
-        let h1 = client.signed_headers("PUT", &uri, &[], b"hello", ts).unwrap();
-        let h2 = client.signed_headers("PUT", &uri, &[], b"hello", ts).unwrap();
+        let h1 = client
+            .signed_headers("PUT", &uri, &[], b"hello", ts)
+            .unwrap();
+        let h2 = client
+            .signed_headers("PUT", &uri, &[], b"hello", ts)
+            .unwrap();
         assert_eq!(h1.get("authorization"), h2.get("authorization"));
         let auth = h1.get("authorization").unwrap().to_str().unwrap();
-        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261201/auto/s3/aws4_request,"));
+        assert!(auth
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261201/auto/s3/aws4_request,"));
     }
 
     #[test]

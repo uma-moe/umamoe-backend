@@ -312,10 +312,7 @@ pub fn scramble_circle_response(
     let orig_monthly_rank = response.circle.monthly_rank;
 
     let scope_id = requested_circle_id.unwrap_or(orig_circle_id);
-    let mut meta_rng = rng_for(
-        seed_key,
-        &format!("circle:{scope_id}:{year}:{month}:meta"),
-    );
+    let mut meta_rng = rng_for(seed_key, &format!("circle:{scope_id}:{year}:{month}:meta"));
 
     // Keep explicitly requested circle_id; if queried only by viewer_id, hide the real circle_id.
     let target_circle_id = if let Some(req_cid) = requested_circle_id {
@@ -327,11 +324,8 @@ pub fn scramble_circle_response(
 
     // Rough bracket daily gain per member for realistic curve synthesis.
     let member_denom = response.members.len().max(1) as i64;
-    let bracket_daily_pace = orig_monthly_point
-        .unwrap_or(150_000_000)
-        .max(10_000_000)
-        / member_denom
-        / 20;
+    let bracket_daily_pace =
+        orig_monthly_point.unwrap_or(150_000_000).max(10_000_000) / member_denom / 20;
 
     let mut new_leader_viewer_id: Option<i64> = None;
     let mut total_member_gain: i64 = 0;
@@ -408,8 +402,11 @@ pub fn scramble_circle_response(
             response.circle.live_points = Some(mp.saturating_add(add));
         }
         if let Some(orig_lmp) = response.circle.last_month_point {
-            response.circle.last_month_point =
-                Some(scramble_positive_i64(&mut meta_rng, orig_lmp.max(100_000), 100_000));
+            response.circle.last_month_point = Some(scramble_positive_i64(
+                &mut meta_rng,
+                orig_lmp.max(100_000),
+                100_000,
+            ));
         }
     } else {
         if let Some(orig_yp) = response.circle.yesterday_points {
@@ -603,7 +600,10 @@ pub fn scramble_circle_list_response(
             .live_points
             .unwrap_or(0)
             .max(item.circle.monthly_point.unwrap_or(0));
-        item.club_rank = Some(compute_club_rank(item.circle.monthly_rank, Some(eff_points)));
+        item.club_rank = Some(compute_club_rank(
+            item.circle.monthly_rank,
+            Some(eff_points),
+        ));
     }
 }
 
@@ -701,7 +701,9 @@ pub fn scramble_monthly_rankings_response(
         // Keep averages consistent with monthly_gain unless they are the primary sort key.
         row.avg_daily = match sort_by {
             "avg_daily" => avgs_daily[idx],
-            _ => row.avg_daily.map(|_| (row.monthly_gain as f64) / active_days),
+            _ => row
+                .avg_daily
+                .map(|_| (row.monthly_gain as f64) / active_days),
         };
         row.avg_3d = match sort_by {
             "avg_3d" => avgs_3d[idx],
@@ -945,7 +947,8 @@ pub fn scramble_profile_response(
             row.circle_id = Some(synthetic_circle_id(&mut f_rng, Some(cid)));
         }
         let gain = scramble_positive_i64(&mut f_rng, row.monthly_gain, 50_000);
-        let mut total = scramble_positive_i64(&mut f_rng, row.total_fans.max(gain), gain.max(100_000));
+        let mut total =
+            scramble_positive_i64(&mut f_rng, row.total_fans.max(gain), gain.max(100_000));
         if let Some(newer_total) = prev_total_fans {
             total = total.min(newer_total.saturating_sub(gain.min(newer_total / 4)).max(0));
         }
@@ -1027,10 +1030,12 @@ pub fn scramble_profile_response(
         veteran.id = synthetic_uuid(&mut v_rng, veteran.id);
         veteran.trained_chara_id = synthetic_trained_chara_id(&mut v_rng, veteran.trained_chara_id);
         if let Some(p1) = veteran.succession_trained_chara_id_1 {
-            veteran.succession_trained_chara_id_1 = Some(synthetic_trained_chara_id(&mut v_rng, p1));
+            veteran.succession_trained_chara_id_1 =
+                Some(synthetic_trained_chara_id(&mut v_rng, p1));
         }
         if let Some(p2) = veteran.succession_trained_chara_id_2 {
-            veteran.succession_trained_chara_id_2 = Some(synthetic_trained_chara_id(&mut v_rng, p2));
+            veteran.succession_trained_chara_id_2 =
+                Some(synthetic_trained_chara_id(&mut v_rng, p2));
         }
         if let Some(fans) = veteran.fans {
             veteran.fans = Some(scramble_i32_fans(&mut v_rng, fans));
@@ -1107,10 +1112,7 @@ pub fn scramble_hall_response(
     exact_query_id: Option<i64>,
 ) {
     for (idx, entry) in response.entries.iter_mut().enumerate() {
-        let mut rng = rng_for(
-            seed_key,
-            &format!("shame_hall:p{}:r{idx}", response.page),
-        );
+        let mut rng = rng_for(seed_key, &format!("shame_hall:p{}:r{idx}", response.page));
 
         if exact_query_id != Some(entry.viewer_id) {
             entry.viewer_id = synthetic_trainer_id(&mut rng, Some(entry.viewer_id));
@@ -1126,11 +1128,7 @@ pub fn scramble_hall_response(
 /// Scramble `GET /api/v4/shame/viewer/:viewer_id` (`ViewerReport`).
 /// Preserves the explicitly requested `viewer_id` and names; scrambles nested `circle_id`s
 /// and snapshot IDs so circle/snapshot harvesting is blocked.
-pub fn scramble_viewer_report(
-    report: &mut ViewerReport,
-    seed_key: &str,
-    requested_viewer_id: i64,
-) {
+pub fn scramble_viewer_report(report: &mut ViewerReport, seed_key: &str, requested_viewer_id: i64) {
     let mut rng = rng_for(seed_key, &format!("shame_viewer:{requested_viewer_id}"));
 
     if let Some(score) = report.score.as_mut() {
@@ -1190,7 +1188,7 @@ mod tests {
     use crate::{
         cheat_analysis::{CareerRateBreakdown, SuspicionProbeMetrics},
         handlers::{
-            circles::{CircleWithRank},
+            circles::CircleWithRank,
             shame::{EvidenceSummary, HallEntry, ShortCareerSnapshot, ShortCareerTimelineSnapshot},
         },
         models::{
@@ -1384,7 +1382,13 @@ mod tests {
         let yp = a.circle.yesterday_points.unwrap();
         assert!(lp >= mp && mp >= yp);
         assert!(verify_watermark(mp, "user:actor-1", 123456789, 2026, 10));
-        assert!(!verify_watermark(mp + 1, "user:actor-1", 123456789, 2026, 10));
+        assert!(!verify_watermark(
+            mp + 1,
+            "user:actor-1",
+            123456789,
+            2026,
+            10
+        ));
     }
 
     #[test]
@@ -1500,7 +1504,10 @@ mod tests {
             assert!(w[0].monthly_gain >= w[1].monthly_gain);
         }
         for (i, r) in monthly.rankings.iter().enumerate() {
-            assert_eq!(r.trainer_name.as_deref(), Some(format!("Trainer {i}").as_str()));
+            assert_eq!(
+                r.trainer_name.as_deref(),
+                Some(format!("Trainer {i}").as_str())
+            );
             assert_eq!(r.circle_name.as_deref(), Some(format!("Club {i}").as_str()));
             assert!((MIN_TRAINER_ID..=MAX_TRAINER_ID).contains(&r.viewer_id));
             assert_ne!(r.viewer_id, 100_000_000_000 + i as i64);
@@ -1790,7 +1797,10 @@ mod tests {
         assert_ne!(profile.fan_history.monthly[0].total_fans, 300_000_000);
         let new_inh_id = profile.inheritance.as_ref().unwrap().inheritance_id;
         assert_ne!(new_inh_id, 7777);
-        assert_eq!(profile.borrow_stats.as_ref().unwrap().inheritance_id, new_inh_id as i64);
+        assert_eq!(
+            profile.borrow_stats.as_ref().unwrap().inheritance_id,
+            new_inh_id as i64
+        );
         assert_ne!(profile.veterans[0].id, orig_vet_uuid);
         assert_ne!(profile.veterans[0].trained_chara_id, 424242);
         assert_ne!(profile.veterans[0].fans, Some(800_000));
@@ -1863,13 +1873,24 @@ mod tests {
         assert_eq!(item.trainer_name, "SearchTarget");
         assert_ne!(item.account_id, "987654321098");
         assert_eq!(item.account_id.len(), 12);
-        assert_eq!(item.inheritance.as_ref().unwrap().account_id, item.account_id);
+        assert_eq!(
+            item.inheritance.as_ref().unwrap().account_id,
+            item.account_id
+        );
         assert_ne!(item.inheritance.as_ref().unwrap().inheritance_id, 1234);
-        assert_eq!(item.support_card.as_ref().unwrap().account_id, item.account_id);
+        assert_eq!(
+            item.support_card.as_ref().unwrap().account_id,
+            item.account_id
+        );
 
         // Exact trainer_id filter preserves account_id
         let mut sr_exact = make_search();
-        scramble_search_response(&mut sr_exact, "user:s1", "trainer_id=987654321098", Some("987654321098"));
+        scramble_search_response(
+            &mut sr_exact,
+            "user:s1",
+            "trainer_id=987654321098",
+            Some("987654321098"),
+        );
         assert_eq!(sr_exact.items[0].account_id, "987654321098");
 
         // Shame hall & viewer report
@@ -1999,6 +2020,9 @@ mod tests {
         assert_ne!(report.score.as_ref().unwrap().circle_id, Some(777_888_999));
         assert_ne!(report.short_career_snapshots[0].circle_id, 777_888_999);
         assert_ne!(report.short_career_snapshots[0].snapshot_id, 500);
-        assert_ne!(report.short_career_snapshots[0].prior_snapshots[0].circle_id, 777_888_999);
+        assert_ne!(
+            report.short_career_snapshots[0].prior_snapshots[0].circle_id,
+            777_888_999
+        );
     }
 }

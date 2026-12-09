@@ -32,8 +32,7 @@ impl RetentionConfig {
             shadow_event_days: env_u64("API_KEY_SHADOW_EVENTS_RETENTION_DAYS", 90).clamp(7, 365),
             worker_instance_stale_days: env_u64("WORKER_INSTANCE_RETENTION_DAYS", 7).clamp(1, 90),
             // Paced small-batch ceilings that still outpace >1.3M/day task completion.
-            batch_size: env_u64("DATABASE_RETENTION_BATCH_SIZE", 5_000).clamp(1_000, 10_000)
-                as i64,
+            batch_size: env_u64("DATABASE_RETENTION_BATCH_SIZE", 5_000).clamp(1_000, 10_000) as i64,
             max_batches_per_table: env_u64("DATABASE_RETENTION_MAX_BATCHES", 5).clamp(1, 20),
             batch_delay_ms: env_u64("DATABASE_RETENTION_BATCH_DELAY_MILLISECONDS", 1_000)
                 .clamp(100, 30_000),
