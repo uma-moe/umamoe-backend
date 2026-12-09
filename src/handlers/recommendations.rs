@@ -12,7 +12,7 @@ use crate::handlers::companion::require_owner;
 use crate::handlers::race_schedules::find_schedule;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::models::career_plan::{load_deck_slots, CareerPlanRow, CAREER_PLAN_COLUMNS};
-use crate::models::race_schedule::load_schedule_entries;
+use crate::models::region::Region;
 use crate::recommendations::{
     choose_plan, inventory_state, no_plan, resolve, roster_stale, CareerPlan, CareerRecommendation,
     Inventory, OwnedCard, ResolvedSchedule,
@@ -22,7 +22,8 @@ pub fn router() -> Router<crate::AppState> {
     Router::new().route("/career/:account_id", get(get_career_recommendation))
 }
 
-/// `GET /api/v4/recommendations/career/:account_id?card_id=&scenario_id=&style=&name=&schedule_id=`
+/// `GET /api/v4/recommendations/career/:account_id?card_id=&scenario_id=&style=&name=&schedule_id=&region=`
+/// `region` picks the server's roster and plans; leaving it out means Global.
 #[derive(Debug, Deserialize, Default)]
 pub struct RecommendationQuery {
     #[serde(default)]
@@ -35,6 +36,8 @@ pub struct RecommendationQuery {
     pub name: Option<String>,
     #[serde(default)]
     pub schedule_id: Option<Uuid>,
+    #[serde(default)]
+    pub region: Region,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -65,20 +68,14 @@ async fn get_career_recommendation(
     let scenario_id = query.scenario_id.unwrap_or(1);
     let style = query.style.clone().unwrap_or_else(|| "senko".to_owned());
 
-    let inventory = load_inventory(&state.db, &account_id).await?;
+    let inventory = load_inventory(&state.db, &account_id, query.region).await?;
     let schedule = match query.schedule_id {
         Some(schedule_id) => match find_schedule(&state.db, &account_id, schedule_id).await? {
-            Some(row) => {
-                let entries = load_schedule_entries(&state.db, &[row.schedule_id])
-                    .await?
-                    .remove(&row.schedule_id)
-                    .unwrap_or_default();
-                Some(ResolvedSchedule {
-                    schedule_id: row.schedule_id.to_string(),
-                    name: row.name,
-                    entries,
-                })
-            }
+            Some(row) => Some(ResolvedSchedule {
+                schedule_id: row.schedule_id.to_string(),
+                entries: row.entries(),
+                name: row.name,
+            }),
             None => None,
         },
         None => None,
@@ -89,12 +86,14 @@ async fn get_career_recommendation(
         SELECT {CAREER_PLAN_COLUMNS}
         FROM career_plans
         WHERE account_id = $1 AND card_id = $2 AND scenario_id = $3 AND style = $4
+          AND region = $5
         "#
     ))
     .bind(&account_id)
     .bind(card_id)
     .bind(scenario_id)
     .bind(&style)
+    .bind(query.region)
     .fetch_all(&state.db)
     .await?;
 
@@ -108,6 +107,7 @@ async fn get_career_recommendation(
               AND scenario_id = $3
               AND style = $4
               AND visibility = 'public'
+              AND region = $5
             ORDER BY updated_at DESC
             LIMIT 1
             "#
@@ -116,6 +116,7 @@ async fn get_career_recommendation(
         .bind(card_id)
         .bind(scenario_id)
         .bind(&style)
+        .bind(query.region)
         .fetch_optional(&state.db)
         .await?
     } else {
@@ -155,25 +156,34 @@ async fn get_career_recommendation(
     Ok(Json(resolve(&plan, &inventory, schedule)))
 }
 
-/// Loads the owned cards and characters, plus the roster's state and whether it is stale,
-/// both read from the account's last full upload.
-async fn load_inventory(db: &sqlx::PgPool, account_id: &str) -> Result<Inventory, AppError> {
+/// Loads the region's owned cards and characters, plus the roster's state and whether it is
+/// stale, both read from the account's last full upload.
+async fn load_inventory(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    region: Region,
+) -> Result<Inventory, AppError> {
     let roster = sqlx::query_as::<_, RosterRow>(
-        "SELECT support_card_id, limit_break, level FROM trainer_support_roster WHERE account_id = $1",
+        "SELECT support_card_id, limit_break, level FROM trainer_support_roster \
+         WHERE account_id = $1 AND region = $2",
     )
     .bind(account_id)
+    .bind(region)
     .fetch_all(db)
     .await?;
     let characters: Vec<i32> = sqlx::query_scalar(
-        "SELECT card_id FROM trainer_trainees WHERE account_id = $1 ORDER BY card_id",
+        "SELECT card_id FROM trainer_trainees WHERE account_id = $1 AND region = $2 ORDER BY card_id",
     )
     .bind(account_id)
+    .bind(region)
     .fetch_all(db)
     .await?;
     let sync = sqlx::query_as::<_, RosterSyncRow>(
-        "SELECT roster_source, roster_synced_at FROM trainer_inventory_sync WHERE account_id = $1",
+        "SELECT roster_source, roster_synced_at FROM trainer_inventory_sync \
+         WHERE account_id = $1 AND region = $2",
     )
     .bind(account_id)
+    .bind(region)
     .fetch_optional(db)
     .await?;
 

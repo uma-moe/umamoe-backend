@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
+use crate::models::region::RegionParam;
 use crate::{
     errors::AppError,
     middleware::{
@@ -38,8 +39,8 @@ use crate::{
         LohAccountResponse, LohBorderPoint, LohCharaStatEntry, LohRankingEntry, LohResultEntry,
         PublicReplayShareResponse, PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
         RecordAutomationAttestationRequest, RegionQuery, ReplayListQuery, ReplayShareResponse,
-        RunListQuery, RunShareResponse, SupportRosterEntry, TrainerTraineeEntry,
-        TrainerEventRecord, TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary,
+        RunListQuery, RunShareResponse, SupportRosterEntry, TrainerEventRecord,
+        TrainerTraineeEntry, TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary,
         TtCutoffRow, TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse,
         TtVolumeTermSummary, UpdateCompanionSyncPrefsRequest, UpdateReplayShareRequest,
         UpdateRunShareRequest,
@@ -914,19 +915,21 @@ async fn update_sync_prefs(
 async fn get_support_roster(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
+    Query(query): Query<RegionParam>,
     auth_user: AuthenticatedUser,
 ) -> Result<Json<Vec<SupportRosterEntry>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
     let rows = sqlx::query_as::<_, SupportRosterEntry>(
         r#"
-        SELECT account_id, support_card_id, limit_break, level, experience, updated_at
+        SELECT account_id, region, support_card_id, limit_break, level, experience, updated_at
         FROM trainer_support_roster
-        WHERE account_id = $1
+        WHERE account_id = $1 AND region = $2
         ORDER BY limit_break DESC, level DESC, support_card_id ASC
         "#,
     )
     .bind(&account_id)
+    .bind(query.region)
     .fetch_all(&state.db)
     .await?;
 
@@ -936,19 +939,21 @@ async fn get_support_roster(
 async fn get_trainees(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
+    Query(query): Query<RegionParam>,
     auth_user: AuthenticatedUser,
 ) -> Result<Json<Vec<TrainerTraineeEntry>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
     let rows = sqlx::query_as::<_, TrainerTraineeEntry>(
         r#"
-        SELECT account_id, card_id, talent_level, updated_at
+        SELECT account_id, region, card_id, talent_level, updated_at
         FROM trainer_trainees
-        WHERE account_id = $1
+        WHERE account_id = $1 AND region = $2
         ORDER BY card_id ASC
         "#,
     )
     .bind(&account_id)
+    .bind(query.region)
     .fetch_all(&state.db)
     .await?;
 
@@ -1634,14 +1639,14 @@ async fn export_companion_data(
     let prefs = fetch_sync_prefs_or_default(&state.db, &account_id).await?;
 
     let support_roster = sqlx::query_as::<_, SupportRosterEntry>(
-        "SELECT account_id, support_card_id, limit_break, level, experience, updated_at FROM trainer_support_roster WHERE account_id = $1 ORDER BY support_card_id",
+        "SELECT account_id, region, support_card_id, limit_break, level, experience, updated_at FROM trainer_support_roster WHERE account_id = $1 ORDER BY region, support_card_id",
     )
     .bind(&account_id)
     .fetch_all(&state.db)
     .await?;
 
     let trainees = sqlx::query_as::<_, TrainerTraineeEntry>(
-        "SELECT account_id, card_id, talent_level, updated_at FROM trainer_trainees WHERE account_id = $1 ORDER BY card_id",
+        "SELECT account_id, region, card_id, talent_level, updated_at FROM trainer_trainees WHERE account_id = $1 ORDER BY region, card_id",
     )
     .bind(&account_id)
     .fetch_all(&state.db)

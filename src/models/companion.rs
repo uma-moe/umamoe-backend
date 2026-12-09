@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use crate::models::region::Region;
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct CompanionSyncPrefs {
     pub account_id: String,
@@ -66,6 +68,7 @@ pub struct UpdateCompanionSyncPrefsRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct SupportRosterEntry {
     pub account_id: String,
+    pub region: Region,
     pub support_card_id: i32,
     pub limit_break: i16,
     pub level: i16,
@@ -76,6 +79,7 @@ pub struct SupportRosterEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct TrainerTraineeEntry {
     pub account_id: String,
+    pub region: Region,
     pub card_id: i32,
     pub talent_level: i16,
     pub updated_at: DateTime<Utc>,

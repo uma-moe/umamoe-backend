@@ -5,12 +5,15 @@ use sqlx::{FromRow, PgPool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-/// A stored career plan. Identity is `(account_id, card_id, scenario_id, style, name)`;
+use crate::models::region::Region;
+
+/// A stored career plan. Identity is `(account_id, region, card_id, scenario_id, style, name)`;
 /// a plan carries no goal (contract D1), so it resolves on a cold account with the game closed.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct CareerPlanRow {
     pub plan_id: Uuid,
     pub account_id: String,
+    pub region: Region,
     pub user_id_owner: Option<Uuid>,
     pub name: String,
     pub card_id: i32,
@@ -37,17 +40,20 @@ pub struct CareerPlanRow {
 
 /// Column list shared by every `career_plans` query that maps into `CareerPlanRow`.
 /// The deck rows live in their own table and are loaded separately.
-pub const CAREER_PLAN_COLUMNS: &str = "plan_id, account_id, user_id_owner, name, card_id, \
+pub const CAREER_PLAN_COLUMNS: &str = "plan_id, account_id, region, user_id_owner, name, card_id, \
      scenario_id, style, min_speed, min_stamina, min_power, min_guts, min_wiz, \
      skills_needed, skills_nice, skills_avoid, parent_blue, parent_pink, parent_white, parent_note, note, visibility, \
      share_id, created_at, updated_at";
 
-/// Body of `PUT /api/v4/career-plans/:account_id`. Upserts on `(name, card_id, scenario_id, style)`.
+/// Body of `PUT /api/v4/career-plans/:account_id`. Upserts on
+/// `(region, name, card_id, scenario_id, style)`; `region` defaults to Global.
 /// `targets`, `deck` and `parents` stay raw JSON so validation can name the offending field.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CareerPlanUpsertRequest {
     #[serde(default = "default_plan_name")]
     pub name: String,
+    #[serde(default)]
+    pub region: Region,
     pub card_id: i32,
     pub scenario_id: i32,
     #[serde(default = "default_style")]
@@ -71,6 +77,7 @@ pub struct ShareVisibilityRequest {
 pub struct CareerPlanResponse {
     pub plan_id: Uuid,
     pub account_id: String,
+    pub region: Region,
     pub name: String,
     pub card_id: i32,
     pub scenario_id: i32,
@@ -135,6 +142,7 @@ impl CareerPlanRow {
         CareerPlanResponse {
             plan_id: self.plan_id,
             account_id: self.account_id,
+            region: self.region,
             name: self.name,
             card_id: self.card_id,
             scenario_id: self.scenario_id,

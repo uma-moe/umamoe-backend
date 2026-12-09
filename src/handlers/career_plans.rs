@@ -17,6 +17,7 @@ use crate::models::career_plan::{
     SharedCareerPlanResponse, SlotKind, SlotRole, CAREER_PLAN_COLUMNS, PARENT_FACTOR_KEYS,
     SKILL_BUCKETS,
 };
+use crate::models::region::Region;
 
 const SHARE_URL_BASE: &str = "/career-plans";
 /// A career deck is six cards: five of the player's own plus one borrowed friend card.
@@ -50,6 +51,8 @@ pub struct PlanListQuery {
     pub scenario_id: Option<i32>,
     #[serde(default)]
     pub style: Option<String>,
+    #[serde(default)]
+    pub region: Option<Region>,
 }
 
 async fn list_plans(
@@ -68,6 +71,7 @@ async fn list_plans(
           AND ($2::int IS NULL OR card_id = $2)
           AND ($3::int IS NULL OR scenario_id = $3)
           AND ($4::text IS NULL OR style = $4)
+          AND ($5::varchar IS NULL OR region = $5)
         ORDER BY updated_at DESC
         "#
     ))
@@ -75,6 +79,7 @@ async fn list_plans(
     .bind(query.card_id)
     .bind(query.scenario_id)
     .bind(query.style)
+    .bind(query.region)
     .fetch_all(&state.db)
     .await?;
 
@@ -110,12 +115,12 @@ async fn upsert_plan(
             account_id, user_id_owner, name, card_id, scenario_id, style,
             min_speed, min_stamina, min_power, min_guts, min_wiz,
             skills_needed, skills_nice, skills_avoid,
-            parent_blue, parent_pink, parent_white, parent_note, note
+            parent_blue, parent_pink, parent_white, parent_note, note, region
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-            $12, $13, $14, $15, $16, $17, $18, $19
+            $12, $13, $14, $15, $16, $17, $18, $19, $20
         )
-        ON CONFLICT (account_id, card_id, scenario_id, style, name) DO UPDATE SET
+        ON CONFLICT (account_id, region, card_id, scenario_id, style, name) DO UPDATE SET
             min_speed = EXCLUDED.min_speed,
             min_stamina = EXCLUDED.min_stamina,
             min_power = EXCLUDED.min_power,
@@ -152,6 +157,7 @@ async fn upsert_plan(
     .bind(&parent.white)
     .bind(&parent.note)
     .bind(&body.note)
+    .bind(body.region)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -502,6 +508,7 @@ mod tests {
     fn plan_body() -> CareerPlanUpsertRequest {
         CareerPlanUpsertRequest {
             name: "cm23 mile senko".to_owned(),
+            region: Region::Global,
             card_id: 100_602,
             scenario_id: 4,
             style: "senko".to_owned(),

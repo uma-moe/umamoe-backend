@@ -354,6 +354,7 @@ pub fn no_plan(
 mod tests {
     use super::*;
     use crate::models::career_plan::CareerPlanSkills;
+    use crate::models::region::Region;
     use chrono::TimeZone;
     use uuid::Uuid;
 
@@ -432,6 +433,7 @@ mod tests {
         CareerPlanRow {
             plan_id: Uuid::new_v4(),
             account_id: account_id.to_owned(),
+            region: Region::Global,
             user_id_owner: None,
             name: name.to_owned(),
             card_id: 100_602,
@@ -578,9 +580,6 @@ mod tests {
             entries: vec![RaceScheduleEntry {
                 year: 2,
                 program_id: 100_201,
-                turn: Some("05_02".to_owned()),
-                name: None,
-                grade: Some("G1".to_owned()),
             }],
         };
         let mut owned = inventory(vec![card(30_131, 4, 50)], vec![]);

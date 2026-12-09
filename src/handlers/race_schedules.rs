@@ -15,17 +15,13 @@ use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{valid_style, valid_visibility, ShareVisibilityRequest};
 use crate::models::race_schedule::{
-    load_schedule_entries, parse_turn, replace_schedule_entries, RaceScheduleEntry,
-    RaceScheduleResponse, RaceScheduleRow, RaceScheduleUpsertRequest, SharedRaceScheduleResponse,
-    RACE_SCHEDULE_COLUMNS,
+    pack_race, RaceScheduleEntry, RaceScheduleResponse, RaceScheduleRow, RaceScheduleUpsertRequest,
+    SharedRaceScheduleResponse, MAX_PROGRAM_ID, RACE_SCHEDULE_COLUMNS,
 };
 
 const SHARE_URL_BASE: &str = "/race-schedules";
 /// A career is 72 regular turns plus the finale, so 80 entries covers any real Agenda.
 const MAX_SCHEDULE_ENTRIES: usize = 80;
-const MAX_ENTRY_TURN_CHARS: usize = 16;
-const MAX_ENTRY_NAME_CHARS: usize = 128;
-const MAX_ENTRY_GRADE_CHARS: usize = 16;
 /// Cap on stored schedules per game account, so one account cannot grow the table without bound.
 const MAX_SCHEDULES_PER_ACCOUNT: i64 = 100;
 
@@ -74,15 +70,9 @@ async fn list_schedules(
     .fetch_all(&state.db)
     .await?;
 
-    let ids: Vec<Uuid> = rows.iter().map(|row| row.schedule_id).collect();
-    let mut entries = load_schedule_entries(&state.db, &ids).await?;
-
     Ok(Json(
         rows.into_iter()
-            .map(|row| {
-                let own = entries.remove(&row.schedule_id).unwrap_or_default();
-                row.into_response(SHARE_URL_BASE, own)
-            })
+            .map(|row| row.into_response(SHARE_URL_BASE))
             .collect(),
     ))
 }
@@ -94,19 +84,20 @@ async fn upsert_schedule(
     Json(body): Json<RaceScheduleUpsertRequest>,
 ) -> Result<Json<RaceScheduleResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let (name, entries) = validate_schedule(&body)?;
+    let (name, races) = validate_schedule(&body)?;
 
     let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<_, RaceScheduleRow>(&format!(
         r#"
         INSERT INTO race_schedules (
-            account_id, user_id_owner, name, card_id, scenario_id, style, note
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            account_id, user_id_owner, name, card_id, scenario_id, style, note, races
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (account_id, name) DO UPDATE SET
             card_id = EXCLUDED.card_id,
             scenario_id = EXCLUDED.scenario_id,
             style = EXCLUDED.style,
             note = EXCLUDED.note,
+            races = EXCLUDED.races,
             updated_at = NOW()
         RETURNING {RACE_SCHEDULE_COLUMNS}
         "#
@@ -118,6 +109,7 @@ async fn upsert_schedule(
     .bind(body.scenario_id)
     .bind(&body.style)
     .bind(&body.note)
+    .bind(&races)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -134,15 +126,9 @@ async fn upsert_schedule(
         )));
     }
 
-    replace_schedule_entries(&mut tx, row.schedule_id, &entries).await?;
     tx.commit().await?;
 
-    let stored = load_schedule_entries(&state.db, &[row.schedule_id])
-        .await?
-        .remove(&row.schedule_id)
-        .unwrap_or_default();
-
-    Ok(Json(row.into_response(SHARE_URL_BASE, stored)))
+    Ok(Json(row.into_response(SHARE_URL_BASE)))
 }
 
 async fn delete_schedule(
@@ -206,12 +192,7 @@ async fn update_share(
     .await?
     .ok_or_else(|| AppError::NotFound("No such schedule".into()))?;
 
-    let entries = load_schedule_entries(&state.db, &[row.schedule_id])
-        .await?
-        .remove(&row.schedule_id)
-        .unwrap_or_default();
-
-    Ok(Json(row.into_response(SHARE_URL_BASE, entries)))
+    Ok(Json(row.into_response(SHARE_URL_BASE)))
 }
 
 async fn get_shared_schedule(
@@ -243,13 +224,8 @@ async fn get_shared_schedule(
         .as_ref()
         .is_some_and(|user| row.user_id_owner == Some(user.user_id));
 
-    let entries = load_schedule_entries(&state.db, &[row.schedule_id])
-        .await?
-        .remove(&row.schedule_id)
-        .unwrap_or_default();
-
     Ok(Json(SharedRaceScheduleResponse {
-        schedule: row.into_response(SHARE_URL_BASE, entries),
+        schedule: row.into_response(SHARE_URL_BASE),
         trainer_name,
         mine,
     }))
@@ -276,10 +252,8 @@ pub(crate) async fn find_schedule(
     Ok(row)
 }
 
-/// Validates an upsert body and returns the trimmed name plus the typed entries to store.
-fn validate_schedule(
-    body: &RaceScheduleUpsertRequest,
-) -> Result<(&str, Vec<RaceScheduleEntry>), AppError> {
+/// Validates an upsert body and returns the trimmed name plus the packed races to store.
+fn validate_schedule(body: &RaceScheduleUpsertRequest) -> Result<(&str, Vec<i32>), AppError> {
     let name = validate_name(&body.name)?;
     if body.card_id.is_some_and(|id| id <= 0) || body.scenario_id.is_some_and(|id| id <= 0) {
         return Err(AppError::BadRequest(
@@ -316,22 +290,21 @@ fn validate_schedule(
     }
 
     let mut seen = HashSet::with_capacity(raw_entries.len());
-    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut races = Vec::with_capacity(raw_entries.len());
     for (index, raw) in raw_entries.iter().enumerate() {
-        let entry = validate_entry(raw, index)?;
-        if !seen.insert((entry.year, entry.program_id)) {
+        let race = pack_race(validate_entry(raw, index)?);
+        if !seen.insert(race) {
             return Err(AppError::BadRequest(format!(
-                "entries[{index}] repeats year {} program {}",
-                entry.year, entry.program_id
+                "entries[{index}] repeats a race already on the schedule"
             )));
         }
-        entries.push(entry);
+        races.push(race);
     }
-    Ok((name, entries))
+    Ok((name, races))
 }
 
-/// One entry: an object with positive `year` and `program_id`, plus optional capped
-/// `turn`, `name` and `grade` strings.
+/// One entry: an object with a `year` of 1-4 and a positive `program_id` that packs into an
+/// `INT`. Other fields, such as the catalog labels, are ignored.
 fn validate_entry(raw: &Value, index: usize) -> Result<RaceScheduleEntry, AppError> {
     if !raw.is_object() {
         return Err(AppError::BadRequest(format!(
@@ -341,34 +314,10 @@ fn validate_entry(raw: &Value, index: usize) -> Result<RaceScheduleEntry, AppErr
     let entry: RaceScheduleEntry = serde_json::from_value(raw.clone()).map_err(|err| {
         AppError::BadRequest(format!("entries[{index}] is not a race entry: {err}"))
     })?;
-    if entry.year <= 0 || entry.year > 4 || entry.program_id <= 0 {
+    if !(1..=4).contains(&entry.year) || !(1..=MAX_PROGRAM_ID).contains(&entry.program_id) {
         return Err(AppError::BadRequest(format!(
             "entries[{index}] needs a year between 1 and 4 and a positive program_id"
         )));
-    }
-    let Some(turn) = entry.turn.as_deref() else {
-        return Err(AppError::BadRequest(format!(
-            "entries[{index}] needs a turn, the MM_HH the catalog schedules it at"
-        )));
-    };
-    if parse_turn(turn).is_none() {
-        return Err(AppError::BadRequest(format!(
-            "entries[{index}].turn must be MM_HH, month 01-12 and half 01 or 02"
-        )));
-    }
-    for (field, value, cap) in [
-        ("turn", &entry.turn, MAX_ENTRY_TURN_CHARS),
-        ("name", &entry.name, MAX_ENTRY_NAME_CHARS),
-        ("grade", &entry.grade, MAX_ENTRY_GRADE_CHARS),
-    ] {
-        if value
-            .as_deref()
-            .is_some_and(|text| text.chars().count() > cap)
-        {
-            return Err(AppError::BadRequest(format!(
-                "entries[{index}].{field} is at most {cap} characters"
-            )));
-        }
     }
     Ok(entry)
 }
@@ -396,42 +345,20 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_schedule_validates_into_typed_entries() {
+    fn a_schedule_packs_its_races_in_authored_order() {
         let body = schedule_body(json!([
-            derby(),
-            { "year": 3, "program_id": 100301, "turn": "10_02" }
+            { "year": 3, "program_id": 100301 },
+            derby()
         ]));
-        let (name, entries) = validate_schedule(&body).unwrap();
+        let (name, races) = validate_schedule(&body).unwrap();
         assert_eq!(name, "mile g1");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].turn.as_deref(), Some("05_02"));
-        assert_eq!(entries[1].grade, None);
-    }
-
-    #[test]
-    fn a_turn_must_be_mm_hh() {
-        for turn in [
-            Value::Null,
-            json!("5"),
-            json!("13_01"),
-            json!("05_3"),
-            json!("05_03"),
-        ] {
-            let entry = json!({ "year": 2, "program_id": 100201, "turn": turn });
-            assert!(
-                validate_schedule(&schedule_body(json!([entry]))).is_err(),
-                "{turn} was accepted"
-            );
-        }
-
-        let accepted = json!([{ "year": 2, "program_id": 100201, "turn": "12_02" }]);
-        assert!(validate_schedule(&schedule_body(accepted)).is_ok());
+        assert_eq!(races, vec![1_003_013, 1_002_012]);
     }
 
     #[test]
     fn missing_entries_mean_an_empty_schedule() {
-        let (_, entries) = validate_schedule(&schedule_body(Value::Null)).unwrap();
-        assert!(entries.is_empty());
+        let (_, races) = validate_schedule(&schedule_body(Value::Null)).unwrap();
+        assert!(races.is_empty());
     }
 
     #[test]
@@ -453,10 +380,9 @@ mod tests {
             json!([{ "year": "2", "program_id": 100201 }]),
             json!([{ "year": 0, "program_id": 100201 }]),
             json!([{ "year": 2, "program_id": -1 }]),
-            json!([{ "year": 2, "program_id": 100201, "turn": 5 }]),
-            json!([{ "year": 5, "program_id": 100201, "turn": "04_02" }]),
-            json!([{ "year": 70000, "program_id": 100201, "turn": "04_02" }]),
-            json!([{ "year": 2, "program_id": 100201, "name": "x".repeat(MAX_ENTRY_NAME_CHARS + 1) }]),
+            json!([{ "year": 5, "program_id": 100201 }]),
+            json!([{ "year": 70000, "program_id": 100201 }]),
+            json!([{ "year": 2, "program_id": MAX_PROGRAM_ID + 1 }]),
             json!([derby(), derby()]),
             json!(vec![derby(); MAX_SCHEDULE_ENTRIES + 1]),
         ] {

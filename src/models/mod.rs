@@ -8,6 +8,7 @@ mod inheritance;
 mod partner;
 pub mod profile;
 pub mod race_schedule;
+pub mod region;
 mod rankings;
 mod search;
 mod sharing;
