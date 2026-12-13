@@ -1,3 +1,5 @@
+mod active_helper;
+
 use axum::{
     extract::{Path, Query, State},
     routing::{delete, get, patch},
@@ -32,6 +34,7 @@ const MAX_PARENT_TARGETS: usize = 1;
 pub fn router() -> Router<crate::AppState> {
     Router::new()
         .route("/:account_id", get(list_plans).put(upsert_plan))
+        .route("/:account_id/helper/active", active_helper::route())
         .route("/:account_id/:plan_id", delete(delete_plan))
         .route("/:account_id/:plan_id/share", patch(update_share))
         .route("/shared/:share_id", get(get_shared_plan))
@@ -114,10 +117,10 @@ async fn upsert_plan(
             account_id, user_id_owner, name, card_id, scenario_id, style,
             min_speed, min_stamina, min_power, min_guts, min_wiz,
             skills_needed, skills_nice, skills_avoid,
-            parent_blue, parent_pink, parent_white, parent_note, note, region
+            parent_blue, parent_pink, parent_white, parent_green, parent_note, note, region
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-            $12, $13, $14, $15, $16, $17, $18, $19, $20
+            $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
         )
         ON CONFLICT (account_id, region, card_id, scenario_id, style, name) DO UPDATE SET
             min_speed = EXCLUDED.min_speed,
@@ -131,6 +134,7 @@ async fn upsert_plan(
             parent_blue = EXCLUDED.parent_blue,
             parent_pink = EXCLUDED.parent_pink,
             parent_white = EXCLUDED.parent_white,
+            parent_green = EXCLUDED.parent_green,
             parent_note = EXCLUDED.parent_note,
             note = EXCLUDED.note,
             updated_at = NOW()
@@ -154,6 +158,7 @@ async fn upsert_plan(
     .bind(&parent.blue)
     .bind(&parent.pink)
     .bind(&parent.white)
+    .bind(&parent.green)
     .bind(&parent.note)
     .bind(&body.note)
     .bind(body.region)
@@ -637,14 +642,19 @@ mod tests {
     #[test]
     fn parents_must_carry_factor_ids() {
         let mut body = plan_body();
-        body.parents = json!([{ "blue": [1, 2], "pink": [14], "note": "mile" }]);
+        body.parents = json!([{ "blue": [1, 2], "pink": [14], "green": [100110], "note": "mile" }]);
         assert!(validate_plan(&body).is_ok());
 
         for bad in [
             json!({}),
             json!([{ "blue": ["speed"] }]),
             json!([{ "pink": "mile" }]),
-            json!([{ "green": [1] }]),
+            json!([{ "green": [0] }]),
+            json!([{ "green": [-1] }]),
+            json!([{ "green": [1.5] }]),
+            json!([{ "green": [1, 1] }]),
+            json!([{ "green": [{"factor_id": 1}] }]),
+            json!([{ "pins": [1] }]),
             json!([{ "blue": [1], "note": 5 }]),
             json!([{ "blue": [1, 1] }]),
             json!(["speed"]),
@@ -654,6 +664,81 @@ mod tests {
             body.parents = bad.clone();
             assert!(validate_plan(&body).is_err(), "{bad} was accepted");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL pointing to local PostgreSQL"]
+    async fn green_targets_round_trip_through_saved_and_shared_plans() -> anyhow::Result<()> {
+        use crate::handlers::test_support::{
+            insert_user, send, session_of, state_with, TestSchema,
+        };
+        use axum::http::StatusCode;
+
+        let schema = TestSchema::create().await?;
+        let db = &schema.db;
+        let result = async {
+            let owner = insert_user(db, "owner").await?;
+            sqlx::query(
+                "INSERT INTO linked_accounts (user_id, account_id, verification_status)
+                 VALUES ($1, '123456', 'verified')",
+            )
+            .bind(owner)
+            .execute(db)
+            .await?;
+            sqlx::query("CREATE TEMP TABLE trainer (account_id TEXT, name TEXT)")
+                .execute(db)
+                .await?;
+
+            let app = router().with_state(state_with(db.clone()));
+            let put = |parent: Value| {
+                let body = json!({
+                    "card_id": 100602,
+                    "scenario_id": 4,
+                    "targets": plan_body().targets,
+                    "parents": [parent]
+                });
+                send(app.clone(), "PUT", "/123456", session_of(owner), Some(body))
+            };
+
+            let green = json!([100110, 100120]);
+            let saved = put(json!({"green": green})).await;
+            assert_eq!(saved.status, StatusCode::OK);
+            assert_eq!(saved.body["parents"][0]["green"], green);
+
+            let listed = send(app.clone(), "GET", "/123456", session_of(owner), None).await;
+            assert_eq!(listed.body[0]["parents"], saved.body["parents"]);
+
+            let plan_id = saved.body["plan_id"].as_str().unwrap();
+            let share = send(
+                app.clone(),
+                "PATCH",
+                &format!("/123456/{plan_id}/share"),
+                session_of(owner),
+                Some(json!({"visibility": "unlisted"})),
+            )
+            .await;
+            assert_eq!(share.status, StatusCode::OK);
+
+            let share_id = share.body["share_id"].as_str().unwrap();
+            let url = format!("/shared/{share_id}");
+            let shared = send(app.clone(), "GET", &url, None, None).await;
+            assert_eq!(shared.status, StatusCode::OK);
+            assert_eq!(shared.body["plan"]["parents"], saved.body["parents"]);
+
+            let cleared = put(json!({"blue": [1], "green": []})).await;
+            assert_eq!(cleared.body["plan_id"], saved.body["plan_id"]);
+            assert!(cleared.body["parents"][0].get("green").is_none());
+
+            let legacy = put(json!({"blue": [1]})).await;
+            assert_eq!(legacy.body["parents"], cleared.body["parents"]);
+            let shared = send(app, "GET", &url, None, None).await;
+            assert_eq!(shared.body["plan"]["parents"], legacy.body["parents"]);
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        schema.drop().await?;
+        result
     }
 
     #[test]

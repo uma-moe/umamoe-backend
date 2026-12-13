@@ -28,6 +28,7 @@ pub struct CareerPlanRow {
     pub parent_blue: Vec<i32>,
     pub parent_pink: Vec<i32>,
     pub parent_white: Vec<i32>,
+    pub parent_green: Vec<i32>,
     pub parent_note: Option<String>,
     pub note: Option<String>,
     pub visibility: String,
@@ -38,8 +39,8 @@ pub struct CareerPlanRow {
 
 pub const CAREER_PLAN_COLUMNS: &str = "plan_id, account_id, region, user_id_owner, name, card_id, \
      scenario_id, style, min_speed, min_stamina, min_power, min_guts, min_wiz, \
-     skills_needed, skills_nice, skills_avoid, parent_blue, parent_pink, parent_white, parent_note, note, visibility, \
-     share_id, created_at, updated_at";
+     skills_needed, skills_nice, skills_avoid, parent_blue, parent_pink, parent_white, parent_green, \
+     parent_note, note, visibility, share_id, created_at, updated_at";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CareerPlanUpsertRequest {
@@ -118,6 +119,7 @@ impl CareerPlanRow {
         if self.parent_blue.is_empty()
             && self.parent_pink.is_empty()
             && self.parent_white.is_empty()
+            && self.parent_green.is_empty()
             && !has_note
         {
             return Vec::new();
@@ -126,6 +128,7 @@ impl CareerPlanRow {
             blue: self.parent_blue.clone(),
             pink: self.parent_pink.clone(),
             white: self.parent_white.clone(),
+            green: self.parent_green.clone(),
             note: self.parent_note.clone(),
         }]
     }
@@ -324,11 +327,13 @@ pub struct CareerPlanParents {
     pub pink: Vec<i32>,
     #[serde(default)]
     pub white: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub green: Vec<i32>,
     #[serde(default)]
     pub note: Option<String>,
 }
 
-pub const PARENT_FACTOR_KEYS: [&str; 3] = ["blue", "pink", "white"];
+pub const PARENT_FACTOR_KEYS: [&str; 4] = ["blue", "pink", "white", "green"];
 
 pub const DEFAULT_PLAN_NAME: &str = "default";
 
@@ -363,6 +368,11 @@ mod tests {
         .await?;
         sqlx::raw_sql(include_str!(
             "../../migrations/20261207020000_add_race_schedules.sql"
+        ))
+        .execute(pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261212000001_add_career_plan_green_sparks.sql"
         ))
         .execute(pool)
         .await?;
@@ -401,6 +411,7 @@ mod tests {
                 blue: vec![10],
                 pink: vec![320],
                 white: vec![200330],
+                green: vec![100110, 100120],
                 note: Some("mile with Teio".into()),
             }],
         }
@@ -412,9 +423,9 @@ mod tests {
             "INSERT INTO career_plans (account_id, name, card_id, scenario_id, style, \
              min_speed, min_stamina, min_power, min_guts, min_wiz, \
              skills_needed, skills_nice, skills_avoid, \
-             parent_blue, parent_pink, parent_white, parent_note) \
+             parent_blue, parent_pink, parent_white, parent_green, parent_note) \
              VALUES ('900000000001', 'db test', 100602, 4, 'senko', \
-             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              RETURNING plan_id",
         )
         .bind(parts.targets.min_speed)
@@ -428,6 +439,7 @@ mod tests {
         .bind(&parent.blue)
         .bind(&parent.pink)
         .bind(&parent.white)
+        .bind(&parent.green)
         .bind(&parent.note)
         .fetch_one(pool)
         .await?;
@@ -470,6 +482,7 @@ mod tests {
             parent_blue: Vec::new(),
             parent_pink: Vec::new(),
             parent_white: Vec::new(),
+            parent_green: Vec::new(),
             parent_note: None,
             note: None,
             visibility: "private".into(),
@@ -493,6 +506,7 @@ mod tests {
         assert_eq!(targets.skills.needed, vec![200331, 200341]);
         assert_eq!(targets.skills.avoid, vec![200361]);
         assert_eq!(parents[0].pink, vec![320]);
+        assert_eq!(parents[0].green, vec![100110, 100120]);
         assert_eq!(parents[0].note.as_deref(), Some("mile with Teio"));
         Ok(())
     }

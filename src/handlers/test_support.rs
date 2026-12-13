@@ -197,6 +197,8 @@ async fn create_account_tables(db: &PgPool) -> anyhow::Result<()> {
         include_str!("../../migrations/20261205000001_widen_user_avatar_url.sql"),
         include_str!("../../migrations/20261207010000_add_career_plans.sql"),
         include_str!("../../migrations/20261207020000_add_race_schedules.sql"),
+        include_str!("../../migrations/20261212000000_add_career_helper_selections.sql"),
+        include_str!("../../migrations/20261212000001_add_career_plan_green_sparks.sql"),
     ] {
         sqlx::raw_sql(migration).execute(db).await?;
     }
