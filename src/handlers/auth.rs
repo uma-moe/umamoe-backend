@@ -628,6 +628,7 @@ async fn get_me(
     .await?;
 
     Ok(Json(UserResponse {
+        records_access: super::companion::has_records_access(&state.db, row.id).await?,
         id: row.id,
         display_name: row.display_name,
         avatar_url: row.avatar_url,

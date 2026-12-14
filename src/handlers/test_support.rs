@@ -191,6 +191,7 @@ async fn create_account_tables(db: &PgPool) -> anyhow::Result<()> {
         include_str!("../../migrations/20260819000000_add_carat_planner_storage.sql"),
         include_str!("../../migrations/20261128000000_add_api_key_shadow_mode.sql"),
         include_str!("../../migrations/20261202000003_add_companion_sessions.sql"),
+        include_str!("../../migrations/20261215000000_play_rewards.sql"),
         include_str!(
             "../../migrations/20261205000000_ensure_linked_accounts_fk_and_identity_uniqueness.sql"
         ),
