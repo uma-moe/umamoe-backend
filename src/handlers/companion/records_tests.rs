@@ -39,7 +39,7 @@ async fn fixture() -> anyhow::Result<(Router, Uuid)> {
         INSERT INTO trainer_trainees SELECT account_id,'global',30 FROM trainer;
         INSERT INTO trainer_trainees VALUES ('1','jp',44);
         INSERT INTO trainer_support_roster SELECT account_id,'jp',10 FROM trainer;
-        INSERT INTO trainer_gacha_pulls SELECT account_id,10,'character',CASE WHEN account_id='1' THEN 3 ELSE 1 END FROM trainer;
+        INSERT INTO trainer_gacha_pulls SELECT account_id,10,'character',CASE WHEN account_id='1' THEN 3 WHEN account_id IN ('2','13','14') THEN 2 ELSE 1 END FROM trainer;
         ALTER TABLE trainer_gacha_pulls
           ADD COLUMN pulled_at timestamptz NOT NULL DEFAULT '2026-03-01 01:00+00',
           ADD COLUMN is_free boolean NOT NULL DEFAULT FALSE;
@@ -185,6 +185,19 @@ async fn population_and_luck_use_eligible_trainers_and_distinct_groups() -> anyh
         assert_eq!(reply.body["community"][0]["trainers"], 12);
         assert_eq!(reply.body["personal"][0]["hits"], 1);
         assert_eq!(reply.body["personal"][0]["attempts"], 1);
+        if kind == "pulls" {
+            assert_eq!(reply.body["community"][0]["attempts"], 30);
+            assert_eq!(reply.body["community"][0]["second_hits"], 1);
+            assert_eq!(reply.body["personal"][0]["second_hits"], 0);
+            let totals = &reply.body["community_totals"];
+            assert_eq!(totals["character"]["second_hits"], 1);
+            assert_eq!(totals["character"]["hits"], 1);
+            assert_eq!(totals["support"]["attempts"], 10);
+            assert_eq!(reply.body["community"].as_array().unwrap().len(), 1);
+        } else {
+            assert!(reply.body["community"][0].get("second_hits").is_none());
+            assert!(reply.body.get("community_totals").is_none());
+        }
     }
     Ok(())
 }

@@ -29,13 +29,24 @@ pub(super) struct Sample {
     region: String,
     attempts: i64,
     hits: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_hits: Option<i64>,
     trainers: i64,
+}
+
+#[derive(Default, Serialize)]
+struct PullTotals {
+    attempts: i64,
+    hits: i64,
+    second_hits: i64,
 }
 
 #[derive(Serialize)]
 pub(super) struct Comparison {
     personal: Vec<Sample>,
     community: Vec<Sample>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    community_totals: std::collections::BTreeMap<String, PullTotals>,
 }
 
 impl Kind {
@@ -44,15 +55,15 @@ impl Kind {
             Self::Pulls => {
                 r#"
                 SELECT account_id, banner_id AS group_id, gacha_type AS metric,
-                       '' AS mode, '' AS region, rarity >= 3 AS hit
+                       '' AS mode, '' AS region, rarity = 3 AS hit, (rarity = 2)::int AS second_tier
                 FROM trainer_gacha_pulls
-                WHERE rarity > 0 AND gacha_type IN ('character', 'support')
+                WHERE rarity IN (1, 2, 3) AND gacha_type IN ('character', 'support')
             "#
             }
             Self::Training => {
                 r#"
                 SELECT account_id, scenario_id AS group_id, metric, run_mode AS mode,
-                       region, stars = '3' AS hit
+                       region, stars = '3' AS hit, NULL::int AS second_tier
                 FROM training_runs
                 CROSS JOIN LATERAL (VALUES
                     ('blue', sparks->>'blue_stars'),
@@ -77,7 +88,8 @@ impl Kind {
         let sql = format!(
             r#"
             SELECT group_id, metric, mode, region, COUNT(*) AS attempts,
-                   COUNT(*) FILTER (WHERE hit) AS hits, COUNT(DISTINCT records.account_id) AS trainers
+                   COUNT(*) FILTER (WHERE hit) AS hits, SUM(second_tier) AS second_hits,
+                   COUNT(DISTINCT records.account_id) AS trainers
             FROM ({}) AS records
             {selection}
             GROUP BY group_id, metric, mode, region
@@ -110,10 +122,11 @@ pub(super) async fn get_luck(
         return Ok(Json(Comparison {
             personal,
             community: vec![],
+            community_totals: Default::default(),
         }));
     }
 
-    let key = format!("population:luck:{:?}", query.kind);
+    let key = format!("population:luck:v2:{:?}", query.kind);
     let mut community: Vec<Sample> = match cache::get(&key) {
         Some(samples) => samples,
         None => {
@@ -124,6 +137,19 @@ pub(super) async fn get_luck(
             samples
         }
     };
+    // Pool only groups that passed the privacy threshold, before matching personal banners.
+    let mut community_totals = std::collections::BTreeMap::new();
+    for sample in &community {
+        if let Some(second_hits) = sample.second_hits {
+            let totals = community_totals
+                .entry(sample.metric.clone())
+                .or_insert_with(PullTotals::default);
+            totals.attempts += sample.attempts;
+            totals.hits += sample.hits;
+            totals.second_hits += second_hits;
+        }
+    }
+
     community.retain(|sample| {
         personal.iter().any(|row| {
             row.group_id == sample.group_id
@@ -135,5 +161,6 @@ pub(super) async fn get_luck(
     Ok(Json(Comparison {
         personal,
         community,
+        community_totals,
     }))
 }
