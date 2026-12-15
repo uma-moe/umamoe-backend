@@ -1,5 +1,6 @@
 mod access;
 mod benchmarks;
+mod community_stats;
 mod luck;
 mod population;
 mod rankings;

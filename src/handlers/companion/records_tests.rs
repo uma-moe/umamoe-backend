@@ -5,6 +5,11 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 async fn fixture() -> anyhow::Result<(Router, Uuid)> {
+    let (app, user, _) = records_db().await?;
+    Ok((app, user))
+}
+
+async fn records_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
     let url = std::env::var(DATABASE_URL_VARIABLE)?;
     let parsed = url::Url::parse(&url)?;
     anyhow::ensure!(matches!(
@@ -16,6 +21,7 @@ async fn fixture() -> anyhow::Result<(Router, Uuid)> {
         .connect(&url)
         .await?;
     sqlx::raw_sql(r#"
+        CREATE TEMP TABLE community_stat_snapshots(name text PRIMARY KEY, refreshed_at timestamptz, payload jsonb);
         CREATE TEMP TABLE companion_sessions(user_id uuid,scopes text[],last_used_at timestamptz,revoked_at timestamptz);
         CREATE TEMP TABLE linked_accounts(account_id text,user_id uuid,verification_status text);
         CREATE TEMP TABLE trainer(account_id text,name text);
@@ -82,6 +88,9 @@ async fn fixture() -> anyhow::Result<(Router, Uuid)> {
     )
     .execute(&db)
     .await?;
+    sqlx::raw_sql(include_str!("fixtures/community_snapshots.sql"))
+        .execute(&db)
+        .await?;
     let user = Uuid::new_v4();
     sqlx::query("INSERT INTO linked_accounts VALUES ('1',$1,'verified'),('3',$1,'verified'),('2',$1,'pending')")
         .bind(user).execute(&db).await?;
@@ -93,8 +102,8 @@ async fn fixture() -> anyhow::Result<(Router, Uuid)> {
     .await?;
     let app = public_router()
         .merge(protected_router())
-        .with_state(state_with(db));
-    Ok((app, user))
+        .with_state(state_with(db.clone()));
+    Ok((app, user, db))
 }
 
 #[tokio::test]
@@ -140,7 +149,8 @@ async fn public_boards_keep_unclaimed_rows_anonymous_and_respect_opt_outs() -> a
 
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
-async fn population_and_luck_use_eligible_trainers_and_distinct_groups() -> anyhow::Result<()> {
+async fn population_and_luck_match_personal_groups_without_narrowing_pool_totals(
+) -> anyhow::Result<()> {
     let (app, user) = fixture().await?;
     for (kind, trainers) in [("title", 11), ("trainee", 12), ("support&region=jp", 12)] {
         let reply = send(
@@ -190,6 +200,12 @@ async fn population_and_luck_use_eligible_trainers_and_distinct_groups() -> anyh
             assert_eq!(reply.body["community"][0]["second_hits"], 1);
             assert_eq!(reply.body["personal"][0]["second_hits"], 0);
             let totals = &reply.body["community_totals"];
+            assert_eq!(totals["all"]["odds"]["average"], 1.075);
+            let recent = &reply.body["last_30_days"];
+            assert_eq!(recent["community_totals"]["all"]["attempts"], 20);
+            assert_eq!(recent["community"][0]["odds"]["high"], 0.0);
+            assert_eq!(recent["community"][0]["group_id"], 10);
+            assert!(recent["community"][1].is_null());
             assert_eq!(totals["character"]["second_hits"], 1);
             assert_eq!(totals["character"]["hits"], 1);
             assert_eq!(totals["support"]["attempts"], 10);
@@ -403,8 +419,7 @@ async fn records_need_a_signed_in_viewer_and_one_used_active_ingest_session() ->
 
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
-async fn community_pull_months_suppress_small_groups_and_exclude_private_trainers(
-) -> anyhow::Result<()> {
+async fn community_pull_months_require_records_access() -> anyhow::Result<()> {
     let (app, user) = fixture().await?;
     let path = "/scout-activity";
     let denied = send(app.clone(), "GET", path, session_of(Uuid::new_v4()), None).await;
@@ -419,5 +434,28 @@ async fn community_pull_months_suppress_small_groups_and_exclude_private_trainer
             {"month":"2026-03","banner_id":11,"gacha_type":"support","pulls":10,"free_pulls":10,"trainers":10}
         ])
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn missing_or_expired_snapshots_never_trigger_a_community_scan() -> anyhow::Result<()> {
+    let (app, user, db) = records_db().await?;
+    sqlx::raw_sql(
+        "UPDATE community_stat_snapshots SET refreshed_at = now() - interval '16 minutes';
+         DELETE FROM community_stat_snapshots WHERE name = 'activity-v1';",
+    )
+    .execute(&db)
+    .await?;
+
+    for path in [
+        "/luck/1?kind=pulls",
+        "/luck/1?kind=training",
+        "/scout-activity",
+    ] {
+        let response = send(app.clone(), "GET", path, session_of(user), None).await;
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+
     Ok(())
 }
