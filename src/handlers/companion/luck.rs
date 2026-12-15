@@ -4,10 +4,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashSet};
 
-use super::{population::MIN_TRAINERS, require_owner};
-use crate::{cache, errors::AppError, AppState};
+use super::{community_stats::snapshot, require_owner};
+use crate::{errors::AppError, AppState};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,13 +29,69 @@ pub(super) struct Sample {
     region: String,
     attempts: i64,
     hits: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second_hits: Option<i64>,
     trainers: i64,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    odds: Option<PullOdds>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PullOdds {
+    high: f64,
+    middle: f64,
+    low: f64,
+    average: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PullTotals {
+    attempts: i64,
+    hits: i64,
+    second_hits: i64,
+    odds: PullOdds,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Window {
+    community: Vec<Sample>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    community_totals: BTreeMap<String, PullTotals>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Community {
+    #[serde(flatten)]
+    lifetime: Window,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_30_days: Option<Window>,
+}
+
+impl Sample {
+    fn group(&self) -> (i32, &str, &str, &str) {
+        (self.group_id, &self.metric, &self.mode, &self.region)
+    }
+}
+
+impl Community {
+    fn match_personal_groups(&mut self, personal: &[Sample]) {
+        let groups: HashSet<_> = personal.iter().map(Sample::group).collect();
+        self.lifetime
+            .community
+            .retain(|row| groups.contains(&row.group()));
+
+        if let Some(window) = &mut self.last_30_days {
+            window.community.retain(|row| groups.contains(&row.group()));
+        }
+    }
 }
 
 #[derive(Serialize)]
 pub(super) struct Comparison {
     personal: Vec<Sample>,
-    community: Vec<Sample>,
+    #[serde(flatten)]
+    community: Community,
 }
 
 impl Kind {
@@ -44,15 +100,15 @@ impl Kind {
             Self::Pulls => {
                 r#"
                 SELECT account_id, banner_id AS group_id, gacha_type AS metric,
-                       '' AS mode, '' AS region, rarity >= 3 AS hit
+                       '' AS mode, '' AS region, rarity = 3 AS hit, (rarity = 2)::int AS second_tier
                 FROM trainer_gacha_pulls
-                WHERE rarity > 0 AND gacha_type IN ('character', 'support')
+                WHERE rarity IN (1, 2, 3) AND gacha_type IN ('character', 'support')
             "#
             }
             Self::Training => {
                 r#"
                 SELECT account_id, scenario_id AS group_id, metric, run_mode AS mode,
-                       region, stars = '3' AS hit
+                       region, stars = '3' AS hit, NULL::int AS second_tier
                 FROM training_runs
                 CROSS JOIN LATERAL (VALUES
                     ('blue', sparks->>'blue_stars'),
@@ -64,37 +120,21 @@ impl Kind {
         }
     }
 
-    async fn samples(self, db: &PgPool, account: Option<&str>) -> Result<Vec<Sample>, AppError> {
-        let selection = if account.is_some() {
-            "WHERE records.account_id = $1"
-        } else {
-            r#"LEFT JOIN companion_sync_prefs AS prefs USING (account_id)
-               LEFT JOIN user_privacy_settings AS privacy USING (account_id)
-               WHERE COALESCE(prefs.allow_anon_aggregates, TRUE)
-                 AND NOT COALESCE(privacy.profile_hidden, FALSE)
-                 AND (NOT $1 OR NOT COALESCE('companion_summary' = ANY(privacy.hidden_sections), FALSE))"#
-        };
+    async fn personal(self, db: &PgPool, account: &str) -> Result<Vec<Sample>, AppError> {
         let sql = format!(
             r#"
             SELECT group_id, metric, mode, region, COUNT(*) AS attempts,
-                   COUNT(*) FILTER (WHERE hit) AS hits, COUNT(DISTINCT records.account_id) AS trainers
+                   COUNT(*) FILTER (WHERE hit) AS hits, SUM(second_tier) AS second_hits,
+                   1::bigint AS trainers
             FROM ({}) AS records
-            {selection}
+            WHERE account_id = $1
             GROUP BY group_id, metric, mode, region
-            HAVING COUNT(DISTINCT records.account_id) >= $2
             ORDER BY group_id DESC, metric, mode, region
         "#,
             self.source()
         );
 
-        let query = sqlx::query_as(&sql);
-        let query = match account {
-            Some(id) => query.bind(id).bind(1_i64),
-            None => query
-                .bind(matches!(self, Self::Training))
-                .bind(MIN_TRAINERS),
-        };
-        Ok(query.fetch_all(db).await?)
+        Ok(sqlx::query_as(&sql).bind(account).fetch_all(db).await?)
     }
 }
 
@@ -105,33 +145,21 @@ pub(super) async fn get_luck(
     super::RecordsViewer(auth_user): super::RecordsViewer,
 ) -> Result<Json<Comparison>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let personal = query.kind.samples(&state.db, Some(&account_id)).await?;
+    let personal = query.kind.personal(&state.db, &account_id).await?;
     if personal.is_empty() {
         return Ok(Json(Comparison {
             personal,
-            community: vec![],
+            community: Community::default(),
         }));
     }
 
-    let key = format!("population:luck:{:?}", query.kind);
-    let mut community: Vec<Sample> = match cache::get(&key) {
-        Some(samples) => samples,
-        None => {
-            let samples = query.kind.samples(&state.db, None).await?;
-            if let Err(error) = cache::set(&key, &samples, Duration::from_secs(300)) {
-                tracing::warn!(%error, "Could not cache community rates");
-            }
-            samples
-        }
+    let key = match query.kind {
+        Kind::Pulls => "pulls-v1",
+        Kind::Training => "training-v1",
     };
-    community.retain(|sample| {
-        personal.iter().any(|row| {
-            row.group_id == sample.group_id
-                && row.metric == sample.metric
-                && row.mode == sample.mode
-                && row.region == sample.region
-        })
-    });
+    let mut community: Community = snapshot(&state.db, key).await?;
+    community.match_personal_groups(&personal);
+
     Ok(Json(Comparison {
         personal,
         community,
