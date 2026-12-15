@@ -40,6 +40,16 @@ async fn fixture() -> anyhow::Result<(Router, Uuid)> {
         INSERT INTO trainer_trainees VALUES ('1','jp',44);
         INSERT INTO trainer_support_roster SELECT account_id,'jp',10 FROM trainer;
         INSERT INTO trainer_gacha_pulls SELECT account_id,10,'character',CASE WHEN account_id='1' THEN 3 ELSE 1 END FROM trainer;
+        ALTER TABLE trainer_gacha_pulls
+          ADD COLUMN pulled_at timestamptz NOT NULL DEFAULT '2026-03-01 01:00+00',
+          ADD COLUMN is_free boolean NOT NULL DEFAULT FALSE;
+        UPDATE trainer_gacha_pulls SET is_free = true WHERE account_id IN ('1','13','14');
+        INSERT INTO trainer_gacha_pulls
+          SELECT account_id,10,'character',1,'2026-02-28 23:59+00',false
+          FROM trainer CROSS JOIN generate_series(1,2) WHERE account_id::int BETWEEN 2 AND 10;
+        INSERT INTO trainer_gacha_pulls
+          SELECT account_id,11,'support',1,'2026-03-01 00:01+00',true
+          FROM trainer WHERE account_id::int BETWEEN 2 AND 11;
         INSERT INTO training_runs
         SELECT account_id,100+account_id::int,101101,1,'share'||account_id,account_id='3',true,'full_replay',
           CASE account_id WHEN '5' THEN 'private' WHEN '6' THEN 'unlisted' ELSE 'public' END,
@@ -375,5 +385,26 @@ async fn records_need_a_signed_in_viewer_and_one_used_active_ingest_session() ->
         .execute(&db)
         .await?;
     assert!(!super::has_records_access(&db, viewer).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn community_pull_months_suppress_small_groups_and_exclude_private_trainers(
+) -> anyhow::Result<()> {
+    let (app, user) = fixture().await?;
+    let path = "/scout-activity";
+    let denied = send(app.clone(), "GET", path, session_of(Uuid::new_v4()), None).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+
+    let response = send(app, "GET", path, session_of(user), None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(
+        response.body,
+        serde_json::json!([
+            {"month":"2026-03","banner_id":10,"gacha_type":"character","pulls":12,"free_pulls":1,"trainers":12},
+            {"month":"2026-03","banner_id":11,"gacha_type":"support","pulls":10,"free_pulls":10,"trainers":10}
+        ])
+    );
     Ok(())
 }

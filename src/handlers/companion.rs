@@ -4,6 +4,7 @@ mod luck;
 mod population;
 mod rankings;
 mod rewards;
+mod scout_activity;
 mod training_history;
 mod training_logs;
 #[cfg(test)]
@@ -102,6 +103,7 @@ pub fn protected_router() -> Router<AppState> {
         .route("/roster/:account_id", get(get_support_roster))
         .route("/trainees/:account_id", get(get_trainees))
         .route("/gacha/:account_id", get(get_gacha_pulls))
+        .route("/scout-activity", get(scout_activity::activity))
         .route("/luck/:account_id", get(luck::get_luck))
         .route("/analytics/:account_id", get(get_analytics))
         .route("/training-logs/:account_id", get(training_logs::personal_logs))
