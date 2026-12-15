@@ -92,6 +92,7 @@ pub struct VerifyAccountRequest {
 
 #[derive(Debug, Serialize)]
 pub struct UserResponse {
+    pub records_access: bool,
     pub id: Uuid,
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,

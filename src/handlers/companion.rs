@@ -1,3 +1,16 @@
+mod access;
+mod benchmarks;
+mod luck;
+mod population;
+mod rankings;
+mod rewards;
+mod training_history;
+mod training_logs;
+#[cfg(test)]
+mod records_tests;
+
+pub(crate) use access::has_records_access;
+pub(super) use access::RecordsViewer;
 use async_trait::async_trait;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
@@ -52,6 +65,10 @@ use crate::{
 
 pub fn public_router() -> Router<AppState> {
     Router::new()
+        .route("/training-benchmarks", get(benchmarks::benchmarks))
+        .route("/population", get(population::get_population))
+        .route("/training-logs", get(training_logs::public_logs))
+        .route("/rankings", get(rankings::rankings))
         .route("/shares/runs/:share_id", get(get_public_run_share))
         .route("/shares/replays/:share_id", get(get_public_replay_share))
         .route("/cm/:account_id", get(get_cm_results))
@@ -85,7 +102,11 @@ pub fn protected_router() -> Router<AppState> {
         .route("/roster/:account_id", get(get_support_roster))
         .route("/trainees/:account_id", get(get_trainees))
         .route("/gacha/:account_id", get(get_gacha_pulls))
+        .route("/luck/:account_id", get(luck::get_luck))
         .route("/analytics/:account_id", get(get_analytics))
+        .route("/training-logs/:account_id", get(training_logs::personal_logs))
+        .route("/training-history/:account_id", get(training_history::history))
+        .route("/play-rewards/:account_id", get(rewards::history))
         .route("/runs/:account_id", get(list_runs))
         .route(
             "/runs/:account_id/:run_id",
@@ -112,6 +133,7 @@ pub fn protected_router() -> Router<AppState> {
 // ── Public / Privacy-Checked Endpoints ───────────────────────────────────────
 
 async fn get_public_run_share(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(share_id): Path<String>,
     Query(query): Query<IncludeLogQuery>,
@@ -184,6 +206,7 @@ async fn get_public_run_share(
 }
 
 async fn get_public_replay_share(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(share_id): Path<String>,
     Query(query): Query<IncludePayloadQuery>,
@@ -246,6 +269,7 @@ async fn get_public_replay_share(
 }
 
 async fn get_cm_results(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: Option<AuthenticatedUser>,
@@ -269,6 +293,7 @@ async fn get_cm_results(
 }
 
 async fn get_achievements(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: Option<AuthenticatedUser>,
@@ -291,6 +316,7 @@ async fn get_achievements(
 }
 
 async fn get_cm_chara_stats(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: Option<AuthenticatedUser>,
@@ -314,6 +340,7 @@ async fn get_cm_chara_stats(
 }
 
 async fn get_loh_results(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: Option<AuthenticatedUser>,
@@ -537,6 +564,7 @@ async fn get_tt_volume(
 }
 
 async fn get_events(
+    _: RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     Query(query): Query<EventListQuery>,
@@ -1289,7 +1317,14 @@ async fn delete_run(
     require_owner(&state, &auth_user, &account_id).await?;
     let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
 
-    sqlx::query("DELETE FROM training_runs WHERE account_id = $1 AND run_id = $2")
+    sqlx::query(
+        "WITH removed AS (
+            DELETE FROM training_runs WHERE account_id = $1 AND run_id = $2
+            RETURNING region, trained_chara_id
+        )
+        DELETE FROM trainer_play_rewards p USING removed r
+        WHERE p.account_id = $1 AND p.region = r.region AND p.trained_chara_id = r.trained_chara_id",
+    )
         .bind(&account_id)
         .bind(run_id)
         .execute(&state.db)
@@ -1863,6 +1898,7 @@ async fn delete_companion_data(
         "DELETE FROM trainer_cm_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_achievements WHERE account_id = $1",
         "DELETE FROM trainer_gacha_pulls WHERE account_id = $1",
+        "DELETE FROM trainer_play_rewards WHERE account_id = $1",
         "DELETE FROM training_runs WHERE account_id = $1",
         "DELETE FROM race_replays WHERE account_id = $1",
         "DELETE FROM trainer_run_analytics_rollup WHERE account_id = $1",

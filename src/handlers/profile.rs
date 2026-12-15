@@ -43,6 +43,7 @@ pub async fn get_profile(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: Option<AuthenticatedUser>,
+    viewer: Option<super::companion::RecordsViewer>,
     shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
 ) -> Result<Json<ProfileResponse>, AppError> {
     let is_owner = check_is_owner(&state.db, auth_user.as_ref(), &account_id).await?;
@@ -371,7 +372,11 @@ pub async fn get_profile(
         veterans
     };
 
-    let cm_results = if !is_owner && hidden.iter().any(|s| s == "cm_results") {
+    let records_visible = |section: &str| {
+        viewer.is_some() && (is_owner || !hidden.iter().any(|s| s == section))
+    };
+
+    let cm_results = if !records_visible("cm_results") {
         None
     } else {
         let rows = sqlx::query_as::<_, CmResultEntry>(
@@ -390,7 +395,7 @@ pub async fn get_profile(
         (!rows.is_empty()).then_some(rows)
     };
 
-    let achievements = if !is_owner && hidden.iter().any(|s| s == "achievements") {
+    let achievements = if !records_visible("achievements") {
         None
     } else {
         let rows = sqlx::query_as::<_, AchievementEntry>(
@@ -408,7 +413,7 @@ pub async fn get_profile(
         (!rows.is_empty()).then_some(rows)
     };
 
-    let companion_summary = if !is_owner && hidden.iter().any(|s| s == "companion_summary") {
+    let companion_summary = if !records_visible("companion_summary") {
         None
     } else {
         let summary = sqlx::query_as::<_, ProfileCompanionSummary>(
@@ -430,7 +435,7 @@ pub async fn get_profile(
         summary
     };
 
-    let loh_results = if !is_owner && hidden.iter().any(|s| s == "loh_results") {
+    let loh_results = if !records_visible("loh_results") {
         None
     } else {
         let rows = sqlx::query_as::<_, LohResultEntry>(
