@@ -252,6 +252,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sim/batch", post(proxy).layer(large()))
         .route("/api/sim/skill-impact", post(proxy).layer(large()))
         .route("/api/sim/comparison", post(proxy))
+        .route("/api/sim/career-pre-race", post(proxy))
         .route("/api/sim/optimize", post(proxy))
         .route("/api/sim/field", post(proxy))
         .route("/api/sim/teams", post(proxy))
@@ -1012,6 +1013,7 @@ mod tests {
             "/api/sim/batch",
             "/api/sim/skill-impact",
             "/api/sim/comparison",
+            "/api/sim/career-pre-race",
             "/api/sim/optimize",
             "/api/sim/field",
             "/api/sim/teams",
