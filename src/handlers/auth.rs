@@ -367,6 +367,68 @@ fn resolve_frontend_url(origin: Option<&str>) -> String {
 #[derive(Debug, Deserialize)]
 pub struct LoginParams {
     pub origin: Option<String>,
+    /// Umapyon desktop login: the port the app listens on. Only valid together with `nonce`.
+    pub loopback_port: Option<u16>,
+    /// Umapyon desktop login: echoed back so the app can match the redirect to its request.
+    pub nonce: Option<String>,
+}
+
+/// Ports the Umapyon desktop app listens on for the login redirect.
+const LOOPBACK_PORTS: std::ops::RangeInclusive<u16> = 42420..=42430;
+
+/// Where a finished login hands its token back to the Umapyon desktop app (RFC 8252 loopback).
+/// The host is always 127.0.0.1, so only the port comes from the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct LoopbackTarget {
+    port: u16,
+    nonce: String,
+}
+
+impl LoopbackTarget {
+    /// Checks the optional `loopback_port` + `nonce` login params. Both or neither.
+    fn from_params(port: Option<u16>, nonce: Option<&str>) -> Result<Option<Self>, AppError> {
+        let (port, nonce) = match (port, nonce) {
+            (None, None) => return Ok(None),
+            (Some(port), Some(nonce)) => (port, nonce),
+            _ => {
+                return Err(AppError::BadRequest(
+                    "loopback_port and nonce must be sent together".into(),
+                ))
+            }
+        };
+        if !LOOPBACK_PORTS.contains(&port) {
+            return Err(AppError::BadRequest("loopback_port is out of range".into()));
+        }
+        let nonce_ok = (16..=128).contains(&nonce.len())
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !nonce_ok {
+            return Err(AppError::BadRequest("nonce is invalid".into()));
+        }
+        Ok(Some(Self {
+            port,
+            nonce: nonce.to_owned(),
+        }))
+    }
+
+    /// The URL the browser is sent to after login, carrying the session token.
+    fn callback_url(&self, token: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/auth/callback?token={}&nonce={}",
+            self.port,
+            urlencoding::encode(token),
+            urlencoding::encode(&self.nonce)
+        )
+    }
+}
+
+/// What a started login needs to remember until the provider redirects back.
+#[derive(Debug, Serialize, Deserialize)]
+struct LoginState {
+    provider: String,
+    origin: Option<String>,
+    loopback: Option<LoopbackTarget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -399,6 +461,7 @@ async fn login(
     Path(provider): Path<String>,
     Query(params): Query<LoginParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let loopback = LoopbackTarget::from_params(params.loopback_port, params.nonce.as_deref())?;
     let config = provider_config(&provider)?;
     let client = build_oauth_client(&provider, &config, &state)?;
 
@@ -409,14 +472,14 @@ async fn login(
     let (auth_url, csrf_state) = auth_request.url();
 
     // Store CSRF state in cache (5 min TTL).
-    // Value format: "<provider>" or "<provider>|<origin>" when an origin is given.
-    let cache_val = match params.origin.as_deref() {
-        Some(origin) => format!("{}|{}", provider, origin),
-        None => provider.clone(),
+    let login_state = LoginState {
+        provider: provider.clone(),
+        origin: params.origin,
+        loopback,
     };
     let _ = crate::cache::set(
         &format!("oauth_state:{}", csrf_state.secret()),
-        &cache_val,
+        &login_state,
         std::time::Duration::from_secs(300),
     );
 
@@ -435,22 +498,9 @@ async fn callback(
     Query(params): Query<CallbackParams>,
 ) -> Result<Redirect, AppError> {
     // Validate CSRF state
-    let cached_val: Option<String> = crate::cache::get(&format!("oauth_state:{}", params.state));
-    let (cached_provider, login_origin) = match cached_val.as_deref() {
-        Some(v) => {
-            if let Some((p, o)) = v.split_once('|') {
-                (p.to_string(), Some(o.to_string()))
-            } else {
-                (v.to_string(), None)
-            }
-        }
-        None => {
-            return Err(AppError::BadRequest(
-                "Invalid or expired OAuth state".into(),
-            ));
-        }
-    };
-    if cached_provider != provider {
+    let login_state: LoginState = crate::cache::get(&format!("oauth_state:{}", params.state))
+        .ok_or_else(|| AppError::BadRequest("Invalid or expired OAuth state".into()))?;
+    if login_state.provider != provider {
         return Err(AppError::BadRequest(
             "Invalid or expired OAuth state".into(),
         ));
@@ -598,13 +648,15 @@ async fn callback(
         userinfo.display_name.as_deref().unwrap_or("unknown")
     );
 
-    // Redirect to frontend with token
-    let frontend_url = resolve_frontend_url(login_origin.as_deref());
-    let redirect_url = format!(
-        "{}/auth/callback?token={}",
-        frontend_url,
-        urlencoding::encode(&token)
-    );
+    // Redirect to the desktop app on loopback, or to the frontend, with the token
+    let redirect_url = match &login_state.loopback {
+        Some(loopback) => loopback.callback_url(&token),
+        None => format!(
+            "{}/auth/callback?token={}",
+            resolve_frontend_url(login_state.origin.as_deref()),
+            urlencoding::encode(&token)
+        ),
+    };
 
     Ok(Redirect::temporary(&redirect_url))
 }
@@ -1928,5 +1980,47 @@ mod tests {
 
         assert_eq!(unverified.verified_email(), None);
         assert_eq!(verified.verified_email(), Some("owner@example.com"));
+    }
+
+    #[test]
+    fn loopback_params_are_validated() {
+        let nonce = "abcDEF012_-abcdef";
+        let ok = |port, nonce| LoopbackTarget::from_params(port, nonce).is_ok();
+
+        assert_eq!(LoopbackTarget::from_params(None, None).unwrap(), None);
+        assert_eq!(
+            LoopbackTarget::from_params(Some(42420), Some(nonce)).unwrap(),
+            Some(LoopbackTarget {
+                port: 42420,
+                nonce: nonce.into()
+            })
+        );
+        let (short, longest, too_long) = ("a".repeat(15), "a".repeat(128), "a".repeat(129));
+        assert!(ok(Some(42430), Some(&longest)));
+
+        // Only together
+        assert!(!ok(Some(42420), None));
+        assert!(!ok(None, Some(nonce)));
+        // Port range
+        assert!(!ok(Some(42419), Some(nonce)));
+        assert!(!ok(Some(42431), Some(nonce)));
+        // Nonce length and charset
+        assert!(!ok(Some(42420), Some(&short)));
+        assert!(!ok(Some(42420), Some(&too_long)));
+        assert!(!ok(Some(42420), Some("abcdefghijklmno&p")));
+        assert!(!ok(Some(42420), Some("abcdefghijklmnoé")));
+    }
+
+    #[test]
+    fn loopback_callback_url_points_at_127_0_0_1() {
+        let target = LoopbackTarget {
+            port: 42425,
+            nonce: "nonce_value-0123".into(),
+        };
+
+        assert_eq!(
+            target.callback_url("a.b+c/d="),
+            "http://127.0.0.1:42425/auth/callback?token=a.b%2Bc%2Fd%3D&nonce=nonce_value-0123"
+        );
     }
 }
