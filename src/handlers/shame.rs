@@ -20,10 +20,11 @@ use crate::{
     AppState,
 };
 
-const FAN_GAIN_RATE_EVIDENCE_LIFETIME_MIN: f64 = 50_000.0;
-const FAN_GAIN_RATE_EVIDENCE_PEAK_MIN: f64 = 180_000.0;
-const FAN_GAIN_RATE_EVIDENCE_HIGH_LIFETIME: f64 = 80_000.0;
-const FAN_GAIN_RATE_EVIDENCE_HIGH_PEAK: f64 = 300_000.0;
+const FAN_GAIN_RATE_EVIDENCE_LIFETIME_MIN: f64 = 75_000.0;
+const FAN_GAIN_RATE_EVIDENCE_PEAK_MIN: f64 = 130_000.0;
+const FAN_GAIN_RATE_EVIDENCE_HIGH_LIFETIME: f64 = 110_000.0;
+const FAN_GAIN_RATE_EVIDENCE_HIGH_PEAK: f64 = 200_000.0;
+const FAN_GAIN_RATE_EVIDENCE_MIN_CAREERS: i32 = 10;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -55,6 +56,12 @@ pub struct HallParams {
     /// Optional search by viewer_id/current circle_id or trainer/current
     /// circle name (case-insensitive partial)
     pub query: Option<String>,
+    /// Include accounts marked banned/deleted on `trainer.is_deleted_or_banned`
+    /// (default false)
+    pub include_banned: Option<bool>,
+    /// Include accounts flagged abandoned after 14+ days without fan gain and
+    /// login or snapshot presence (default false)
+    pub include_abandoned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +71,10 @@ pub struct HallEntry {
     pub circle_id: Option<i64>,
     pub circle_name: Option<String>,
     pub circle_monthly_rank: Option<i32>,
+    pub is_banned: bool,
+    pub is_abandoned: bool,
+    pub last_active_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_login_at: Option<chrono::DateTime<chrono::Utc>>,
     pub first_seen: chrono::DateTime<chrono::Utc>,
     pub last_seen: chrono::DateTime<chrono::Utc>,
     pub days_observed: i32,
@@ -145,6 +156,10 @@ impl<'r> FromRow<'r, PgRow> for HallEntry {
             circle_id: row.try_get("circle_id")?,
             circle_name: row.try_get("circle_name")?,
             circle_monthly_rank: row.try_get("circle_monthly_rank")?,
+            is_banned: row.try_get("is_banned")?,
+            is_abandoned: row.try_get("is_abandoned")?,
+            last_active_at: row.try_get("last_active_at")?,
+            last_login_at: row.try_get("last_login_at")?,
             first_seen: row.try_get("first_seen")?,
             last_seen: row.try_get("last_seen")?,
             days_observed: row.try_get("days_observed")?,
@@ -262,6 +277,12 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
         "Names and circles can be old. The viewer_id is the account id.".to_string(),
         "These numbers describe the account, not who was playing it.".to_string(),
     ];
+    if entry.is_banned {
+        caveats.push("This account is marked as banned or deleted.".to_string());
+    }
+    if entry.is_abandoned {
+        caveats.push("This account has been inactive for 14+ days.".to_string());
+    }
 
     let impossible_short = bucket_count(&entry.career_length_buckets, 0)
         + bucket_count(&entry.career_length_buckets, 1);
@@ -281,18 +302,27 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
     };
 
     if entry.short_high_fan_careers > 0 || entry.short_fan_gain_score >= 8.0 {
+        let repeated_short_high_fan =
+            entry.short_high_fan_careers >= 3 || entry.short_fan_gain_score >= 8.0;
         reasons.push(EvidenceReason {
             key: "short_high_fan_careers".to_string(),
             label: "Very short high-fan trainings".to_string(),
             severity: if entry.short_fan_gain_score >= 35.0 || entry.short_high_fan_careers >= 10 {
                 "critical"
-            } else {
+            } else if repeated_short_high_fan {
                 "high"
+            } else {
+                "medium"
             }
             .to_string(),
-            confidence: "strong".to_string(),
+            confidence: if repeated_short_high_fan {
+                "strong"
+            } else {
+                "medium"
+            }
+            .to_string(),
             message: format!(
-                "{} training finish(es) were under 15 minutes and gained a lot of fans.",
+                "{} confirmed short high-fan training window(s) stayed under 15 minutes even after snapshot lag slack.",
                 entry.short_high_fan_careers
             ),
             display_value: format!(
@@ -306,28 +336,30 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
 
     if short_total > 0 && has_trusted_short_samples {
         let strong_short_gain = entry.short_career_p95_fan_gain >= 700_000.0;
+        let repeated_strong_short =
+            strong_short_gain && (entry.short_high_fan_careers >= 3 || impossible_short >= 3);
         let high_volume_short = short_total >= 10 && short_ratio >= 0.10;
         reasons.push(EvidenceReason {
             key: "career_length_distribution".to_string(),
             label: "Very short trainings".to_string(),
-            severity: if strong_short_gain && impossible_short > 0 {
+            severity: if repeated_strong_short && impossible_short > 0 {
                 "high"
-            } else if high_volume_short {
+            } else if high_volume_short || (strong_short_gain && impossible_short > 0) {
                 "medium"
             } else {
                 "low"
             }
             .to_string(),
-            confidence: if strong_short_gain {
+            confidence: if repeated_strong_short {
                 "strong"
-            } else if high_volume_short {
+            } else if high_volume_short || strong_short_gain {
                 "medium"
             } else {
                 "contextual"
             }
             .to_string(),
             message: format!(
-                "{} trusted training sample(s) were under 15 minutes; {} were under 10 minutes.",
+                "{} confirmed training sample(s) were under 15 minutes; {} were under 10 minutes.",
                 short_total, impossible_short
             ),
             display_value: format!(
@@ -337,7 +369,7 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
                 format_duration(entry.avg_career_length_last20_seconds.round() as i64)
             ),
             caveat: Some(
-                "A short training can be an abandoned run. Short plus high fan gain matters more."
+                "A short training can be an abandoned run. Repeated short runs with high fan gain matter most."
                     .to_string(),
             ),
         });
@@ -366,8 +398,8 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
 
     let has_repeated_peak_fan_rate = entry.high_fan_rate_windows >= 2
         && entry.peak_fans_per_minute >= FAN_GAIN_RATE_EVIDENCE_PEAK_MIN;
-    let has_sustained_fan_rate =
-        entry.fans_per_active_minute >= FAN_GAIN_RATE_EVIDENCE_LIFETIME_MIN;
+    let has_sustained_fan_rate = entry.total_careers >= FAN_GAIN_RATE_EVIDENCE_MIN_CAREERS
+        && entry.fans_per_active_minute >= FAN_GAIN_RATE_EVIDENCE_LIFETIME_MIN;
     if has_repeated_peak_fan_rate || has_sustained_fan_rate {
         let display_value = if entry.high_fan_rate_windows > 0 {
             format!(
@@ -399,7 +431,8 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
             .to_string(),
             confidence: "medium".to_string(),
             message: if has_repeated_peak_fan_rate {
-                "Fans went up unusually fast across multiple trusted snapshot windows.".to_string()
+                "Fans went up unusually fast across multiple independent snapshot windows."
+                    .to_string()
             } else {
                 "Fans went up unusually fast across the trusted active-time total.".to_string()
             },
@@ -414,18 +447,13 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
         reasons.push(EvidenceReason {
             key: "career_fan_gain_quantization".to_string(),
             label: "Repeated fan gains".to_string(),
-            severity: if probes.career_fan_gain_score >= 6.0 {
-                "high"
-            } else {
+            severity: if probes.career_fan_gain_score >= 4.0 {
                 "medium"
+            } else {
+                "low"
             }
             .to_string(),
-            confidence: if probes.career_fan_gain_score >= 7.0 {
-                "strong"
-            } else {
-                "medium"
-            }
-            .to_string(),
+            confidence: "medium".to_string(),
             message: "Many trainings gained almost the same number of fans."
                 .to_string(),
             display_value: format!(
@@ -435,7 +463,7 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
                 probes.career_fan_gain_samples
             ),
             caveat: Some(
-                "Repeated numbers are only a clue. They matter more with short trainings or fast fan gain."
+                "Repeated numbers are only a clue. Running the same farm route can produce tight fan totals."
                     .to_string(),
             ),
         });
@@ -556,10 +584,10 @@ fn build_evidence_summary(entry: &HallEntry) -> EvidenceSummary {
             severity: if probes.schedule_shape_score >= 4.5 { "medium" } else { "low" }
                 .to_string(),
             confidence: "contextual".to_string(),
-            message: "The account plays at very even times, including nights or similar weekday/weekend hours."
+            message: "The account stays active across all hours with little sleep gap, or plays evenly across weekdays and weekends."
                 .to_string(),
             display_value: format!(
-                "similarity {:.2}, entropy {:.2}, night {}",
+                "similarity {:.2}, entropy {:.2}, quietest 4h {}",
                 probes.weekday_weekend_similarity,
                 probes.hourly_entropy,
                 format_percent(probes.night_active_ratio)
@@ -788,7 +816,7 @@ fn classify_verdict(entry: &HallEntry, reasons: &[EvidenceReason]) -> String {
             .iter()
             .all(|reason| reason.confidence == "contextual");
 
-    if has_strong_automation {
+    if has_strong_automation && (entry.suspicion_score >= 40 || entry.short_high_fan_careers >= 3) {
         "strong_automation_signal".to_string()
     } else if entry.suspicion_score >= 80 {
         "very_high_suspicion".to_string()
@@ -863,6 +891,10 @@ mod tests {
             circle_id: None,
             circle_name: None,
             circle_monthly_rank: None,
+            is_banned: false,
+            is_abandoned: false,
+            last_active_at: Some(ts("2026-05-20T00:00:00Z")),
+            last_login_at: Some(ts("2026-05-20T00:00:00Z")),
             first_seen: ts("2026-05-01T00:00:00Z"),
             last_seen: ts("2026-05-20T00:00:00Z"),
             days_observed: 20,
@@ -988,15 +1020,28 @@ mod tests {
     }
 
     #[test]
-    fn trusted_short_samples_can_still_surface_career_distribution() {
-        let mut entry = entry_with_defaults();
-        entry.total_careers = 20;
-        entry.career_length_buckets[0] = 2;
-        entry.career_length_buckets[2] = 4;
-        entry.short_career_p95_fan_gain = 850_000.0;
-        entry.short_career_max_fan_gain = 900_000.0;
+    fn trusted_short_samples_require_repetition_for_strong_confidence() {
+        let mut single_blip = entry_with_defaults();
+        single_blip.total_careers = 20;
+        single_blip.career_length_buckets[0] = 1;
+        single_blip.short_high_fan_careers = 1;
+        single_blip.short_fan_gain_score = 2.0;
+        single_blip.short_career_p95_fan_gain = 850_000.0;
+        single_blip.short_career_max_fan_gain = 900_000.0;
 
-        let summary = build_evidence_summary(&entry);
+        let blip_summary = build_evidence_summary(&single_blip);
+        assert_ne!(blip_summary.verdict, "strong_automation_signal");
+
+        let mut repeated = entry_with_defaults();
+        repeated.total_careers = 20;
+        repeated.career_length_buckets[0] = 3;
+        repeated.career_length_buckets[2] = 4;
+        repeated.short_high_fan_careers = 4;
+        repeated.short_fan_gain_score = 12.0;
+        repeated.short_career_p95_fan_gain = 850_000.0;
+        repeated.short_career_max_fan_gain = 900_000.0;
+
+        let summary = build_evidence_summary(&repeated);
         let reason = summary
             .reasons
             .iter()
@@ -1005,6 +1050,7 @@ mod tests {
 
         assert_eq!(reason.confidence, "strong");
         assert_eq!(reason.severity, "high");
+        assert_eq!(summary.verdict, "strong_automation_signal");
     }
 
     #[test]
@@ -1024,8 +1070,8 @@ mod tests {
     #[test]
     fn extreme_attributed_fan_rate_still_surfaces() {
         let mut entry = entry_with_defaults();
-        entry.peak_fans_per_minute = 320_000.0;
-        entry.fans_per_active_minute = 90_000.0;
+        entry.peak_fans_per_minute = 220_000.0;
+        entry.fans_per_active_minute = 115_000.0;
 
         let summary = build_evidence_summary(&entry);
         let reason = summary
@@ -1041,7 +1087,7 @@ mod tests {
     #[test]
     fn single_peak_fan_rate_does_not_surface_without_repetition() {
         let mut entry = entry_with_defaults();
-        entry.peak_fans_per_minute = 320_000.0;
+        entry.peak_fans_per_minute = 220_000.0;
         entry.high_fan_rate_windows = 1;
 
         let summary = build_evidence_summary(&entry);
@@ -1055,7 +1101,7 @@ mod tests {
     #[test]
     fn repeated_peak_fan_rate_surfaces_with_window_count() {
         let mut entry = entry_with_defaults();
-        entry.peak_fans_per_minute = 320_000.0;
+        entry.peak_fans_per_minute = 220_000.0;
         entry.high_fan_rate_windows = 3;
 
         let summary = build_evidence_summary(&entry);
@@ -1070,30 +1116,124 @@ mod tests {
     }
 
     #[test]
-    fn loud_probe_metrics_surface_as_automation_evidence() {
+    fn repeated_fan_gain_quantization_alone_does_not_trigger_strong_automation_verdict() {
         let mut entry = entry_with_defaults();
-        entry.probe_score = 18.0;
+        entry.probe_score = 10.0;
         entry.probe_metrics.career_fan_gain_samples = 24;
         entry.probe_metrics.career_fan_gain_mode_share = 0.82;
         entry.probe_metrics.career_fan_gain_cv = 0.08;
-        entry.probe_metrics.career_fan_gain_score = 7.5;
+        entry.probe_metrics.career_fan_gain_score = 5.0;
         entry.probe_metrics.max_zero_idle_fan_gain_streak = 20;
         entry.probe_metrics.max_zero_idle_active_seconds = 3 * 3600;
-        entry.probe_metrics.zero_idle_score = 5.8;
+        entry.probe_metrics.zero_idle_score = 5.0;
         entry.suspicion_score = 72;
 
         let summary = build_evidence_summary(&entry);
 
-        assert_eq!(summary.verdict, "strong_automation_signal");
+        assert_eq!(summary.verdict, "suspicious");
         assert!(summary
             .reasons
             .iter()
             .any(|reason| reason.key == "career_fan_gain_quantization"
-                && reason.confidence == "strong"));
+                && reason.confidence == "medium"));
         assert!(summary
             .reasons
             .iter()
             .any(|reason| reason.key == "zero_idle_streak"));
+    }
+
+    #[test]
+    fn hall_page_excludes_banned_and_abandoned_by_default_and_supports_opt_in() {
+        let mut active = entry_with_defaults();
+        active.viewer_id = 1;
+        active.trainer_name = Some("ActiveBot".to_string());
+        active.suspicion_score = 85;
+        active.is_suspicious = true;
+        active.attach_evidence();
+
+        let mut banned = entry_with_defaults();
+        banned.viewer_id = 2;
+        banned.trainer_name = Some("BannedBot".to_string());
+        banned.suspicion_score = 95;
+        banned.is_suspicious = true;
+        banned.is_banned = true;
+        banned.attach_evidence();
+
+        let mut abandoned = entry_with_defaults();
+        abandoned.viewer_id = 3;
+        abandoned.trainer_name = Some("AbandonedBot".to_string());
+        abandoned.suspicion_score = 90;
+        abandoned.is_suspicious = true;
+        abandoned.is_abandoned = true;
+        abandoned.attach_evidence();
+
+        let entries = vec![banned.clone(), abandoned.clone(), active.clone()];
+        let by_viewer = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.viewer_id, idx))
+            .collect();
+        let default_hall_indices = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                !e.is_banned
+                    && !e.is_abandoned
+                    && e.suspicion_score >= SUSPICIOUS_SCORE_THRESHOLD
+                    && e.days_observed >= 3
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let snapshot = ShameSnapshot {
+            entries,
+            default_hall_indices,
+            by_viewer,
+            daily: HashMap::new(),
+            heatmap: HashMap::new(),
+            top_sessions: HashMap::new(),
+            short_career_snapshots: HashMap::new(),
+            last_refreshed_at: None,
+        };
+
+        let default_page =
+            snapshot.hall_page(SUSPICIOUS_SCORE_THRESHOLD, 3, "", None, false, false, 0, 50);
+        assert_eq!(default_page.total, 1);
+        assert_eq!(default_page.entries[0].viewer_id, 1);
+
+        let with_banned =
+            snapshot.hall_page(SUSPICIOUS_SCORE_THRESHOLD, 3, "", None, true, false, 0, 50);
+        assert_eq!(with_banned.total, 2);
+        assert_eq!(with_banned.entries[0].viewer_id, 2);
+        assert!(with_banned.entries[0].is_banned);
+
+        let with_abandoned =
+            snapshot.hall_page(SUSPICIOUS_SCORE_THRESHOLD, 3, "", None, false, true, 0, 50);
+        assert_eq!(with_abandoned.total, 2);
+        assert_eq!(with_abandoned.entries[0].viewer_id, 3);
+        assert!(with_abandoned.entries[0].is_abandoned);
+
+        let with_both =
+            snapshot.hall_page(SUSPICIOUS_SCORE_THRESHOLD, 3, "", None, true, true, 0, 50);
+        assert_eq!(with_both.total, 3);
+
+        // Direct viewer report stays readable for banned and abandoned accounts.
+        let banned_report = snapshot.viewer_report(2, 60);
+        let banned_score = banned_report.score.unwrap();
+        assert!(banned_score.is_banned);
+        assert!(banned_score
+            .evidence
+            .caveats
+            .iter()
+            .any(|c| c.contains("banned or deleted")));
+
+        let abandoned_report = snapshot.viewer_report(3, 60);
+        let abandoned_score = abandoned_report.score.unwrap();
+        assert!(abandoned_score.is_abandoned);
+        assert!(abandoned_score
+            .evidence
+            .caveats
+            .iter()
+            .any(|c| c.contains("inactive for 14+ days")));
     }
 
     #[test]
@@ -1156,6 +1296,8 @@ async fn get_hall_of_shame(
     let min_score = params.min_score.unwrap_or(SUSPICIOUS_SCORE_THRESHOLD);
     let min_days = params.min_days.unwrap_or(3);
     let sort_by = params.sort_by.as_deref().unwrap_or("");
+    let include_banned = params.include_banned.unwrap_or(false);
+    let include_abandoned = params.include_abandoned.unwrap_or(false);
     let query_filter = params
         .query
         .as_ref()
@@ -1176,6 +1318,8 @@ async fn get_hall_of_shame(
             min_days,
             sort_by,
             query_filter.as_deref(),
+            include_banned,
+            include_abandoned,
             page,
             limit,
         );
@@ -1203,12 +1347,14 @@ async fn get_hall_of_shame(
         })?;
 
     let cache_key = format!(
-        "shame:hall:p={}:l={}:s={}:ms={}:md={}:q={}",
+        "shame:hall:p={}:l={}:s={}:ms={}:md={}:ib={}:ia={}:q={}",
         page,
         limit,
         sort_by,
         min_score,
         min_days,
+        include_banned,
+        include_abandoned,
         query_filter.as_deref().unwrap_or(""),
     );
     if let Some(mut cached) = cache::get::<HallResponse>(&cache_key) {
@@ -1272,6 +1418,12 @@ async fn get_hall_of_shame(
         "s.suspicion_score >= $1".to_string(),
         "s.days_observed >= $2".to_string(),
     ];
+    if !include_banned {
+        where_clauses.push("NOT s.is_banned".to_string());
+    }
+    if !include_abandoned {
+        where_clauses.push("NOT s.is_abandoned".to_string());
+    }
     let mut bind_idx = 3;
     if let Some(q) = &query_filter {
         if q.chars().all(|c| c.is_ascii_digit()) {
@@ -1300,6 +1452,8 @@ async fn get_hall_of_shame(
               s.circle_id,
               s.circle_name,
               s.circle_monthly_rank,
+              s.is_banned, s.is_abandoned,
+              s.last_active_at, s.last_login_at,
               s.first_seen, s.last_seen,
               s.days_observed, s.days_active,
               s.total_active_seconds, s.total_fan_gain, s.total_careers,
@@ -1605,6 +1759,8 @@ async fn get_viewer_report(
               s.circle_id,
               s.circle_name,
               s.circle_monthly_rank,
+              s.is_banned, s.is_abandoned,
+              s.last_active_at, s.last_login_at,
               s.first_seen, s.last_seen,
               s.days_observed, s.days_active,
               s.total_active_seconds, s.total_fan_gain, s.total_careers,
@@ -1849,6 +2005,8 @@ async fn rebuild_snapshot_inner(
         r#"SELECT
               s.viewer_id, s.trainer_name, s.circle_id, s.circle_name,
               s.circle_monthly_rank,
+              s.is_banned, s.is_abandoned,
+              s.last_active_at, s.last_login_at,
               s.first_seen, s.last_seen,
               s.days_observed, s.days_active,
               s.total_active_seconds, s.total_fan_gain, s.total_careers,
@@ -1975,7 +2133,10 @@ async fn rebuild_snapshot_inner(
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                entry.suspicion_score >= SUSPICIOUS_SCORE_THRESHOLD && entry.days_observed >= 3
+                !entry.is_banned
+                    && !entry.is_abandoned
+                    && entry.suspicion_score >= SUSPICIOUS_SCORE_THRESHOLD
+                    && entry.days_observed >= 3
             })
             .map(|(i, _)| i)
             .collect();
@@ -2054,6 +2215,8 @@ impl ShameSnapshot {
         min_days: i32,
         sort_by: &str,
         query: Option<&str>,
+        include_banned: bool,
+        include_abandoned: bool,
         page: i64,
         limit: i64,
     ) -> HallResponse {
@@ -2062,18 +2225,25 @@ impl ShameSnapshot {
             .filter(|q| q.chars().all(|c| c.is_ascii_digit()))
             .and_then(|q| q.parse().ok());
         let query_folded: Option<String> = query.filter(|_| query_numeric.is_none()).map(fold_name);
-
-        let mut filtered: Vec<usize> = if sort_by.is_empty()
+        let is_default_query = sort_by.is_empty()
             && query.is_none()
+            && !include_banned
+            && !include_abandoned
             && min_score == SUSPICIOUS_SCORE_THRESHOLD
-            && min_days == 3
-        {
+            && min_days == 3;
+
+        let mut filtered: Vec<usize> = if is_default_query {
             self.default_hall_indices.clone()
         } else {
             self.entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.suspicion_score >= min_score && e.days_observed >= min_days)
+                .filter(|(_, e)| {
+                    (include_banned || !e.is_banned)
+                        && (include_abandoned || !e.is_abandoned)
+                        && e.suspicion_score >= min_score
+                        && e.days_observed >= min_days
+                })
                 .filter(|(_, e)| match (&query_numeric, &query_folded) {
                     (Some(id), _) => e.viewer_id == *id || e.circle_id == Some(*id),
                     (_, Some(q)) => {
@@ -2201,11 +2371,7 @@ impl ShameSnapshot {
                     .then(b.max_session_seconds.cmp(&a.max_session_seconds))
             }),
         };
-        if !(sort_by.is_empty()
-            && query.is_none()
-            && min_score == SUSPICIOUS_SCORE_THRESHOLD
-            && min_days == 3)
-        {
+        if !is_default_query {
             filtered.sort_by(|&i, &j| cmp(&self.entries[i], &self.entries[j]));
         }
 
