@@ -19,6 +19,7 @@ mod club_rank;
 mod database;
 mod database_maintenance;
 mod errors;
+mod extended_factors;
 mod handlers;
 mod middleware;
 mod models;

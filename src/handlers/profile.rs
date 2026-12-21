@@ -234,10 +234,13 @@ pub async fn get_profile(
     // 7) Inheritance
     let inheritance_sql =
         format!("SELECT {INHERITANCE_SELECT_COLUMNS} FROM inheritance WHERE account_id = $1");
-    let inheritance = sqlx::query_as::<_, Inheritance>(&inheritance_sql)
+    let mut inheritance = sqlx::query_as::<_, Inheritance>(&inheritance_sql)
         .bind(&account_id)
         .fetch_optional(&state.db)
         .await?;
+    if let Some(ref mut inh) = inheritance {
+        inh.apply_extended_factors();
+    }
 
     // 8) Support card
     let support_card_sql =
@@ -329,10 +332,13 @@ pub async fn get_profile(
         "vc.account_id = $1",
         "ORDER BY is_pinned DESC, vc.rank_score DESC NULLS LAST",
     );
-    let veterans = sqlx::query_as::<_, VeteranCharacter>(&veteran_sql)
+    let mut veterans = sqlx::query_as::<_, VeteranCharacter>(&veteran_sql)
         .bind(&account_id)
         .fetch_all(&state.db)
         .await?;
+    for vet in &mut veterans {
+        crate::extended_factors::normalize_veteran_factors(vet);
+    }
 
     // Apply per-section visibility for non-owners
     let hidden = &visibility.hidden_sections;
@@ -502,6 +508,7 @@ async fn get_veteran(
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("Veteran not found".into()))?;
+    crate::extended_factors::normalize_veteran_factors(&mut veteran);
 
     let is_owner = check_is_owner(&state.db, auth_user.as_ref(), &veteran.account_id).await?;
     let visibility = get_privacy_settings(&state.db, &veteran.account_id).await?;

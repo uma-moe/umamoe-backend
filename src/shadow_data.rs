@@ -1681,6 +1681,7 @@ mod tests {
                 green_stars_sum: 9,
                 white_stars_sum: 20,
                 affinity_score: Some(100),
+                extended_factors: None,
             }),
             support_card: Some(SupportCard {
                 account_id: req_aid.into(),
@@ -1852,6 +1853,7 @@ mod tests {
                     green_stars_sum: 9,
                     white_stars_sum: 10,
                     affinity_score: None,
+                    extended_factors: None,
                 }),
                 support_card: Some(SupportCard {
                     account_id: "987654321098".into(),

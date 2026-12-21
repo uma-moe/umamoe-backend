@@ -58,7 +58,18 @@ async fn inheritance_share(state: &AppState, account_id: &str) -> Result<Respons
             i.main_pink_factors,
             i.main_green_factors,
             i.main_white_factors,
-            i.main_white_count
+            i.main_white_count,
+            i.left_blue_factors,
+            i.left_pink_factors,
+            i.left_green_factors,
+            i.left_white_factors,
+            i.left_white_count,
+            i.right_blue_factors,
+            i.right_pink_factors,
+            i.right_green_factors,
+            i.right_white_factors,
+            i.right_white_count,
+            i.extended_factors
         FROM trainer t
         INNER JOIN inheritance i ON t.account_id = i.account_id
         WHERE t.account_id = $1
@@ -79,24 +90,66 @@ async fn inheritance_share(state: &AppState, account_id: &str) -> Result<Respons
         }
     };
 
-    // Extract data from the row
+    // Extract data from the row and apply any extended_factors upgrades
     let trainer_name: String = row.get("trainer_name");
-    let main_parent_id: i32 = row.get("main_parent_id");
-    let parent_left_id: i32 = row.get("parent_left_id");
-    let parent_right_id: i32 = row.get("parent_right_id");
-    let parent_rank: i32 = row.get("parent_rank");
-    let parent_rarity: i32 = row.get("parent_rarity");
-    let win_count: i32 = row.get("win_count");
-    let white_count: i32 = row.get("white_count");
-    let blue_sparks: Vec<i32> = row.get("blue_sparks");
-    let pink_sparks: Vec<i32> = row.get("pink_sparks");
-    let green_sparks: Vec<i32> = row.get("green_sparks");
-    let white_sparks: Vec<i32> = row.get("white_sparks");
-    let main_blue_factors: i32 = row.get("main_blue_factors");
-    let main_pink_factors: i32 = row.get("main_pink_factors");
-    let main_green_factors: i32 = row.get("main_green_factors");
-    let main_white_factors: Vec<i32> = row.get("main_white_factors");
-    let main_white_count: i32 = row.get("main_white_count");
+    let mut inheritance = crate::models::Inheritance {
+        inheritance_id: row.get("inheritance_id"),
+        account_id: account_id.to_string(),
+        main_parent_id: row.get("main_parent_id"),
+        parent_left_id: row.get("parent_left_id"),
+        parent_right_id: row.get("parent_right_id"),
+        parent_rank: row.get("parent_rank"),
+        parent_rarity: row.get("parent_rarity"),
+        blue_sparks: row.get("blue_sparks"),
+        pink_sparks: row.get("pink_sparks"),
+        green_sparks: row.get("green_sparks"),
+        white_sparks: row.get("white_sparks"),
+        win_count: row.get("win_count"),
+        white_count: row.get("white_count"),
+        main_blue_factors: row.get("main_blue_factors"),
+        main_pink_factors: row.get("main_pink_factors"),
+        main_green_factors: row.get("main_green_factors"),
+        main_white_factors: row.get("main_white_factors"),
+        main_white_count: row.get("main_white_count"),
+        left_blue_factors: row.try_get("left_blue_factors").unwrap_or_default(),
+        left_pink_factors: row.try_get("left_pink_factors").unwrap_or_default(),
+        left_green_factors: row.try_get("left_green_factors").unwrap_or_default(),
+        left_white_factors: row.try_get("left_white_factors").unwrap_or_default(),
+        left_white_count: row.try_get("left_white_count").unwrap_or_default(),
+        right_blue_factors: row.try_get("right_blue_factors").unwrap_or_default(),
+        right_pink_factors: row.try_get("right_pink_factors").unwrap_or_default(),
+        right_green_factors: row.try_get("right_green_factors").unwrap_or_default(),
+        right_white_factors: row.try_get("right_white_factors").unwrap_or_default(),
+        right_white_count: row.try_get("right_white_count").unwrap_or_default(),
+        main_win_saddles: vec![],
+        left_win_saddles: vec![],
+        right_win_saddles: vec![],
+        race_results: vec![],
+        blue_stars_sum: 0,
+        pink_stars_sum: 0,
+        green_stars_sum: 0,
+        white_stars_sum: 0,
+        affinity_score: None,
+        extended_factors: row.try_get("extended_factors").ok().flatten(),
+    };
+    inheritance.apply_extended_factors();
+
+    let main_parent_id = inheritance.main_parent_id;
+    let parent_left_id = inheritance.parent_left_id;
+    let parent_right_id = inheritance.parent_right_id;
+    let parent_rank = inheritance.parent_rank;
+    let parent_rarity = inheritance.parent_rarity;
+    let win_count = inheritance.win_count;
+    let white_count = inheritance.white_count;
+    let blue_sparks = inheritance.blue_sparks;
+    let pink_sparks = inheritance.pink_sparks;
+    let green_sparks = inheritance.green_sparks;
+    let white_sparks = inheritance.white_sparks;
+    let main_blue_factors = inheritance.main_blue_factors;
+    let main_pink_factors = inheritance.main_pink_factors;
+    let main_green_factors = inheritance.main_green_factors;
+    let main_white_factors = inheritance.main_white_factors;
+    let main_white_count = inheritance.main_white_count;
 
     // Get character names (you'll need to create this mapping)
     let character_name = get_character_name(main_parent_id);

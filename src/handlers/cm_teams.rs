@@ -929,6 +929,7 @@ struct ParsedCaptureRunner {
     skills: Vec<SignatureSkill>,
     raw_deck: Vec<Value>,
     raw_parents: Vec<Value>,
+    raw_factor_extends: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -1052,6 +1053,11 @@ fn parse_capture_runner(
 
     let raw_deck = obj.get("support_card_list")?.as_array()?.clone();
     let raw_parents = obj.get("succession_chara_array")?.as_array()?.clone();
+    let raw_factor_extends = obj
+        .get("factor_extend_array")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
 
     Some(ParsedCaptureRunner {
         trained_chara_id,
@@ -1072,6 +1078,7 @@ fn parse_capture_runner(
         skills,
         raw_deck,
         raw_parents,
+        raw_factor_extends,
     })
 }
 
@@ -1204,6 +1211,11 @@ fn project_pending_member(
             }
             let card_id = obj.get("card_id").and_then(Value::as_i64)?;
             let rank = obj.get("rank").and_then(Value::as_i64).unwrap_or(0);
+            let parent_extends = obj
+                .get("factor_extend_array")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let factors: Vec<Value> = obj
                 .get("factor_info_array")
                 .and_then(Value::as_array)
@@ -1211,12 +1223,25 @@ fn project_pending_member(
                     arr.iter()
                         .filter_map(|f| {
                             let fobj = f.as_object()?;
-                            let fid = fobj.get("factor_id").and_then(Value::as_i64)?;
-                            if fid <= 0 {
+                            let raw_fid = fobj.get("factor_id").and_then(Value::as_i64)?;
+                            if raw_fid <= 0 {
                                 return None;
                             }
+                            let fid = crate::extended_factors::apply_raw_factor_extends(
+                                crate::extended_factors::apply_raw_factor_extends(
+                                    raw_fid,
+                                    pos,
+                                    &runner.raw_factor_extends,
+                                ),
+                                pos,
+                                parent_extends,
+                            );
                             let raw_level = fobj.get("level").and_then(Value::as_i64).unwrap_or(0);
-                            let level = if raw_level > 0 { raw_level } else { fid % 100 };
+                            let level = if fid != raw_fid || raw_level <= 0 {
+                                fid % 100
+                            } else {
+                                raw_level
+                            };
                             Some(json!({ "id": fid, "level": level }))
                         })
                         .collect()
@@ -2042,5 +2067,33 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn project_pending_member_applies_factor_extend_array_to_parent_sparks() {
+        let mut raw = sample_trained_chara(
+            8001,
+            101,
+            100201,
+            vec![json!({"skill_id": 20013, "level": 1})],
+        );
+        raw["factor_extend_array"] = json!([
+            {"position_id": 1, "base_factor_id": 101, "factor_id": 102},
+            {"position_id": 10, "base_factor_id": 101, "factor_id": 102},
+            {"position_id": 10, "base_factor_id": 101, "factor_id": 103}
+        ]);
+        let runner = parse_capture_runner(&raw, 101, 2, 8001).expect("runner should parse");
+        let conditions = CampaignConditions {
+            allowed_seasons: vec![1, 5],
+            weather: 1,
+            ground_condition: 1,
+            distance_index: 2,
+            surface_index: 0,
+        };
+        let member = project_pending_member(&runner, &conditions, true);
+        let factors = member["parents"][0]["factors"]
+            .as_array()
+            .expect("parent factors");
+        assert_eq!(factors, &[json!({"id": 103, "level": 3})]);
     }
 }

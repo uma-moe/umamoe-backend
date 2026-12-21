@@ -136,10 +136,13 @@ async fn create_lookup(
         let inheritance_sql = format!(
             "SELECT {INHERITANCE_SELECT_COLUMNS} FROM inheritance WHERE account_id = $1 ORDER BY inheritance_id DESC LIMIT 1"
         );
-        let inheritance_row = sqlx::query_as::<_, Inheritance>(&inheritance_sql)
+        let mut inheritance_row = sqlx::query_as::<_, Inheritance>(&inheritance_sql)
             .bind(&partner_id)
             .fetch_optional(&state.db)
             .await?;
+        if let Some(ref mut inh) = inheritance_row {
+            inh.apply_extended_factors();
+        }
 
         if trainer_row.is_some() || inheritance_row.is_some() {
             let t = trainer_row;
@@ -448,7 +451,11 @@ async fn build_completion_event(
         // Workers may omit the hash; their task result still identifies the requested runner.
         if payload.get("inheritance").is_none() {
             if let Some(inheritance) = task_inheritance {
-                payload["inheritance"] = inheritance.clone();
+                let mut clean = inheritance.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("extended_factors");
+                }
+                payload["inheritance"] = clean;
             }
         }
     }

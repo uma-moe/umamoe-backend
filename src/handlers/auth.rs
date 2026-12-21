@@ -1428,6 +1428,7 @@ async fn list_bookmarks(
             i.pink_stars_sum,
             i.green_stars_sum,
             i.white_stars_sum,
+            i.extended_factors,
             (COALESCE(i.base_affinity, 0) + COALESCE(i.race_affinity, 0)) AS affinity_score,
             sc.support_card_id,
             sc.limit_break_count,
@@ -1487,7 +1488,7 @@ async fn list_bookmarks(
                 limit_break_count: row.get("limit_break_count"),
                 experience: row.get("experience"),
             });
-            let inheritance = Some(Inheritance {
+            let mut inh = Inheritance {
                 inheritance_id: row.get("inheritance_id"),
                 account_id: account_id.clone(),
                 main_parent_id: row.get("main_parent_id"),
@@ -1525,7 +1526,10 @@ async fn list_bookmarks(
                 green_stars_sum: row.get("green_stars_sum"),
                 white_stars_sum: row.get("white_stars_sum"),
                 affinity_score: row.try_get("affinity_score").ok(),
-            });
+                extended_factors: row.try_get("extended_factors").ok().flatten(),
+            };
+            inh.apply_extended_factors();
+            let inheritance = Some(inh);
             let current_hash =
                 borrow_key::key_from_profile(inheritance.as_ref(), support_card.as_ref());
             let has_borrow_key = bookmarked_borrow_key.is_some();
@@ -1671,11 +1675,12 @@ async fn add_bookmark(
         .fetch_optional(&state.db)
         .await?;
 
-    let Some(inheritance) = inheritance else {
+    let Some(mut inheritance) = inheritance else {
         return Err(AppError::NotFound(
             "No inheritance found for this account".into(),
         ));
     };
+    inheritance.apply_extended_factors();
 
     let content_hash = sqlx::query_scalar::<_, Option<String>>(
         "SELECT content_hash FROM inheritance WHERE account_id = $1 ORDER BY inheritance_id DESC LIMIT 1",

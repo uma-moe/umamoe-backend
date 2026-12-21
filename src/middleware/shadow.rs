@@ -3166,7 +3166,7 @@ mod tests {
                     right_green_factors INT, right_white_factors INT[], right_white_count INT,
                     main_win_saddles INT[], left_win_saddles INT[], right_win_saddles INT[],
                     race_results INT[], blue_stars_sum INT, pink_stars_sum INT,
-                    green_stars_sum INT, white_stars_sum INT
+                    green_stars_sum INT, white_stars_sum INT, extended_factors INT[]
                 );
                 CREATE TABLE support_card (
                     account_id TEXT, support_card_id INT, limit_break_count INT, experience INT

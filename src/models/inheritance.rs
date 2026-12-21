@@ -37,7 +37,8 @@ pub const INHERITANCE_SELECT_COLUMNS: &str = r#"
     blue_stars_sum,
     pink_stars_sum,
     green_stars_sum,
-    white_stars_sum
+    white_stars_sum,
+    extended_factors
 "#;
 
 #[derive(Debug, Serialize, Deserialize, FromRow)]
@@ -115,4 +116,15 @@ pub struct Inheritance {
     pub white_stars_sum: i32,
     #[sqlx(default)]
     pub affinity_score: Option<i32>,
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub extended_factors: Option<Vec<i32>>,
+}
+
+impl Inheritance {
+    pub fn apply_extended_factors(&mut self) {
+        if let Some(extends) = self.extended_factors.take() {
+            crate::extended_factors::apply_extended_factors(self, &extends);
+        }
+    }
 }

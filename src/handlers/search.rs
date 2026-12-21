@@ -749,6 +749,17 @@ async fn execute_search_query(
             i.main_green_factors,
             i.main_white_factors,
             i.main_white_count,
+            i.left_blue_factors,
+            i.left_pink_factors,
+            i.left_green_factors,
+            i.left_white_factors,
+            i.left_white_count,
+            i.right_blue_factors,
+            i.right_pink_factors,
+            i.right_green_factors,
+            i.right_white_factors,
+            i.right_white_count,
+            i.extended_factors,
             i.blue_stars_sum,
             i.pink_stars_sum,
             i.green_stars_sum,
@@ -1461,7 +1472,7 @@ async fn execute_search_query(
         // Build inheritance object if it exists
         let inheritance: Option<Inheritance> =
             if row.try_get::<Option<i32>, _>("inheritance_id")?.is_some() {
-                Some(Inheritance {
+                let mut inh = Inheritance {
                     inheritance_id: row.get("inheritance_id"),
                     account_id: account_id.clone(),
                     main_parent_id: row.get("main_parent_id"),
@@ -1480,16 +1491,16 @@ async fn execute_search_query(
                     main_green_factors: row.get("main_green_factors"),
                     main_white_factors: row.get("main_white_factors"),
                     main_white_count: row.get("main_white_count"),
-                    left_blue_factors: 0,
-                    left_pink_factors: 0,
-                    left_green_factors: 0,
-                    left_white_factors: vec![],
-                    left_white_count: 0,
-                    right_blue_factors: 0,
-                    right_pink_factors: 0,
-                    right_green_factors: 0,
-                    right_white_factors: vec![],
-                    right_white_count: 0,
+                    left_blue_factors: row.try_get("left_blue_factors").unwrap_or_default(),
+                    left_pink_factors: row.try_get("left_pink_factors").unwrap_or_default(),
+                    left_green_factors: row.try_get("left_green_factors").unwrap_or_default(),
+                    left_white_factors: row.try_get("left_white_factors").unwrap_or_default(),
+                    left_white_count: row.try_get("left_white_count").unwrap_or_default(),
+                    right_blue_factors: row.try_get("right_blue_factors").unwrap_or_default(),
+                    right_pink_factors: row.try_get("right_pink_factors").unwrap_or_default(),
+                    right_green_factors: row.try_get("right_green_factors").unwrap_or_default(),
+                    right_white_factors: row.try_get("right_white_factors").unwrap_or_default(),
+                    right_white_count: row.try_get("right_white_count").unwrap_or_default(),
                     main_win_saddles: vec![],
                     left_win_saddles: vec![],
                     right_win_saddles: vec![],
@@ -1499,7 +1510,10 @@ async fn execute_search_query(
                     green_stars_sum: row.get("green_stars_sum"),
                     white_stars_sum: row.get("white_stars_sum"),
                     affinity_score: row.try_get("affinity_score").ok(),
-                })
+                    extended_factors: row.try_get("extended_factors").ok().flatten(),
+                };
+                inh.apply_extended_factors();
+                Some(inh)
             } else {
                 None
             };
