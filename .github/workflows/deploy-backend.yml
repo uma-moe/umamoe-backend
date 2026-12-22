@@ -63,7 +63,9 @@ concurrency:
 jobs:
   build:
     name: Build Backend Image
-    runs-on: ubuntu-latest
+    # Builds run on our own server. Pull requests from forks build on GitHub, because the server must not
+    # run code from strangers. The server also enforces this itself.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BUILD_RUNNER || 'ubuntu-latest' }}
     outputs:
       archive_name: ${{ steps.meta.outputs.archive_name }}
       beta_host_port: ${{ steps.plan.outputs.beta_host_port }}
@@ -99,7 +101,9 @@ jobs:
           echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
           echo "archive_name=$archive_name" >> "$GITHUB_OUTPUT"
 
+      # Our own server builds with its Docker directly and keeps the build cache on disk.
       - name: Set up Docker Buildx
+        if: runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@v3
 
       - name: Verify migration inputs
@@ -120,8 +124,8 @@ jobs:
           pull: true
           load: true
           tags: ${{ steps.meta.outputs.image_tag }}
-          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
-          cache-to: type=gha,mode=max,scope=${{ env.CACHE_SCOPE }}
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', env.CACHE_SCOPE) || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && format('type=gha,mode=max,scope={0}', env.CACHE_SCOPE) || '' }}
 
       - name: Save backend image
         if: github.event_name != 'pull_request'
