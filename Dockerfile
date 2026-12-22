@@ -10,9 +10,12 @@ COPY src ./src
 COPY migrations ./migrations
 COPY openapi.yaml ./openapi.yaml
 
-# The cache mounts keep the compiled dependencies while the build server stays the same. Our own code
-# always compiles again. Cargo compares file times only, and after a revert Docker reuses files that are
-# older than the cached program. Without the touch the image would contain the reverted code.
+# Only the changed parts of our own code compile again. 16 parts are Cargo's default for a release.
+# An incremental build would otherwise use 256, and the program would be less optimized.
+ENV CARGO_INCREMENTAL=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+# The cache mounts keep the compiled dependencies while the build server stays the same. Cargo compares
+# file times only, and after a revert Docker reuses files that are older than the cached program. The touch
+# makes Cargo look at all of our code, otherwise the image would contain the reverted code.
 # The lock keeps two builds side by side from swapping their programs.
 RUN --mount=type=cache,id=umamoe-backend-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=umamoe-backend-git,target=/usr/local/cargo/git \
