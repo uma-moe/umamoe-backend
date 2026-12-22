@@ -4438,8 +4438,7 @@ mod tests {
         .fetch_all(&pool)
         .await?;
 
-
-        println!("top_duration_buckets rounded_to_5m (timing)");
+        println!("top_duration_buckets rounded_to_5m");
         for row in bucket_rows {
             println!(
                 "  cohort={} bucket={}m sessions={} viewers={} avg_score={:.1}",
