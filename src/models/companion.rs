@@ -265,8 +265,26 @@ pub struct RaceReplayRow {
     pub race_kind: String,
     pub race_id: Option<i64>,
     pub cm_id: Option<i32>,
-    pub r2_key: String,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_no: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub race_num: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<i64>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub course_id: Option<i32>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub random_seed: Option<i32>,
+    pub r2_key: Option<String>,
     pub r2_size_bytes: Option<i64>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_status: Option<String>,
     pub summary: serde_json::Value,
     pub share_id: Option<String>,
     pub visibility: String,

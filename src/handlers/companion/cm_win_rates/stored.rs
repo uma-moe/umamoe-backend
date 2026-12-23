@@ -16,8 +16,16 @@ struct CmScheduleCandidate {
     end_date: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CmRoundWindow {
+    round_no: i16,
+    start_date: i64,
+    end_date: i64,
+}
+
 static COURSE_ID_CACHE: OnceLock<RwLock<HashMap<u32, u32>>> = OnceLock::new();
 static CM_ID_CACHE: OnceLock<RwLock<HashMap<u32, Vec<CmScheduleCandidate>>>> = OnceLock::new();
+static CM_ROUND_CACHE: OnceLock<RwLock<HashMap<i32, Vec<CmRoundWindow>>>> = OnceLock::new();
 static RESOURCES_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
 #[derive(Default)]
@@ -274,6 +282,207 @@ pub(in crate::handlers::companion) async fn resolve_cm_id(
     }
 
     None
+}
+
+fn pick_round_no(windows: &[CmRoundWindow], recorded_at: DateTime<Utc>) -> Option<i16> {
+    if windows.is_empty() {
+        return None;
+    }
+    let ts = recorded_at.timestamp();
+    if let Some(exact) = windows
+        .iter()
+        .find(|w| ts >= w.start_date && ts <= w.end_date)
+    {
+        return Some(exact.round_no);
+    }
+    const GRACE_SECS: i64 = 3 * 3600;
+    if let Some(near) = windows
+        .iter()
+        .filter(|w| ts >= w.start_date.saturating_sub(GRACE_SECS) && ts <= w.end_date.saturating_add(GRACE_SECS))
+        .min_by_key(|w| {
+            let mid = w.start_date / 2 + w.end_date / 2;
+            ts.abs_diff(mid)
+        })
+    {
+        return Some(near.round_no);
+    }
+    const MAX_DIST_SECS: u64 = 7 * 86_400;
+    windows
+        .iter()
+        .map(|w| {
+            let dist = if ts < w.start_date {
+                (w.start_date - ts) as u64
+            } else {
+                (ts - w.end_date) as u64
+            };
+            (dist, w.round_no)
+        })
+        .filter(|&(dist, _)| dist <= MAX_DIST_SECS)
+        .min_by_key(|&(dist, round_no)| (dist, round_no))
+        .map(|(_, round_no)| round_no)
+}
+
+pub(in crate::handlers::companion) async fn resolve_cm_round_no(
+    cm_id: i32,
+    recorded_at: DateTime<Utc>,
+) -> Option<i16> {
+    if cm_id <= 0 {
+        return None;
+    }
+    let cache = CM_ROUND_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(windows) = guard.get(&cm_id) {
+            return pick_round_no(windows, recorded_at);
+        }
+    }
+
+    let client = RESOURCES_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+
+    let sql = format!(
+        "SELECT round, MIN(start_date), MAX(end_date) \
+         FROM champions_round_schedule \
+         WHERE champions_id = {cm_id} AND round IN (1, 2, 3) \
+         GROUP BY round \
+         ORDER BY round ASC"
+    );
+    for base in resources_urls() {
+        let Ok(mut url) = reqwest::Url::parse(&format!("{base}/resources/current/sql")) else {
+            continue;
+        };
+        url.query_pairs_mut().append_pair("sql", &sql);
+        let Ok(response) = client.get(url).send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(body) = response.json::<Value>().await else {
+            continue;
+        };
+        let Some(rows) = body.get("rows").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut windows = Vec::new();
+        for row in rows {
+            let Some(cells) = row.as_array() else {
+                continue;
+            };
+            let Some(round_no) = cells
+                .first()
+                .and_then(signed_number)
+                .and_then(|v| i16::try_from(v).ok())
+                .filter(|&r| (1..=3).contains(&r))
+            else {
+                continue;
+            };
+            let Some(start_date) = cells.get(1).and_then(signed_number).filter(|&v| v > 0) else {
+                continue;
+            };
+            let Some(end_date) = cells.get(2).and_then(signed_number).filter(|&v| v > 0) else {
+                continue;
+            };
+            windows.push(CmRoundWindow {
+                round_no,
+                start_date,
+                end_date,
+            });
+        }
+        if !windows.is_empty() {
+            if let Ok(mut guard) = cache.write() {
+                if guard.len() < 1024 {
+                    guard.insert(cm_id, windows.clone());
+                }
+            }
+            return pick_round_no(&windows, recorded_at);
+        }
+    }
+
+    None
+}
+
+async fn resolve_replay_race_num(
+    db: &PgPool,
+    account_id: &str,
+    cm_id: i32,
+    round_no: i16,
+    replay_id: Uuid,
+) -> Option<i16> {
+    if round_no == 3 {
+        return Some(1);
+    }
+    if !(1..=2).contains(&round_no) {
+        return None;
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct ReplaySlotRow {
+        replay_id: Uuid,
+        round_no: Option<i16>,
+        race_num: Option<i16>,
+        recorded_at: DateTime<Utc>,
+    }
+
+    let existing_replays = sqlx::query_as::<_, ReplaySlotRow>(
+        "SELECT replay_id, round_no, race_num, recorded_at
+         FROM race_replays
+         WHERE account_id = $1
+           AND cm_id = $2
+           AND race_kind IN ('cm', 'champions_meeting')
+           AND (round_no = $3 OR round_no IS NULL)
+         ORDER BY recorded_at ASC, replay_id ASC",
+    )
+    .bind(account_id)
+    .bind(cm_id)
+    .bind(round_no)
+    .fetch_all(db)
+    .await
+    .ok()?;
+
+    let mut used: HashSet<i16> = sqlx::query_scalar::<_, i16>(
+        "SELECT race_num FROM trainer_cm_win_rates
+         WHERE account_id = $1 AND cm_id = $2 AND round_no = $3",
+    )
+    .bind(account_id)
+    .bind(cm_id)
+    .bind(round_no)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+
+    let mut round_replays = Vec::new();
+    for row in existing_replays {
+        let belongs = match row.round_no {
+            Some(r) => r == round_no,
+            None => resolve_cm_round_no(cm_id, row.recorded_at).await == Some(round_no),
+        };
+        if belongs {
+            if let Some(n) = row.race_num.filter(|&n| (1..=40).contains(&n)) {
+                if row.replay_id == replay_id {
+                    return Some(n);
+                }
+                used.insert(n);
+            }
+            round_replays.push(row.replay_id);
+        }
+    }
+
+    let pos = round_replays.iter().position(|&id| id == replay_id)?;
+    let preferred = i16::try_from(pos + 1).ok().filter(|&n| (1..=40).contains(&n));
+    if let Some(n) = preferred {
+        if !used.contains(&n) {
+            return Some(n);
+        }
+    }
+    (1_i16..=40).find(|n| !used.contains(n))
 }
 
 fn normalized_runner(wrapper: &Value) -> Option<Value> {
@@ -695,6 +904,10 @@ pub(super) struct Lobby {
     source: Value,
     pub(super) replay_id: Option<Uuid>,
     r2_key: Option<String>,
+    #[sqlx(default)]
+    setup_json: Option<Value>,
+    #[sqlx(default)]
+    recorded_at: Option<DateTime<Utc>>,
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -807,11 +1020,14 @@ impl Lobby {
             source,
             replay_id: None,
             r2_key: None,
+            setup_json: None,
+            recorded_at: None,
         })
     }
 
     pub(super) fn from_replay(
         replay: crate::models::companion::RaceReplayRow,
+        setup_json: Option<Value>,
         user_id: Uuid,
         slot: super::ReplaySlot,
     ) -> Result<Self, AppError> {
@@ -822,9 +1038,10 @@ impl Lobby {
                 "This replay belongs to a different event.".into(),
             ));
         }
-        if replay
-            .r2_size_bytes
-            .is_some_and(|n| !(1..=8388608).contains(&n))
+        if setup_json.is_none()
+            && replay
+                .r2_size_bytes
+                .is_some_and(|n| !(1..=8388608).contains(&n))
         {
             return Err(incompatible());
         }
@@ -836,7 +1053,9 @@ impl Lobby {
             race_num: slot.race_num,
             source: replay.summary,
             replay_id: Some(replay.replay_id),
-            r2_key: Some(replay.r2_key),
+            r2_key: replay.r2_key,
+            setup_json,
+            recorded_at: Some(replay.recorded_at),
         };
         lobby.check_slot(&lobby.source)?;
         Ok(lobby)
@@ -860,7 +1079,18 @@ impl Lobby {
     }
 
     pub(super) async fn load(&self, state: &AppState) -> Result<Upload, AppError> {
-        let payload = if let Some(key) = &self.r2_key {
+        let payload = if let Some(setup) = &self.setup_json {
+            for source in [
+                setup,
+                &setup["race"],
+                &setup["data"],
+                &setup["replay"],
+                &self.source,
+            ] {
+                self.check_slot(source)?;
+            }
+            setup.clone()
+        } else if let Some(key) = &self.r2_key {
             let bucket = state.r2.as_ref().ok_or_else(super::unavailable)?;
             let compressed = bucket
                 .get_object(&bucket.config.replays_bucket, key)
@@ -956,6 +1186,49 @@ impl Lobby {
             }
         }
 
+        let payload_cm_id = find_in(&sources, &["cm_id", "cmId", "champions_id", "championsId"])
+            .and_then(number)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        if self.cm_id == 0 && hints.cm_id.is_none() && payload_cm_id.is_none() {
+            if let (Some(instance_id), Some(recorded_at)) = (race_instance, self.recorded_at) {
+                hints.cm_id = resolve_cm_id(instance_id, recorded_at).await;
+            }
+        }
+        let effective_cm_id = if self.cm_id > 0 {
+            Some(self.cm_id)
+        } else {
+            hints.cm_id.or(payload_cm_id)
+        };
+
+        let payload_round_no = find_in(&sources, &["round_no", "roundNo"])
+            .and_then(number)
+            .and_then(|v| i16::try_from(v).ok())
+            .filter(|&v| (1..=3).contains(&v));
+        if self.round_no == 0 && hints.round_no.is_none() && payload_round_no.is_none() {
+            if let (Some(cm_id), Some(recorded_at)) = (effective_cm_id, self.recorded_at) {
+                hints.round_no = resolve_cm_round_no(cm_id, recorded_at).await;
+            }
+        }
+        let effective_round_no = if self.round_no > 0 {
+            Some(self.round_no)
+        } else {
+            hints.round_no.or(payload_round_no)
+        };
+
+        let payload_race_num = find_in(&sources, &["race_num", "raceNum"])
+            .and_then(number)
+            .and_then(|v| i16::try_from(v).ok())
+            .filter(|&v| (1..=40).contains(&v));
+        if self.race_num == 0 && hints.race_num.is_none() && payload_race_num.is_none() {
+            if let (Some(cm_id), Some(round_no), Some(replay_id)) =
+                (effective_cm_id, effective_round_no, self.replay_id)
+            {
+                hints.race_num =
+                    resolve_replay_race_num(db, &self.account_id, cm_id, round_no, replay_id).await;
+            }
+        }
+
         if let Some(raw_runners) = extract_raw_runners(&sources) {
             let entrants: Vec<Value> = raw_runners.iter().filter_map(normalized_runner).collect();
             if entrants.len() == RUNNERS {
@@ -1026,7 +1299,22 @@ impl Lobby {
             "simDataBase64",
         ])
         .and_then(Value::as_str)
-        .and_then(super::scenario::ranks);
+        .and_then(super::scenario::ranks)
+        .or_else(|| {
+            let arr = lookup(&["ranks"])?.as_array()?;
+            if arr.len() != RUNNERS {
+                return None;
+            }
+            let mut out = [0_u8; RUNNERS];
+            for (slot, val) in out.iter_mut().zip(arr.iter()) {
+                let rank = number(val).and_then(|n| u8::try_from(n).ok())?;
+                if !(1..=9).contains(&rank) {
+                    return None;
+                }
+                *slot = rank;
+            }
+            Some(out)
+        });
         let mut winners = Vec::new();
         let mut ranks = [None; RUNNERS];
         let mut runners = Vec::with_capacity(RUNNERS);
@@ -1165,7 +1453,7 @@ pub(crate) async fn run(state: AppState) {
     let mut sweep_start = chrono::Utc::now();
     let mut next_retry = sweep_start + chrono::Duration::hours(1);
     loop {
-        let page = sqlx::query_as::<_, Lobby>(include_str!("pending.sql"))
+        let page = match sqlx::query_as::<_, Lobby>(include_str!("pending.sql"))
             .bind(&cursor.0)
             .bind(cursor.1)
             .bind(cursor.2)
@@ -1174,7 +1462,65 @@ pub(crate) async fn run(state: AppState) {
             .bind(cursor.4)
             .bind(since)
             .fetch_all(&state.db)
-            .await;
+            .await
+        {
+            Ok(rows) => Ok(rows),
+            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+                sqlx::query_as::<_, Lobby>(
+                    "WITH candidates AS (
+                        SELECT r.account_id, r.cm_id, r.round_no,
+                               CASE WHEN f.race->>'race_num' ~ '^[1-9][0-9]?$' THEN (f.race->>'race_num')::smallint END AS race_num,
+                               f.race AS source, NULL::uuid AS replay_id, NULL::text AS r2_key,
+                               NULL::jsonb AS setup_json, r.recorded_at AS recorded_at
+                        FROM trainer_cm_results r
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            CASE WHEN jsonb_typeof(team_json->'races') = 'array' THEN team_json->'races' ELSE '[]' END
+                        ) AS f(race)
+                        WHERE f.race#>'{runners,0,speed}' IS NOT NULL OR f.race#>'{race_horse_data_array,0,speed}' IS NOT NULL
+                        UNION ALL
+                        SELECT r.account_id, COALESCE(r.cm_id, 0), 0::smallint, 0::smallint,
+                               summary, replay_id, r2_key, NULL::jsonb AS setup_json, r.recorded_at
+                        FROM race_replays r
+                        WHERE $5 AND r.race_kind IN ('cm', 'champions_meeting')
+                          AND (r.r2_size_bytes IS NULL OR r.r2_size_bytes BETWEEN 1 AND 8388608)
+                          AND ($7::timestamptz IS NULL OR r.updated_at >= $7)
+                    )
+                    SELECT c.*, owner.user_id
+                    FROM candidates c
+                    JOIN LATERAL (
+                        SELECT user_id FROM linked_accounts l
+                        WHERE l.account_id = c.account_id AND verification_status = 'verified'
+                          AND EXISTS (
+                              SELECT 1 FROM companion_sessions s WHERE s.user_id = l.user_id
+                              AND s.last_used_at IS NOT NULL AND s.revoked_at IS NULL AND 'companion:ingest' = ANY(s.scopes)
+                          )
+                        ORDER BY user_id LIMIT 1
+                    ) owner ON TRUE
+                    LEFT JOIN companion_sync_prefs p ON p.account_id = c.account_id
+                    WHERE (c.account_id,c.cm_id,c.round_no,c.race_num,COALESCE(c.replay_id,'00000000-0000-0000-0000-000000000000'::uuid)) > ($1,$2,$3,$4,$6)
+                      AND c.race_num IS NOT NULL
+                      AND COALESCE(p.sync_cm_results,TRUE)
+                      AND (c.replay_id IS NULL OR COALESCE(p.sync_replays,TRUE))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM trainer_cm_win_rates s
+                          WHERE (s.account_id,s.cm_id,s.round_no,s.race_num) = (c.account_id,c.cm_id,c.round_no,c.race_num)
+                            OR s.replay_id = c.replay_id
+                      )
+                    ORDER BY c.account_id,c.cm_id,c.round_no,c.race_num,c.replay_id NULLS FIRST
+                    LIMIT 16",
+                )
+                .bind(&cursor.0)
+                .bind(cursor.1)
+                .bind(cursor.2)
+                .bind(cursor.3)
+                .bind(state.r2.is_some())
+                .bind(cursor.4)
+                .bind(since)
+                .fetch_all(&state.db)
+                .await
+            }
+            Err(err) => Err(err),
+        };
         let more = match page {
             Ok(rows) => {
                 let more = rows.len() == 16;
@@ -1278,6 +1624,8 @@ mod tests {
             source: json!({"race_instance_id": 600027}),
             replay_id: Some(Uuid::nil()),
             r2_key: Some("u/280420104509/2026-12/test.json.gz".to_owned()),
+            setup_json: None,
+            recorded_at: None,
         };
         let hints = UploadHints {
             course_id: Some(10606),
@@ -1319,6 +1667,33 @@ mod tests {
             resolve_matched_gates(&room_match_entrants, &HashSet::from([2_usize])),
             Some(vec![3])
         );
+    }
+
+    #[test]
+    fn pick_round_no_maps_cm23_timestamps_to_exact_round() {
+        let windows = vec![
+            CmRoundWindow {
+                round_no: 1,
+                start_date: 1797631200,
+                end_date: 1797803999,
+            },
+            CmRoundWindow {
+                round_no: 2,
+                start_date: 1797804000,
+                end_date: 1797976799,
+            },
+            CmRoundWindow {
+                round_no: 3,
+                start_date: 1797976800,
+                end_date: 1798149599,
+            },
+        ];
+        let r1 = DateTime::from_timestamp(1797700000, 0).unwrap();
+        let r2 = DateTime::from_timestamp(1797886527, 0).unwrap();
+        let r3 = DateTime::from_timestamp(1798100000, 0).unwrap();
+        assert_eq!(pick_round_no(&windows, r1), Some(1));
+        assert_eq!(pick_round_no(&windows, r2), Some(2));
+        assert_eq!(pick_round_no(&windows, r3), Some(3));
     }
 
     #[test]

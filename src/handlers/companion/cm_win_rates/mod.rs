@@ -9,7 +9,7 @@ mod stored;
 use capture::Upload;
 pub(crate) use stored::run as process_cm_uploads;
 pub(in crate::handlers::companion) use stored::{
-    resolve_cm_id, resolve_course_id, resolve_owner_gates_from_db,
+    resolve_cm_id, resolve_cm_round_no, resolve_course_id, resolve_owner_gates_from_db,
 };
 #[cfg(test)]
 mod tests;
@@ -205,8 +205,9 @@ pub(super) async fn from_replay(
             "Choose a valid meeting, round and race.".into(),
         ));
     }
-    let replay = super::fetch_owned_replay(&state.db, &account, replay_id).await?;
-    let lobby = stored::Lobby::from_replay(replay, owner.user_id, slot)?;
+    let (replay, setup_json) =
+        super::fetch_owned_replay_with_setup(&state.db, &account, replay_id).await?;
+    let lobby = stored::Lobby::from_replay(replay, setup_json, owner.user_id, slot)?;
     calculate(&state, lobby).await
 }
 
@@ -260,7 +261,7 @@ async fn calculate(state: &AppState, mut lobby: stored::Lobby) -> Result<Respons
     let mut upload = lobby.load(state).await?;
     let field = upload.prepare()?;
     let lineup = &upload.lineup;
-    if lobby.round_no == 0 {
+    if lobby.cm_id == 0 || lobby.round_no == 0 || lobby.race_num == 0 {
         lobby.cm_id = lineup.cm_id;
         lobby.round_no = lineup.round_no;
         lobby.race_num = lineup.race_num;
@@ -371,6 +372,23 @@ async fn calculate(state: &AppState, mut lobby: stored::Lobby) -> Result<Respons
     if inserted.rows_affected() == 0 {
         require_owner(state, &AuthenticatedUser { user_id }, account).await?;
         return Ok(existing(&state.db, &lobby).await?.unwrap_or_else(conflict));
+    }
+    if let Some(replay_id) = lobby.replay_id {
+        let _ = sqlx::query(
+            "UPDATE race_replays
+             SET cm_id = COALESCE(cm_id, $2),
+                 round_no = COALESCE(round_no, $3),
+                 race_num = COALESCE(race_num, $4)
+             WHERE replay_id = $1 AND account_id = $5
+               AND (cm_id IS NULL OR round_no IS NULL OR race_num IS NULL)",
+        )
+        .bind(replay_id)
+        .bind(result.cm_id)
+        .bind(result.round_no)
+        .bind(result.race_num)
+        .bind(account)
+        .execute(&state.db)
+        .await;
     }
     // Persist the captured estimate first so it survives a missing or interrupted second batch.
     if result.can_draw_moods {

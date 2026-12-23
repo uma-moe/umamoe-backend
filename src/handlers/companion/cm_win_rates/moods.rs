@@ -35,8 +35,9 @@ impl StoredRace {
         };
         let lobby = match self.result.replay_id {
             Some(id) => {
-                let replay = super::super::fetch_owned_replay(&state.db, account, id).await?;
-                Lobby::from_replay(replay, owner, slot)?
+                let (replay, setup_json) =
+                    super::super::fetch_owned_replay_with_setup(&state.db, account, id).await?;
+                Lobby::from_replay(replay, setup_json, owner, slot)?
             }
             None => Lobby::from_recording(&state.db, account.to_owned(), owner, slot).await?,
         };
