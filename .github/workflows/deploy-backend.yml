@@ -158,7 +158,9 @@ jobs:
       - name: Checkout deployment files
         uses: actions/checkout@v4
         with:
-          sparse-checkout: deploy/backend.compose.yml
+          sparse-checkout: |
+            deploy/backend.compose.yml
+            deploy/check_beta_database.py
           sparse-checkout-cone-mode: false
 
       - name: Mask deployment metadata
@@ -210,6 +212,17 @@ jobs:
           fi
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
+
+      - name: Check database isolation before beta migrations
+        if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master'
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
+            "python3 - '$BETA_ENV_FILE' '$PROD_ENV_FILE'" < deploy/check_beta_database.py
 
       - name: Deploy dev container
         shell: bash
