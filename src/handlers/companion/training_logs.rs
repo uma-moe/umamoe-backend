@@ -74,7 +74,7 @@ pub(super) struct LogSummary {
 }
 
 pub(super) const DISCOVERABLE_RUN: &str = r#"
-    r.visibility = 'public' AND r.share_id IS NOT NULL
+    r.visibility = 'public'
     AND COALESCE(s.allow_anon_aggregates, TRUE)
     AND NOT COALESCE(p.profile_hidden, FALSE)
     AND NOT COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
@@ -193,21 +193,19 @@ pub(super) fn final_skill_ids(skills: Option<serde_json::Value>) -> Option<Vec<i
     Some(ids)
 }
 
+#[derive(sqlx::FromRow)]
+struct SharedRunLookup {
+    #[sqlx(flatten)]
+    build: WithBuild<TrainingRunRow>,
+    viewer_is_owner: bool,
+}
+
 pub(super) enum Detail<'a> {
-    Shared(&'a str),
     Owned { account_id: &'a str, run_id: Uuid },
 }
 
 pub(super) async fn detail(db: &PgPool, lookup: Detail<'_>) -> Result<TrainingRunRow, AppError> {
-    let (owner, run_id, share_id, missing) = match lookup {
-        Detail::Shared(id) => (None, None, Some(id), "Shared run not found"),
-        Detail::Owned { account_id, run_id } => (
-            Some(account_id),
-            Some(run_id),
-            None,
-            "Training run not found",
-        ),
-    };
+    let Detail::Owned { account_id, run_id } = lookup;
 
     let sql = format!(
         r#"
@@ -216,20 +214,17 @@ pub(super) async fn detail(db: &PgPool, lookup: Detail<'_>) -> Result<TrainingRu
         LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
         LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
         {BUILD_JOIN}
-           ON {VETERAN_VISIBLE}
-          AND ($1::text IS NOT NULL OR ({DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}))
-        WHERE (r.account_id = $1 AND r.run_id = $2)
-           OR (r.share_id = $3 AND r.visibility IN ('unlisted', 'public'))
+           ON TRUE
+        WHERE r.account_id = $1 AND r.run_id = $2
         "#
     );
 
     let mut row = sqlx::query_as::<_, WithBuild<TrainingRunRow>>(&sql)
-        .bind(owner)
+        .bind(account_id)
         .bind(run_id)
-        .bind(share_id)
         .fetch_optional(db)
         .await?
-        .ok_or_else(|| AppError::NotFound(missing.into()))?;
+        .ok_or_else(|| AppError::NotFound("Training run not found".into()))?;
 
     if let Some(metrics) = row.run.summary_metrics.as_object_mut() {
         metrics.remove("final_skill_ids");
@@ -239,6 +234,70 @@ pub(super) async fn detail(db: &PgPool, lookup: Detail<'_>) -> Result<TrainingRu
     }
 
     Ok(row.into_run())
+}
+
+pub(super) async fn shared_detail(
+    db: &PgPool,
+    id: &str,
+    viewer_user_id: Uuid,
+) -> Result<(TrainingRunRow, bool), AppError> {
+    let parsed_uuid = Uuid::parse_str(id).ok();
+
+    let sql = format!(
+        r#"
+        SELECT r.*,
+               EXISTS (
+                   SELECT 1 FROM linked_accounts l
+                   WHERE l.account_id = r.account_id
+                     AND l.user_id = $3
+                     AND l.verification_status = 'verified'
+               ) AS viewer_is_owner,
+               build.*
+        FROM training_runs r
+        LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+        LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+        {BUILD_JOIN}
+           ON (
+               EXISTS (
+                   SELECT 1 FROM linked_accounts l
+                   WHERE l.account_id = r.account_id
+                     AND l.user_id = $3
+                     AND l.verification_status = 'verified'
+               )
+               OR (
+                   NOT COALESCE('veterans' = ANY(p.hidden_sections), FALSE)
+                   AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}
+               )
+           )
+        WHERE (($1::uuid IS NOT NULL AND r.run_id = $1) OR r.share_id = $2)
+          AND (
+              r.visibility IN ('unlisted', 'public')
+              OR EXISTS (
+                  SELECT 1 FROM linked_accounts l
+                  WHERE l.account_id = r.account_id
+                    AND l.user_id = $3
+                    AND l.verification_status = 'verified'
+              )
+          )
+        "#
+    );
+
+    let mut row = sqlx::query_as::<_, SharedRunLookup>(&sql)
+        .bind(parsed_uuid)
+        .bind(id)
+        .bind(viewer_user_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Shared run not found".into()))?;
+
+    if let Some(metrics) = row.build.run.summary_metrics.as_object_mut() {
+        metrics.remove("final_skill_ids");
+        if let Some(ids) = final_skill_ids(row.build.skill_array.take()) {
+            metrics.insert("final_skill_ids".into(), serde_json::json!(ids));
+        }
+    }
+
+    Ok((row.build.into_run(), row.viewer_is_owner))
 }
 
 pub(super) async fn public_logs(
@@ -330,11 +389,11 @@ async fn list(
                 ORDER BY {order}
                 LIMIT (CASE WHEN $10::boolean THEN 100 ELSE 26 END) OFFSET $7
             )
-            SELECT CASE WHEN $1::text IS NULL THEN r.share_id ELSE r.run_id::text END AS reference,
+            SELECT r.run_id::text AS reference,
                    CASE WHEN $1 IS NULL THEN r.account_id END AS account_id,
                    r.run_mode, r.can_view_log AS has_turn_log,
                    CASE WHEN $1 IS NOT NULL THEN r.visibility END AS visibility,
-                   CASE WHEN $1 IS NOT NULL THEN r.share_id END AS share_id,
+                   CASE WHEN $1 IS NOT NULL AND r.visibility <> 'private' THEN r.run_id::text END AS share_id,
                    CASE WHEN $1 IS NOT NULL THEN r.share_scope END AS share_scope,
                    CASE WHEN $1 IS NOT NULL THEN r.redact_trainer END AS redact_trainer,
                    r.name, r.card_id, r.scenario_id, r.region, r.rank_score, r.turn_count, r.completed_at,

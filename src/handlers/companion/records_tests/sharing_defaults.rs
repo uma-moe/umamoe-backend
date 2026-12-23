@@ -4,6 +4,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 const MIGRATION: &str = include_str!("../../../../migrations/20261223020004_record_sharing.sql");
+const UUID_DEFAULT_MIGRATION: &str =
+    include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql");
 const ROLLOUT: &str = include_str!("../../../../scripts/alpha_record_sharing.sql");
 
 async fn fixture() -> anyhow::Result<TestSchema> {
@@ -38,10 +40,8 @@ impl Sharing {
     fn assert_automatic(&self, visibility: &str, scope: Option<&str>) {
         assert_eq!(self.visibility, visibility);
         assert_eq!(self.redact_trainer, visibility == "unlisted");
-        assert!(self.auto_shared && self.sharing_decided);
-        let id = self.share_id.as_deref().unwrap();
-        assert_eq!(id.len(), 32);
-        assert!(id.bytes().all(|c| c.is_ascii_alphanumeric()));
+        assert!(!self.auto_shared && self.sharing_decided);
+        assert!(self.share_id.is_none());
         assert_eq!(self.share_scope.as_deref(), scope);
     }
 
@@ -120,7 +120,7 @@ async fn rollout_backfills_old_records_only_when_explicitly_enabled() -> anyhow:
     replay(db, recording).await?.assert_private();
     replay(db, second_recording).await?.assert_private();
 
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
+    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
     let original = run(db, old).await?;
     let original_replay = replay(db, recording).await?;
     original.assert_automatic("public", Some("full_replay"));
@@ -148,7 +148,7 @@ async fn alpha_shares_completed_runs_once_and_preserves_manual_changes() -> anyh
     let schema = fixture().await?;
     let db = &schema.db;
     sqlx::raw_sql(MIGRATION).execute(db).await?;
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
+    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
 
     let live = Uuid::new_v4();
     upload(db, live, "in_progress").await?;
@@ -220,7 +220,7 @@ async fn private_default_and_hidden_profile_protect_both_kinds_of_upload() -> an
     let old = Uuid::new_v4();
     upload(db, old, "completed").await?;
     let old_replay = new_replay(db).await?;
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
+    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
     run(db, old).await?.assert_private();
     replay(db, old_replay).await?.assert_private();
 
@@ -272,7 +272,7 @@ async fn unlisted_default_keeps_full_links_and_private_takes_precedence() -> any
     let existing = Uuid::new_v4();
     upload(db, existing, "completed").await?;
     let existing_replay = new_replay(db).await?;
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
+    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
 
     let fresh = Uuid::new_v4();
     upload(db, fresh, "in_progress").await?;
@@ -310,7 +310,7 @@ async fn legacy_preferences_use_the_stricter_choice_for_both_uploads() -> anyhow
     let schema = fixture().await?;
     let db = &schema.db;
     sqlx::raw_sql(MIGRATION).execute(db).await?;
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
+    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
     let app = crate::handlers::profile::router().with_state(state_with(db.clone()));
     let owner = sqlx::query_scalar("SELECT user_id FROM linked_accounts WHERE account_id='42'")
         .fetch_one(db)

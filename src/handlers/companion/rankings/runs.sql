@@ -23,7 +23,7 @@ WITH candidates AS (
 )
 SELECT b.position, b.total, b.score, b.card_id, b.scenario_id,
        NULL::bigint AS titles, NULL::bigint AS trophies, NULL::int[] AS completionist_trainee_ids,
-       r.account_id, t.name, r.share_id, COALESCE(({full_replay}), FALSE) AS full_log,
+       r.account_id, t.name, r.run_id::text AS share_id, COALESCE(({full_replay}), FALSE) AS full_log,
        r.region, r.turn_count, r.completed_at, r.final_stats, r.deck, {score_cols}build.*
 FROM ranked b
 -- Join the full public share only for identified winners on the selected page.

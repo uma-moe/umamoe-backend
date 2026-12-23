@@ -1,5 +1,5 @@
 use super::{protected_router, public_router, records_db, send, session_of, state_with};
-use crate::r2::{gunzip_bytes, gzip_bytes, R2Client, R2Config};
+use crate::r2::{gzip_bytes, R2Client, R2Config};
 use axum::{
     body::Bytes,
     extract::State,
@@ -7,7 +7,7 @@ use axum::{
     routing::get,
     Router,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -30,11 +30,19 @@ async fn delete_snapshot(State(file): State<Snapshot>) {
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn owner_can_publish_downgrade_and_revoke_the_same_run_link() -> anyhow::Result<()> {
     let (_, owner, db) = records_db().await?;
+    let visitor = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO companion_sessions VALUES ($1, ARRAY['companion:ingest'], NOW(), NULL)",
+    )
+    .bind(visitor)
+    .execute(&db)
+    .await?;
     let run_id: Uuid = sqlx::query_scalar(
         "UPDATE training_runs SET r2_key='private' WHERE share_id='share1' RETURNING run_id",
     )
     .fetch_one(&db)
     .await?;
+    let run_id_str = run_id.to_string();
 
     let file = Snapshot::default();
     let raw = json!({"account_id":"1", "turns":[{"trainer_name":"Private", "t":1}]});
@@ -79,19 +87,10 @@ async fn owner_can_publish_downgrade_and_revoke_the_same_run_link() -> anyhow::R
             })),
         )
     };
-    let get_link = || {
-        send(
-            app.clone(),
-            "GET",
-            "/shares/runs/share1?include_log=true",
-            session_of(owner),
-            None,
-        )
-    };
-    let snapshot = || -> anyhow::Result<Value> {
-        let data = file.lock().unwrap();
-        let bytes = gunzip_bytes(data.as_ref().unwrap())?;
-        Ok(serde_json::from_slice(&bytes)?)
+    let get_link = |user: Uuid| {
+        let share_path = format!("/shares/runs/{run_id_str}?include_log=true");
+        let app = app.clone();
+        async move { send(app, "GET", &share_path, session_of(user), None).await }
     };
 
     let denied = update(Uuid::new_v4(), "public", "full_replay", false).await;
@@ -100,56 +99,44 @@ async fn owner_can_publish_downgrade_and_revoke_the_same_run_link() -> anyhow::R
 
     let link = update(owner, "unlisted", "full_replay", false).await;
     assert_eq!(link.status, StatusCode::OK, "{}", link.body);
-    assert_eq!(link.body["share_id"], "share1");
-    assert_eq!(snapshot()?["turn_log"], raw);
+    assert_eq!(link.body["share_id"], run_id_str);
+    assert!(file.lock().unwrap().is_none());
 
     let published = update(owner, "public", "full_replay", true).await;
-    assert_eq!(published.body["share_id"], "share1");
+    assert_eq!(published.body["share_id"], run_id_str);
     let anonymous_log = json!({"turns":[{"t":1}]});
-    assert_eq!(snapshot()?["turn_log"], anonymous_log);
-    assert_eq!(get_link().await.body["turn_log"], anonymous_log);
+    let visitor_redacted = get_link(visitor).await;
+    assert_eq!(visitor_redacted.body["turn_log"], anonymous_log);
+    assert!(visitor_redacted.body["account_id"].is_null());
 
-    // Old R2 snapshots may have been written before nested identity redaction.
-    let legacy = gzip_bytes(&serde_json::to_vec(&json!({"turn_log": raw}))?)?;
-    *file.lock().unwrap() = Some(legacy.into());
-    assert_eq!(get_link().await.body["turn_log"], anonymous_log);
+    let owner_view = get_link(owner).await;
+    assert_eq!(owner_view.body["is_owner"], true);
+    assert_eq!(owner_view.body["account_id"], "1");
+    assert_eq!(owner_view.body["turn_log"], raw);
 
     let history = || {
-        send(
-            app.clone(),
-            "GET",
-            "/training-history/public/1?ids=share1,share3,summary,restricted,second",
-            session_of(owner),
-            None,
-        )
+        let path = format!("/training-history/public/1?ids={run_id_str}");
+        let app = app.clone();
+        async move { send(app, "GET", &path, session_of(visitor), None).await }
     };
     assert_eq!(history().await.body, json!({}));
 
     let named = update(owner, "public", "full_replay", false).await;
-    assert_eq!(named.body["share_id"], "share1");
-    let stored = json!({"turn_log":{"turns":[{"t":9}]}});
-    *file.lock().unwrap() = Some(gzip_bytes(&serde_json::to_vec(&stored)?)?.into());
+    assert_eq!(named.body["share_id"], run_id_str);
     let public = history().await;
     assert_eq!(public.status, StatusCode::OK, "{}", public.body);
-    assert_eq!(public.body, json!({"share1":{"turns":[{"t":9}]}}));
+    assert_eq!(public.body, json!({run_id_str.clone(): raw}));
 
-    sqlx::query("UPDATE training_runs SET auto_shared=true WHERE share_id='share1'")
-        .execute(&db)
-        .await?;
-    assert_eq!(history().await.body, json!({"share1":raw}));
-
-    sqlx::query("UPDATE training_runs SET visibility='unlisted', redact_trainer=true WHERE share_id='share1'")
-        .execute(&db)
-        .await?;
-    let unlisted = get_link().await;
+    let unlisted_update = update(owner, "unlisted", "full_replay", true).await;
+    assert_eq!(unlisted_update.status, StatusCode::OK);
+    let unlisted = get_link(visitor).await;
     assert_eq!(unlisted.body["turn_log"], anonymous_log);
     assert!(unlisted.body["account_id"].is_null());
     assert_eq!(history().await.body, json!({}));
 
     let summary = update(owner, "public", "summary_only", false).await;
-    assert_eq!(summary.body["share_id"], "share1");
-    assert!(snapshot()?.get("turn_log").is_none());
-    let result = get_link().await;
+    assert_eq!(summary.body["share_id"], run_id_str);
+    let result = get_link(visitor).await;
     assert_eq!(result.status, StatusCode::OK);
     assert_eq!(result.body["has_turn_log"], false);
     assert!(result.body.get("turn_log").is_none());
@@ -159,7 +146,11 @@ async fn owner_can_publish_downgrade_and_revoke_the_same_run_link() -> anyhow::R
     assert_eq!(revoked.status, StatusCode::OK);
     assert!(revoked.body["share_id"].is_null());
     assert!(file.lock().unwrap().is_none());
-    assert_eq!(get_link().await.status, StatusCode::NOT_FOUND);
+    assert_eq!(get_link(visitor).await.status, StatusCode::NOT_FOUND);
+    let owner_private = get_link(owner).await;
+    assert_eq!(owner_private.status, StatusCode::OK);
+    assert_eq!(owner_private.body["visibility"], "private");
+    assert_eq!(owner_private.body["is_owner"], true);
 
     server.abort();
     Ok(())
@@ -187,6 +178,15 @@ async fn trainer_runs_use_share_scope_even_when_the_owner_has_a_log() -> anyhow:
     .execute(&db)
     .await?;
 
+    let id_map: std::collections::HashMap<String, String> = sqlx::query_as::<_, (String, Uuid)>(
+        "SELECT share_id, run_id FROM training_runs WHERE account_id='1' AND share_id IS NOT NULL",
+    )
+    .fetch_all(&db)
+    .await?
+    .into_iter()
+    .map(|(share, run_id)| (run_id.to_string(), share))
+    .collect();
+
     let path = "/training-logs/public/1";
     let response = send(app.clone(), "GET", path, session_of(viewer), None).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
@@ -205,7 +205,9 @@ async fn trainer_runs_use_share_scope_even_when_the_owner_has_a_log() -> anyhow:
             assert!(row.get(key).is_none());
         }
 
-        match row["reference"].as_str().unwrap() {
+        let reference = row["reference"].as_str().unwrap();
+        let label = id_map.get(reference).map(String::as_str).unwrap_or("");
+        match label {
             "share1" => {
                 assert_eq!(row["has_turn_log"], true);
                 assert_eq!(row["historical_log_score"], 67);
@@ -219,11 +221,11 @@ async fn trainer_runs_use_share_scope_even_when_the_owner_has_a_log() -> anyhow:
                 assert_eq!(row["has_turn_log"], false);
                 assert!(row.get("talent_level").is_none());
                 assert!(row.get("final_skill_ids").is_none());
-                if row["reference"] != "second" {
+                if label != "second" {
                     assert_eq!(row["deck"][0], 30028);
                 }
             }
-            unexpected => panic!("unexpected share {unexpected}"),
+            unexpected => panic!("unexpected share {unexpected} ({reference})"),
         }
     }
 
@@ -233,9 +235,13 @@ async fn trainer_runs_use_share_scope_even_when_the_owner_has_a_log() -> anyhow:
     let hidden = send(app, "GET", path, session_of(viewer), None).await;
     let rows = hidden.body.as_array().unwrap();
     assert_eq!(rows.len(), 5);
+    let share1_id = id_map
+        .iter()
+        .find_map(|(k, v)| (v == "share1").then_some(k.as_str()))
+        .unwrap();
     let full = rows
         .iter()
-        .find(|row| row["reference"] == "share1")
+        .find(|row| row["reference"] == share1_id)
         .unwrap();
     assert_eq!(full["deck"][0], 30028);
     assert!(full.get("talent_level").is_none());
@@ -268,12 +274,22 @@ async fn trainer_runs_exclude_undiscoverable_and_unfinished_shares() -> anyhow::
         assert_eq!(response.status, StatusCode::FORBIDDEN, "{path}");
     }
 
-    for account_id in [3, 5, 6, 7, 8, 11, 12, 14] {
+    for account_id in [3, 5, 6, 8, 11, 12, 14] {
         let path = format!("/training-logs/public/{account_id}");
         let response = send(app.clone(), "GET", &path, session_of(viewer), None).await;
         assert_eq!(response.status, StatusCode::OK, "{path}");
         assert_eq!(response.body, serde_json::json!([]), "{path}");
     }
+    let null_share_public = send(
+        app,
+        "GET",
+        "/training-logs/public/7",
+        session_of(viewer),
+        None,
+    )
+    .await;
+    assert_eq!(null_share_public.status, StatusCode::OK);
+    assert!(!null_share_public.body.as_array().unwrap().is_empty());
 
     Ok(())
 }
@@ -303,10 +319,10 @@ async fn public_trainer_pages_keep_a_lookahead_row() -> anyhow::Result<()> {
     .await;
 
     assert_eq!(first.body.as_array().unwrap().len(), 26);
-    assert_eq!(first.body[0]["reference"], "page27");
+    assert_eq!(first.body[0]["rank_score"], 227);
     assert_eq!(first.body[25], next.body[0]);
     assert_eq!(next.body.as_array().unwrap().len(), 2);
-    assert_eq!(next.body[1]["reference"], "page1");
+    assert_eq!(next.body[1]["rank_score"], 201);
     Ok(())
 }
 
@@ -314,6 +330,9 @@ async fn public_trainer_pages_keep_a_lookahead_row() -> anyhow::Result<()> {
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn older_anonymous_run_links_hide_identity_until_revoked() -> anyhow::Result<()> {
     let (app, viewer, db) = records_db().await?;
+    sqlx::query("UPDATE linked_accounts SET user_id = gen_random_uuid() WHERE account_id = '3'")
+        .execute(&db)
+        .await?;
     sqlx::query(
         r#"UPDATE training_runs SET summary_metrics='{"player_label":"Secret","turns":72,
            "career_static":{"account_id":"3","trainer_label":"Secret"}}'

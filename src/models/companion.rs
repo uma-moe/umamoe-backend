@@ -372,6 +372,8 @@ pub struct PublicRunShareResponse {
     pub summary_metrics: serde_json::Value,
     pub completed_at: Option<DateTime<Utc>>,
     pub cdn_url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_log: Option<serde_json::Value>,
 }
@@ -389,6 +391,8 @@ pub struct PublicReplayShareResponse {
     pub summary: serde_json::Value,
     pub recorded_at: DateTime<Utc>,
     pub cdn_url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
 }

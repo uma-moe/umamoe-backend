@@ -200,13 +200,10 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     let link = update(owner, "unlisted").await;
     assert_eq!(link.status, StatusCode::OK, "{}", link.body);
     let token = link.body["share_id"].as_str().unwrap();
+    assert_eq!(token, id.to_string());
     let url = format!("/shares/replays/{token}?include_payload=true");
-    let key = format!("{token}.json.gz");
-    assert!(files.lock().unwrap().contains_key(&key));
-    assert_eq!(
-        link.body["share_cdn_url"],
-        format!("https://example.invalid/replays/{key}")
-    );
+    assert!(files.lock().unwrap().is_empty());
+    assert!(link.body["share_cdn_url"].is_null());
 
     let public = update(owner, "public").await;
     assert_eq!(public.body["share_id"], token);
@@ -228,25 +225,23 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     assert!(files.lock().unwrap().is_empty());
     let revoked = send(app.clone(), "GET", &url, session_of(viewer), None).await;
     assert_eq!(revoked.status, StatusCode::NOT_FOUND);
+    let owner_private = send(app.clone(), "GET", &url, session_of(owner), None).await;
+    assert_eq!(owner_private.status, StatusCode::OK);
+    assert_eq!(owner_private.body["is_owner"], true);
 
-    let new_link = update(owner, "unlisted").await;
-    assert_eq!(new_link.status, StatusCode::OK);
-    assert_ne!(new_link.body["share_id"], token);
-    let missing_url = format!(
-        "/shares/replays/{}?include_payload=true",
-        new_link.body["share_id"].as_str().unwrap()
-    );
-    files.lock().unwrap().clear();
-    let missing = send(app.clone(), "GET", &missing_url, session_of(viewer), None).await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let reopened = update(owner, "unlisted").await;
+    assert_eq!(reopened.status, StatusCode::OK);
+    assert_eq!(reopened.body["share_id"], token);
+    let visible_again = send(app.clone(), "GET", &url, session_of(viewer), None).await;
+    assert_eq!(visible_again.status, StatusCode::OK);
 
     update(owner, "private").await;
-    sqlx::query("UPDATE race_replays SET r2_key='missing' WHERE replay_id=$1")
+    sqlx::query("UPDATE race_replays SET r2_key=NULL, setup_json=NULL WHERE replay_id=$1")
         .bind(id)
         .execute(db)
         .await?;
     let failed = update(owner, "public").await;
-    assert_eq!(failed.status, StatusCode::NOT_FOUND);
+    assert_eq!(failed.status, StatusCode::BAD_REQUEST);
     let visibility: String =
         sqlx::query_scalar("SELECT visibility FROM race_replays WHERE replay_id=$1")
             .bind(id)
@@ -272,13 +267,14 @@ async fn check_setup_only_playback(
         "course_id": 10606, "random_seed": -42,
         "race_horse_data_array": [{"frame_order":1, "card_id":100101}]
     });
-    let (id, token): (Uuid, String) = sqlx::query_as(
+    let id: Uuid = sqlx::query_scalar(
         "INSERT INTO race_replays(account_id, course_id, setup_json)
-         VALUES('42', 10606, $1) RETURNING replay_id, share_id",
+         VALUES('42', 10606, $1) RETURNING replay_id",
     )
     .bind(&setup)
     .fetch_one(db)
     .await?;
+    let token = id.to_string();
 
     let url = format!("/shares/replays/{token}?include_payload=true");
     let get = || send(app.clone(), "GET", &url, session_of(viewer), None);
@@ -319,14 +315,16 @@ async fn check_automatic_playback(
     payload: &serde_json::Value,
     files: &Snapshots,
 ) -> anyhow::Result<()> {
-    let rollout = include_str!("../../../../scripts/alpha_record_sharing.sql");
-    sqlx::raw_sql(rollout).execute(db).await?;
-    let (id, token): (Uuid, String) = sqlx::query_as(
+    let uuid_migration =
+        include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql");
+    sqlx::raw_sql(uuid_migration).execute(db).await?;
+    let id: Uuid = sqlx::query_scalar(
         "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private')
-         RETURNING replay_id, share_id",
+         RETURNING replay_id",
     )
     .fetch_one(db)
     .await?;
+    let token = id.to_string();
 
     let url = format!("/shares/replays/{token}?include_payload=true");
     let anonymous = send(app.clone(), "GET", &url, None, None).await;
@@ -348,7 +346,7 @@ async fn check_automatic_playback(
     )
     .await;
     assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
-    sqlx::raw_sql(rollout).execute(db).await?;
+    sqlx::raw_sql(uuid_migration).execute(db).await?;
 
     let missing = send(app.clone(), "GET", &url, session_of(viewer), None).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
@@ -364,12 +362,12 @@ async fn check_automatic_playback(
     sqlx::query("INSERT INTO user_privacy_settings(account_id,hidden_sections) VALUES('42','{unlisted_new_uploads}')")
         .execute(db)
         .await?;
-    let unlisted_token: String = sqlx::query_scalar(
-        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private') RETURNING share_id",
+    let unlisted_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private') RETURNING replay_id",
     )
     .fetch_one(db)
     .await?;
-    let path = format!("/shares/replays/{unlisted_token}?include_payload=true");
+    let path = format!("/shares/replays/{unlisted_id}?include_payload=true");
     let unlisted = send(app.clone(), "GET", &path, session_of(viewer), None).await;
     assert_eq!(unlisted.status, StatusCode::OK, "{}", unlisted.body);
     assert_eq!(unlisted.body["visibility"], "unlisted");

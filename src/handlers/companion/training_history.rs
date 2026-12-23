@@ -45,9 +45,11 @@ pub(super) async fn public_history(
 ) -> Result<Json<BTreeMap<String, Option<Value>>>, AppError> {
     super::profile_records::require_visible(&state.db, &account_id, "rolling_luck").await?;
     let mut ids = BTreeSet::new();
+    let mut uuids = Vec::new();
+    let mut legacy_share_ids = Vec::new();
     for token in query.ids.split(',') {
         if token.is_empty()
-            || token.len() > 32
+            || token.len() > 36
             || !token
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
@@ -59,18 +61,26 @@ pub(super) async fn public_history(
                 "Choose up to five distinct shared logs".into(),
             ));
         }
+        if let Ok(parsed) = Uuid::parse_str(token) {
+            uuids.push(parsed);
+        } else {
+            legacy_share_ids.push(token.to_owned());
+        }
     }
 
     let sql = format!(
         "SELECT r.* FROM training_runs r
          LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
          LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-         WHERE r.account_id = $1 AND r.share_id = ANY($2) AND r.status = 'completed'
+         WHERE r.account_id = $1
+           AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
+           AND r.status = 'completed'
            AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
     );
     let rows = sqlx::query_as::<_, TrainingRunRow>(&sql)
         .bind(account_id)
-        .bind(ids.into_iter().collect::<Vec<_>>())
+        .bind(&uuids)
+        .bind(&legacy_share_ids)
         .fetch_all(&state.db)
         .await?;
 
@@ -82,16 +92,24 @@ pub(super) async fn public_history(
         .r2
         .as_deref()
         .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
+    let requested: BTreeSet<String> = ids.into_iter().map(str::to_owned).collect();
     let mut logs = stream::iter(rows)
-        .map(|run| async move {
-            let log = super::read_shared_run_log(r2, &run).await;
-            (run.share_id, log)
+        .map(|run| {
+            let run_id_key = run.run_id.to_string();
+            let legacy_key = run.share_id.clone();
+            async move {
+                let log = super::read_shared_run_log(r2, &run, false).await;
+                (run_id_key, legacy_key, log)
+            }
         })
         .buffer_unordered(2);
     let mut result = BTreeMap::new();
-    while let Some((id, log)) = logs.next().await {
-        if let Some(id) = id {
-            result.insert(id, log?);
+    while let Some((run_id_key, legacy_key, log)) = logs.next().await {
+        let log = log?;
+        if requested.contains(&run_id_key) {
+            result.insert(run_id_key, log);
+        } else if let Some(key) = legacy_key.filter(|k| requested.contains(k)) {
+            result.insert(key, log);
         }
     }
     Ok(Json(result))

@@ -25,6 +25,7 @@ async fn collection() -> anyhow::Result<(Router, Uuid, PgPool)> {
         INSERT INTO trainer_gacha_pulls (account_id, banner_id, gacha_type, rarity, pull_uid)
             VALUES ('1',11,'support',3,'secret-2'), ('1',11,'support',1,'secret-3');
         CREATE TEMP TABLE race_replays (
+            replay_id uuid DEFAULT gen_random_uuid(),
             account_id text, race_kind text, race_id bigint DEFAULT 12, cm_id int DEFAULT 1,
             recorded_at timestamptz DEFAULT now(), summary jsonb DEFAULT '{"round_no":2,"note":"secret"}',
             owner_overview jsonb DEFAULT '{"best_rank":2,"lineup_card_ids":[123],"viewer":"secret"}',
@@ -81,8 +82,8 @@ async fn public_collection_exposes_only_display_fields_to_a_different_trainer() 
 
     let replays = read("/replays/public/1?race_kind=cm").await;
     assert_eq!(replays.status, StatusCode::OK, "{}", replays.body);
-    assert_eq!(replays.body.as_array().unwrap().len(), 1);
-    assert_eq!(replays.body[0]["share_id"], "playable");
+    assert_eq!(replays.body.as_array().unwrap().len(), 2);
+    assert!(Uuid::parse_str(replays.body[0]["share_id"].as_str().unwrap()).is_ok());
     assert_eq!(
         replays.body[0]["summary"],
         json!({
@@ -133,9 +134,14 @@ async fn rolling_results_only_include_visible_runs_and_exclude_owner_metadata() 
     assert_eq!(runs.status, StatusCode::OK, "{}", runs.body);
     let rows = runs.body.as_array().unwrap();
     assert_eq!(rows.len(), 5);
+    let share1_id: Uuid =
+        sqlx::query_scalar("SELECT run_id FROM training_runs WHERE share_id='share1'")
+            .fetch_one(&db)
+            .await?;
+    let share1_str = share1_id.to_string();
     let full = rows
         .iter()
-        .find(|row| row["reference"] == "share1")
+        .find(|row| row["reference"] == share1_str)
         .unwrap();
     assert_eq!(
         full["sparks"],

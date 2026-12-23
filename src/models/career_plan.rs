@@ -139,10 +139,8 @@ impl CareerPlanRow {
         share_url_base: &str,
         deck: Vec<CareerPlanDeckSlot>,
     ) -> CareerPlanResponse {
-        let share_path = self
-            .share_id
-            .as_ref()
-            .map(|share_id| format!("{share_url_base}/{share_id}"));
+        let share_id = (self.visibility != "private").then(|| self.plan_id.to_string());
+        let share_path = share_id.as_ref().map(|id| format!("{share_url_base}/{id}"));
         let targets = self.targets();
         let parents = self.parents();
         CareerPlanResponse {
@@ -158,7 +156,7 @@ impl CareerPlanRow {
             parents,
             note: self.note,
             visibility: self.visibility,
-            share_id: self.share_id,
+            share_id,
             share_path,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -583,5 +581,58 @@ mod tests {
                 .await?;
         assert_eq!(orphans, 0, "the cascade removed the deck rows");
         Ok(())
+    }
+
+    #[test]
+    fn share_path_uses_plan_uuid_when_not_private() {
+        let now = Utc::now();
+        let plan_id = Uuid::new_v4();
+        let make = |visibility: &str| {
+            CareerPlanRow {
+                plan_id,
+                account_id: "123".to_owned(),
+                region: Region::Global,
+                user_id_owner: None,
+                name: "Test".to_owned(),
+                card_id: 100_602,
+                scenario_id: 4,
+                style: "senko".to_owned(),
+                min_speed: 0,
+                min_stamina: 0,
+                min_power: 0,
+                min_guts: 0,
+                min_wiz: 0,
+                skills_needed: vec![],
+                skills_nice: vec![],
+                skills_avoid: vec![],
+                parent_blue: vec![],
+                parent_pink: vec![],
+                parent_white: vec![],
+                parent_green: vec![],
+                parent_note: None,
+                note: None,
+                visibility: visibility.to_owned(),
+                share_id: None,
+                created_at: now,
+                updated_at: now,
+            }
+            .into_response("/career-plans", vec![])
+        };
+
+        let private = make("private");
+        assert!(private.share_id.is_none());
+        assert!(private.share_path.is_none());
+
+        for visibility in ["unlisted", "public"] {
+            let shared = make(visibility);
+            assert_eq!(
+                shared.share_id.as_deref(),
+                Some(plan_id.to_string().as_str())
+            );
+            assert_eq!(
+                shared.share_path.as_deref(),
+                Some(format!("/career-plans/{plan_id}").as_str())
+            );
+        }
     }
 }

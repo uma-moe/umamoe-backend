@@ -100,10 +100,8 @@ impl RaceScheduleRow {
     #[must_use]
     pub fn into_response(self, share_url_base: &str) -> RaceScheduleResponse {
         let entries = self.entries();
-        let share_path = self
-            .share_id
-            .as_ref()
-            .map(|share_id| format!("{share_url_base}/{share_id}"));
+        let share_id = (self.visibility != "private").then(|| self.schedule_id.to_string());
+        let share_path = share_id.as_ref().map(|id| format!("{share_url_base}/{id}"));
         RaceScheduleResponse {
             schedule_id: self.schedule_id,
             account_id: self.account_id,
@@ -115,7 +113,7 @@ impl RaceScheduleRow {
             entries,
             note: self.note,
             visibility: self.visibility,
-            share_id: self.share_id,
+            share_id,
             share_path,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -152,5 +150,46 @@ mod tests {
             }),
             1_002_012
         );
+    }
+
+    #[test]
+    fn share_path_uses_schedule_uuid_when_not_private() {
+        let now = Utc::now();
+        let schedule_id = Uuid::new_v4();
+        let make = |visibility: &str| {
+            RaceScheduleRow {
+                schedule_id,
+                account_id: "123".to_owned(),
+                region: Region::Global,
+                user_id_owner: None,
+                name: "Test".to_owned(),
+                card_id: None,
+                scenario_id: None,
+                style: None,
+                note: None,
+                visibility: visibility.to_owned(),
+                share_id: None,
+                races: vec![],
+                created_at: now,
+                updated_at: now,
+            }
+            .into_response("/race-schedules")
+        };
+
+        let private = make("private");
+        assert!(private.share_id.is_none());
+        assert!(private.share_path.is_none());
+
+        for visibility in ["unlisted", "public"] {
+            let shared = make(visibility);
+            assert_eq!(
+                shared.share_id.as_deref(),
+                Some(schedule_id.to_string().as_str())
+            );
+            assert_eq!(
+                shared.share_path.as_deref(),
+                Some(format!("/race-schedules/{schedule_id}").as_str())
+            );
+        }
     }
 }

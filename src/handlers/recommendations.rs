@@ -161,7 +161,7 @@ async fn get_career_recommendation(
         parents: row.parents(),
         note: row.note.clone(),
         owner_account_id: row.account_id.clone(),
-        share_id: row.share_id.clone(),
+        share_id: (row.visibility != "private").then(|| row.plan_id.to_string()),
         mine: row.account_id == account_id,
     };
 
