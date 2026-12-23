@@ -12,11 +12,12 @@ use serde_json::Value;
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::{errors::AppError, middleware::auth::AuthenticatedUser, AppState};
+use crate::{errors::AppError, middleware::auth::AuthenticatedUser, r2, AppState};
 
 const MAX_COLLECTION_BYTES: usize = 1_048_576;
 const MAX_SHARE_BYTES: usize = 262_144;
 const MAX_PLANS: usize = 50;
+const CARAT_SHARE_CACHE_POLICY: &str = "private, no-store";
 
 pub fn public_router() -> Router<AppState> {
     Router::new().route("/shared/:share_id", get(get_shared_plan))
@@ -70,6 +71,8 @@ struct ShareRow {
     plan_id: String,
     plan_name: String,
     plan: Value,
+    #[sqlx(default)]
+    r2_key: Option<String>,
     updated_at: DateTime<Utc>,
 }
 
@@ -160,33 +163,117 @@ async fn upsert_share(
 ) -> Result<(StatusCode, Json<ShareResponse>), AppError> {
     let (plan_id, plan_name) = validate_plan(&payload.plan)?;
 
+    let existing_share_id: Option<String> = sqlx::query_scalar(
+        "SELECT share_id FROM carat_plan_shares WHERE user_id = $1 AND plan_id = $2",
+    )
+    .bind(user.user_id)
+    .bind(&plan_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let mut candidate_ids: Vec<String> = Vec::with_capacity(6);
+    if let Some(existing) = existing_share_id {
+        candidate_ids.push(existing);
+    }
     for _ in 0..5 {
-        let share_id = random_share_id();
-        let result = sqlx::query_as::<_, ShareRow>(
+        candidate_ids.push(random_share_id());
+    }
+
+    for share_id in candidate_ids {
+        let (stored_plan, r2_key) = if let Some(client) = state.r2.as_deref() {
+            let key = format!("carat-plans/{share_id}.json.gz");
+            let raw = serde_json::to_vec(&payload.plan).map_err(|err| {
+                AppError::DatabaseError(format!("Failed to serialize carat plan share: {err}"))
+            })?;
+            let gz = r2::gzip_bytes(&raw)
+                .map_err(|err| AppError::ServiceUnavailable(format!("R2 error: {err}")))?;
+            client
+                .put_object(
+                    &client.config.shares_bucket,
+                    &key,
+                    gz,
+                    "application/json",
+                    Some("gzip"),
+                    Some(CARAT_SHARE_CACHE_POLICY),
+                )
+                .await
+                .map_err(|err| AppError::ServiceUnavailable(format!("R2 error: {err}")))?;
+            (serde_json::json!({}), Some(key))
+        } else {
+            (payload.plan.clone(), None)
+        };
+
+        let result = match sqlx::query_as::<_, ShareRow>(
             r#"
             INSERT INTO carat_plan_shares (
-                share_id, user_id, plan_id, plan_name, plan, created_at, updated_at
+                share_id, user_id, plan_id, plan_name, plan, r2_key, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
             ON CONFLICT (user_id, plan_id) DO UPDATE SET
                 plan_name = EXCLUDED.plan_name,
                 plan = EXCLUDED.plan,
+                r2_key = EXCLUDED.r2_key,
                 updated_at = NOW()
-            RETURNING share_id, plan_id, plan_name, plan, updated_at
+            RETURNING share_id, plan_id, plan_name, plan, r2_key, updated_at
             "#,
         )
         .bind(&share_id)
         .bind(user.user_id)
         .bind(&plan_id)
         .bind(&plan_name)
-        .bind(&payload.plan)
+        .bind(&stored_plan)
+        .bind(&r2_key)
         .fetch_one(&state.db)
-        .await;
+        .await
+        {
+            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+                sqlx::query_as::<_, ShareRow>(
+                    r#"
+                    INSERT INTO carat_plan_shares (
+                        share_id, user_id, plan_id, plan_name, plan, created_at, updated_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+                    ON CONFLICT (user_id, plan_id) DO UPDATE SET
+                        plan_name = EXCLUDED.plan_name,
+                        plan = EXCLUDED.plan,
+                        updated_at = NOW()
+                    RETURNING share_id, plan_id, plan_name, plan, updated_at
+                    "#,
+                )
+                .bind(&share_id)
+                .bind(user.user_id)
+                .bind(&plan_id)
+                .bind(&plan_name)
+                .bind(&payload.plan)
+                .fetch_one(&state.db)
+                .await
+            }
+            other => other,
+        };
 
         match result {
-            Ok(row) => return Ok((StatusCode::OK, Json(row.into()))),
-            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => continue,
-            Err(error) => return Err(error.into()),
+            Ok(mut row) => {
+                if row.r2_key.is_some() {
+                    row.plan = payload.plan;
+                }
+                return Ok((StatusCode::OK, Json(row.into())));
+            }
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                if let (Some(client), Some(key)) = (state.r2.as_deref(), r2_key.as_deref()) {
+                    let _ = client
+                        .delete_object(&client.config.shares_bucket, key)
+                        .await;
+                }
+                continue;
+            }
+            Err(error) => {
+                if let (Some(client), Some(key)) = (state.r2.as_deref(), r2_key.as_deref()) {
+                    let _ = client
+                        .delete_object(&client.config.shares_bucket, key)
+                        .await;
+                }
+                return Err(error.into());
+            }
         }
     }
 
@@ -202,17 +289,49 @@ async fn get_shared_plan(
     if !valid_share_id(&share_id) {
         return Err(AppError::NotFound("Shared plan not found".into()));
     }
-    let row = sqlx::query_as::<_, ShareRow>(
+    let mut row = match sqlx::query_as::<_, ShareRow>(
         r#"
-        SELECT share_id, plan_id, plan_name, plan, updated_at
+        SELECT share_id, plan_id, plan_name, plan, r2_key, updated_at
         FROM carat_plan_shares
         WHERE share_id = $1
         "#,
     )
-    .bind(share_id)
+    .bind(&share_id)
     .fetch_optional(&state.db)
-    .await?
+    .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query_as::<_, ShareRow>(
+                r#"
+                SELECT share_id, plan_id, plan_name, plan, updated_at
+                FROM carat_plan_shares
+                WHERE share_id = $1
+                "#,
+            )
+            .bind(&share_id)
+            .fetch_optional(&state.db)
+            .await?
+        }
+        Err(err) => return Err(err.into()),
+    }
     .ok_or_else(|| AppError::NotFound("Shared plan not found".into()))?;
+
+    if let Some(key) = row.r2_key.as_deref() {
+        let client = state
+            .r2
+            .as_deref()
+            .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
+        let gz = client
+            .get_object(&client.config.shares_bucket, key)
+            .await
+            .map_err(|err| AppError::ServiceUnavailable(format!("R2 error: {err}")))?
+            .ok_or_else(|| AppError::NotFound("Shared plan not found".into()))?;
+        let raw = r2::gunzip_bytes(&gz)
+            .map_err(|err| AppError::ServiceUnavailable(format!("R2 error: {err}")))?;
+        row.plan = serde_json::from_slice(&raw)
+            .map_err(|_| AppError::BadRequest("Unreadable shared plan".into()))?;
+    }
 
     Ok(Json(row.into()))
 }
@@ -225,11 +344,31 @@ async fn delete_share(
     if plan_id.is_empty() || plan_id.len() > 100 {
         return Err(AppError::BadRequest("Invalid plan id".into()));
     }
-    sqlx::query("DELETE FROM carat_plan_shares WHERE user_id = $1 AND plan_id = $2")
-        .bind(user.user_id)
-        .bind(plan_id)
-        .execute(&state.db)
-        .await?;
+    let deleted_key: Option<Option<String>> = match sqlx::query_scalar(
+        "DELETE FROM carat_plan_shares WHERE user_id = $1 AND plan_id = $2 RETURNING r2_key",
+    )
+    .bind(user.user_id)
+    .bind(&plan_id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(key) => key,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query("DELETE FROM carat_plan_shares WHERE user_id = $1 AND plan_id = $2")
+                .bind(user.user_id)
+                .bind(&plan_id)
+                .execute(&state.db)
+                .await?;
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if let (Some(client), Some(Some(key))) = (state.r2.as_deref(), deleted_key) {
+        let _ = client
+            .delete_object(&client.config.shares_bucket, &key)
+            .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::errors::AppError;
-use crate::handlers::career_plans::{generate_share_id, validate_name, MAX_NOTE_CHARS};
+use crate::handlers::career_plans::{validate_name, MAX_NOTE_CHARS};
 use crate::handlers::companion::require_owner;
 use crate::middleware::auth::{AuthenticatedUser, OptionalUser};
 use crate::models::career_plan::{valid_style, valid_visibility, ShareVisibilityRequest};
@@ -171,20 +171,11 @@ async fn update_share(
         ));
     }
 
-    let share_id = if body.visibility == "private" {
-        None
-    } else {
-        Some(generate_share_id())
-    };
-
     let row = sqlx::query_as::<_, RaceScheduleRow>(&format!(
         r#"
         UPDATE race_schedules
         SET visibility = $3,
-            share_id = CASE
-                WHEN $3 = 'private' THEN NULL
-                ELSE COALESCE(share_id, $4)
-            END,
+            share_id = NULL,
             updated_at = NOW()
         WHERE account_id = $1 AND schedule_id = $2
         RETURNING {RACE_SCHEDULE_COLUMNS}
@@ -193,7 +184,6 @@ async fn update_share(
     .bind(&account_id)
     .bind(schedule_id)
     .bind(&body.visibility)
-    .bind(share_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("No such schedule".into()))?;
@@ -206,14 +196,22 @@ async fn get_shared_schedule(
     Path(share_id): Path<String>,
     viewer: OptionalUser,
 ) -> Result<Json<SharedRaceScheduleResponse>, AppError> {
+    let parsed_uuid = Uuid::parse_str(&share_id).ok();
+    let viewer_user_id = viewer.0.as_ref().map(|user| user.user_id);
     let row = sqlx::query_as::<_, RaceScheduleRow>(&format!(
         r#"
         SELECT {RACE_SCHEDULE_COLUMNS}
         FROM race_schedules
-        WHERE share_id = $1 AND visibility IN ('unlisted', 'public')
+        WHERE (($1::uuid IS NOT NULL AND schedule_id = $1) OR share_id = $2)
+          AND (
+              visibility IN ('unlisted', 'public')
+              OR ($3::uuid IS NOT NULL AND user_id_owner = $3)
+          )
         "#
     ))
+    .bind(parsed_uuid)
     .bind(&share_id)
+    .bind(viewer_user_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("No such shared schedule".into()))?;

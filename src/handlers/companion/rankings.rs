@@ -195,7 +195,7 @@ async fn precomputed_runs(
                NULL::bigint AS titles, NULL::bigint AS trophies, NULL::int[] AS completionist_trainee_ids,
                CASE WHEN claimed THEN account_id END AS account_id,
                CASE WHEN claimed THEN trainer_name END AS name,
-               CASE WHEN claimed THEN share_id END AS share_id,
+               CASE WHEN claimed THEN run_id::text END AS share_id,
                (claimed AND full_log) AS full_log,
                CASE WHEN claimed THEN region END AS region,
                CASE WHEN claimed THEN turn_count END AS turn_count,

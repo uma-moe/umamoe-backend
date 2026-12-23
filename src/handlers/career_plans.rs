@@ -5,7 +5,6 @@ use axum::{
     routing::{delete, get, patch},
     Json, Router,
 };
-use rand::{distributions::Alphanumeric, Rng};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -214,20 +213,11 @@ async fn update_share(
         ));
     }
 
-    let share_id = if body.visibility == "private" {
-        None
-    } else {
-        Some(generate_share_id())
-    };
-
     let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
         UPDATE career_plans
         SET visibility = $3,
-            share_id = CASE
-                WHEN $3 = 'private' THEN NULL
-                ELSE COALESCE(share_id, $4)
-            END,
+            share_id = NULL,
             updated_at = NOW()
         WHERE account_id = $1 AND plan_id = $2
         RETURNING {CAREER_PLAN_COLUMNS}
@@ -236,7 +226,6 @@ async fn update_share(
     .bind(&account_id)
     .bind(plan_id)
     .bind(&body.visibility)
-    .bind(share_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("No such plan".into()))?;
@@ -254,14 +243,22 @@ async fn get_shared_plan(
     Path(share_id): Path<String>,
     viewer: OptionalUser,
 ) -> Result<Json<SharedCareerPlanResponse>, AppError> {
+    let parsed_uuid = Uuid::parse_str(&share_id).ok();
+    let viewer_user_id = viewer.0.as_ref().map(|user| user.user_id);
     let row = sqlx::query_as::<_, CareerPlanRow>(&format!(
         r#"
         SELECT {CAREER_PLAN_COLUMNS}
         FROM career_plans
-        WHERE share_id = $1 AND visibility IN ('unlisted', 'public')
+        WHERE (($1::uuid IS NOT NULL AND plan_id = $1) OR share_id = $2)
+          AND (
+              visibility IN ('unlisted', 'public')
+              OR ($3::uuid IS NOT NULL AND user_id_owner = $3)
+          )
         "#
     ))
+    .bind(parsed_uuid)
     .bind(&share_id)
+    .bind(viewer_user_id)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| AppError::NotFound("No such shared plan".into()))?;
@@ -488,14 +485,6 @@ fn validate_deck_slot(slot: &Value, field: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) fn generate_share_id() -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(16)
-        .map(char::from)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +709,7 @@ mod tests {
             assert_eq!(share.status, StatusCode::OK);
 
             let share_id = share.body["share_id"].as_str().unwrap();
+            assert_eq!(share_id, plan_id);
             let url = format!("/shared/{share_id}");
             let shared = send(app.clone(), "GET", &url, None, None).await;
             assert_eq!(shared.status, StatusCode::OK);
@@ -772,14 +762,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(body.name, "default");
-    }
-
-    #[test]
-    fn share_ids_are_16_alphanumerics() {
-        let id = generate_share_id();
-        assert_eq!(id.len(), 16);
-        assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
-        assert_ne!(id, generate_share_id());
     }
 
     #[test]

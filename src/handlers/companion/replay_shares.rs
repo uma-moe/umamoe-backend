@@ -1,6 +1,6 @@
 use super::{
-    generate_share_id, map_r2_err, replay_setup, require_owner, shares_public_base_url,
-    validate_visibility, AppError, AppState, AuthenticatedUser, RaceReplayRow, RecordsViewer,
+    map_r2_err, replay_setup, require_owner, validate_visibility, AppError, AppState,
+    AuthenticatedUser, RaceReplayRow, RecordsViewer,
 };
 use crate::{
     handlers::simulator_guard::{Refused, RouteLimit},
@@ -16,13 +16,12 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 #[cfg(test)]
 mod tests;
 
-// The owner can revoke the link at any time, including between two views.
 const CACHE_POLICY: &str = "private, no-store";
 
 #[derive(sqlx::FromRow)]
@@ -31,34 +30,81 @@ struct ShareableReplayRow {
     row: RaceReplayRow,
     #[sqlx(default)]
     setup_json: Option<Value>,
+    #[sqlx(default)]
+    viewer_is_owner: bool,
 }
 
-async fn fetch_shareable_by_share_id(
+async fn fetch_shareable(
     state: &AppState,
-    share_id: &str,
+    id: &str,
+    viewer_user_id: Uuid,
 ) -> Result<Option<ShareableReplayRow>, sqlx::Error> {
+    let parsed_uuid = Uuid::parse_str(id).ok();
     match sqlx::query_as::<_, ShareableReplayRow>(
-        "SELECT * FROM race_replays WHERE share_id = $1 AND visibility IN ('unlisted', 'public')",
+        "SELECT r.*,
+                EXISTS (
+                    SELECT 1 FROM linked_accounts l
+                    WHERE l.account_id = r.account_id
+                      AND l.user_id = $3
+                      AND l.verification_status = 'verified'
+                ) AS viewer_is_owner
+         FROM race_replays r
+         WHERE (($1::uuid IS NOT NULL AND r.replay_id = $1) OR r.share_id = $2)
+           AND (
+               r.visibility IN ('unlisted', 'public')
+               OR EXISTS (
+                   SELECT 1 FROM linked_accounts l
+                   WHERE l.account_id = r.account_id
+                     AND l.user_id = $3
+                     AND l.verification_status = 'verified'
+               )
+           )",
     )
-    .bind(share_id)
+    .bind(parsed_uuid)
+    .bind(id)
+    .bind(viewer_user_id)
     .fetch_optional(&state.db)
     .await
     {
         Ok(row) => Ok(row),
         Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-            let row = sqlx::query_as::<_, RaceReplayRow>(
-                "SELECT replay_id, account_id, race_kind, race_id, cm_id,
-                        r2_key, r2_size_bytes, summary, share_id, visibility,
-                        redact_trainer, recorded_at, created_at, updated_at
-                 FROM race_replays
-                 WHERE share_id = $1 AND visibility IN ('unlisted', 'public')",
+            #[derive(sqlx::FromRow)]
+            struct LegacyReplayLookup {
+                #[sqlx(flatten)]
+                row: RaceReplayRow,
+                viewer_is_owner: bool,
+            }
+            let row = sqlx::query_as::<_, LegacyReplayLookup>(
+                "SELECT r.replay_id, r.account_id, r.race_kind, r.race_id, r.cm_id,
+                        r.r2_key, r.r2_size_bytes, r.summary, r.share_id, r.visibility,
+                        r.redact_trainer, r.recorded_at, r.created_at, r.updated_at,
+                        EXISTS (
+                            SELECT 1 FROM linked_accounts l
+                            WHERE l.account_id = r.account_id
+                              AND l.user_id = $3
+                              AND l.verification_status = 'verified'
+                        ) AS viewer_is_owner
+                 FROM race_replays r
+                 WHERE (($1::uuid IS NOT NULL AND r.replay_id = $1) OR r.share_id = $2)
+                   AND (
+                       r.visibility IN ('unlisted', 'public')
+                       OR EXISTS (
+                           SELECT 1 FROM linked_accounts l
+                           WHERE l.account_id = r.account_id
+                             AND l.user_id = $3
+                             AND l.verification_status = 'verified'
+                       )
+                   )",
             )
-            .bind(share_id)
+            .bind(parsed_uuid)
+            .bind(id)
+            .bind(viewer_user_id)
             .fetch_optional(&state.db)
             .await?;
-            Ok(row.map(|row| ShareableReplayRow {
-                row,
+            Ok(row.map(|found| ShareableReplayRow {
+                row: found.row,
                 setup_json: None,
+                viewer_is_owner: found.viewer_is_owner,
             }))
         }
         Err(err) => Err(err),
@@ -71,38 +117,38 @@ pub(super) async fn get(
     Path(share_id): Path<String>,
     Query(query): Query<IncludePayloadQuery>,
 ) -> Result<Response, AppError> {
-    let entry = fetch_shareable_by_share_id(&state, &share_id)
+    let entry = fetch_shareable(&state, &share_id, viewer.user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Shared replay not found".into()))?;
+    let is_owner = entry.viewer_is_owner;
     let replay = entry.row;
 
-    let key = format!("replays/{share_id}.json.gz");
-    let cdn_url = format!("{}/{}", shares_public_base_url(state.r2.as_deref()), key);
     let payload = if query.include_payload.unwrap_or(false) {
         if let Some(source) = replay.r2_key.as_deref() {
             let client = storage(&state)?;
-            let payload = if replay.auto_shared {
-                let recording = read_object(client, &client.config.replays_bucket, source).await?;
-                if !has_recording(&recording) {
-                    return Err(AppError::NotFound("Shared recording unavailable".into()));
+            let recording = match read_object(client, &client.config.replays_bucket, source).await {
+                Ok(data) if has_recording(&data) => data,
+                Ok(_) => return Err(AppError::NotFound("Shared recording unavailable".into())),
+                Err(AppError::NotFound(_)) if !replay.auto_shared => {
+                    if let Some(legacy_id) = replay.share_id.as_deref() {
+                        let legacy_key = format!("replays/{legacy_id}.json.gz");
+                        let mut snapshot =
+                            read_object(client, &client.config.shares_bucket, &legacy_key).await?;
+                        snapshot
+                            .get_mut("payload")
+                            .filter(|data| !data.is_null())
+                            .map(Value::take)
+                            .ok_or_else(|| {
+                                AppError::NotFound("Shared recording unavailable".into())
+                            })?
+                    } else {
+                        return Err(AppError::NotFound("Shared recording unavailable".into()));
+                    }
                 }
-
-                recording
-            } else {
-                // A missing snapshot must never fall back to a private recording.
-                let mut snapshot = read_object(client, &client.config.shares_bucket, &key).await?;
-                snapshot
-                    .get_mut("payload")
-                    .filter(|data| !data.is_null())
-                    .map(Value::take)
-                    .ok_or_else(|| AppError::NotFound("Shared recording unavailable".into()))?
+                Err(err) => return Err(err),
             };
-            Some(payload)
-        } else {
-            let setup = entry
-                .setup_json
-                .as_ref()
-                .ok_or_else(|| AppError::NotFound("Shared recording unavailable".into()))?;
+            Some(recording)
+        } else if let Some(setup) = entry.setup_json.as_ref() {
             let simulator = state.simulator.as_deref().ok_or_else(|| {
                 AppError::ServiceUnavailable("Simulator is not configured".into())
             })?;
@@ -121,6 +167,19 @@ pub(super) async fn get(
             let course_hint = replay.course_id.and_then(|v| u32::try_from(v).ok());
             let race_hint = replay.race_id.and_then(|v| u32::try_from(v).ok());
             Some(replay_setup::reconstruct_payload(simulator, setup, course_hint, race_hint).await?)
+        } else if let Some(legacy_id) = replay.share_id.as_deref() {
+            let client = storage(&state)?;
+            let legacy_key = format!("replays/{legacy_id}.json.gz");
+            let mut snapshot =
+                read_object(client, &client.config.shares_bucket, &legacy_key).await?;
+            let data = snapshot
+                .get_mut("payload")
+                .filter(|data| !data.is_null())
+                .map(Value::take)
+                .ok_or_else(|| AppError::NotFound("Shared recording unavailable".into()))?;
+            Some(data)
+        } else {
+            return Err(AppError::NotFound("Shared recording unavailable".into()));
         }
     } else {
         None
@@ -129,7 +188,7 @@ pub(super) async fn get(
     let response = PublicReplayShareResponse {
         share_id,
         replay_id: replay.replay_id,
-        account_id: (!replay.redact_trainer).then_some(replay.account_id),
+        account_id: (is_owner || !replay.redact_trainer).then_some(replay.account_id),
         race_kind: replay.race_kind,
         race_id: replay.race_id,
         cm_id: replay.cm_id,
@@ -137,7 +196,8 @@ pub(super) async fn get(
         redact_trainer: replay.redact_trainer,
         summary: replay.summary,
         recorded_at: replay.recorded_at,
-        cdn_url,
+        cdn_url: String::new(),
+        is_owner,
         payload,
     };
     Ok(([(CACHE_CONTROL, CACHE_POLICY)], Json(response)).into_response())
@@ -152,10 +212,9 @@ pub(super) async fn update(
     require_owner(&state, &auth_user, &account_id).await?;
     validate_visibility(&body.visibility)?;
 
-    // Serialize share and revoke requests across tabs so they act on the same R2 key.
     let mut tx = state.db.begin().await?;
     let mut entry = sqlx::query_as::<_, ShareableReplayRow>(
-        "SELECT * FROM race_replays WHERE account_id = $1 AND replay_id = $2 FOR UPDATE",
+        "SELECT *, FALSE AS viewer_is_owner FROM race_replays WHERE account_id = $1 AND replay_id = $2 FOR UPDATE",
     )
     .bind(&account_id)
     .bind(replay_id)
@@ -164,57 +223,46 @@ pub(super) async fn update(
     .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
 
     entry.row.redact_trainer = body.redact_trainer.unwrap_or(entry.row.redact_trainer);
-    let share_id = if body.visibility == "private" {
-        if let (Some(client), Some(old_id)) = (state.r2.as_deref(), entry.row.share_id.as_deref()) {
-            client
-                .delete_object(
-                    &client.config.shares_bucket,
-                    &format!("replays/{old_id}.json.gz"),
-                )
-                .await
-                .map_err(map_r2_err)?;
-        }
-        None
-    } else {
-        let id = entry.row.share_id.clone().unwrap_or_else(generate_share_id);
-        if entry.row.r2_key.is_some() {
-            let client = storage(&state)?;
-            publish(client, &entry.row, &id).await?;
-        } else if !entry
+    if body.visibility != "private" {
+        let has_r2 = entry.row.r2_key.is_some();
+        let has_setup = entry
             .setup_json
             .as_ref()
-            .is_some_and(replay_setup::has_playable_setup)
-        {
+            .is_some_and(replay_setup::has_playable_setup);
+        if !has_r2 && !has_setup {
             return Err(AppError::BadRequest("No playable recording found".into()));
         }
-        Some(id)
-    };
+    }
 
     sqlx::query(
-        "UPDATE race_replays SET sharing_decided = TRUE, auto_shared = FALSE, visibility = $3, redact_trainer = $4, share_id = $5, updated_at = NOW()
+        "UPDATE race_replays
+         SET sharing_decided = TRUE, auto_shared = FALSE, visibility = $3, redact_trainer = $4, share_id = NULL, updated_at = NOW()
          WHERE account_id = $1 AND replay_id = $2",
     )
     .bind(&account_id)
     .bind(replay_id)
     .bind(&body.visibility)
     .bind(entry.row.redact_trainer)
-    .bind(&share_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
-    let share_cdn_url = share_id.as_ref().map(|id| {
-        format!(
-            "{}/replays/{id}.json.gz",
-            shares_public_base_url(state.r2.as_deref())
-        )
-    });
+    if let (Some(client), Some(old_id)) = (state.r2.as_deref(), entry.row.share_id.as_deref()) {
+        let _ = client
+            .delete_object(
+                &client.config.shares_bucket,
+                &format!("replays/{old_id}.json.gz"),
+            )
+            .await;
+    }
+
+    let share_id = (body.visibility != "private").then(|| replay_id.to_string());
     Ok(Json(ReplayShareResponse {
         replay_id,
         visibility: body.visibility,
         redact_trainer: entry.row.redact_trainer,
         share_id,
-        share_cdn_url,
+        share_cdn_url: None,
     }))
 }
 
@@ -278,49 +326,4 @@ fn has_recording(payload: &Value) -> bool {
                         .is_some_and(|data| !data.trim().is_empty())
                 })
             })
-}
-
-async fn publish(
-    client: &R2Client,
-    replay: &RaceReplayRow,
-    share_id: &str,
-) -> Result<(), AppError> {
-    let r2_key = replay
-        .r2_key
-        .as_deref()
-        .ok_or_else(|| AppError::NotFound("Recording unavailable".into()))?;
-    let payload = read_object(client, &client.config.replays_bucket, r2_key).await?;
-    if !has_recording(&payload) {
-        return Err(AppError::BadRequest("No playable recording found".into()));
-    }
-
-    let mut snapshot = json!({
-        "v": 1,
-        "kind": "race_replay",
-        "share_id": share_id,
-        "replay_id": replay.replay_id,
-        "account_id": (!replay.redact_trainer).then_some(&replay.account_id),
-        "race_kind": replay.race_kind,
-        "race_id": replay.race_id,
-        "cm_id": replay.cm_id,
-        "redact_trainer": replay.redact_trainer,
-        "summary": replay.summary,
-        "recorded_at": replay.recorded_at,
-    });
-    snapshot["payload"] = payload;
-    let json_bytes = serde_json::to_vec(&snapshot)
-        .map_err(|e| AppError::DatabaseError(format!("Failed to serialize replay share: {e}")))?;
-    let compressed = r2::gzip_bytes(&json_bytes).map_err(map_r2_err)?;
-
-    client
-        .put_object(
-            &client.config.shares_bucket,
-            &format!("replays/{share_id}.json.gz"),
-            compressed,
-            "application/json",
-            Some("gzip"),
-            Some(CACHE_POLICY),
-        )
-        .await
-        .map_err(map_r2_err)
 }

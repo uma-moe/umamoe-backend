@@ -239,13 +239,12 @@ async fn replays(
 ) -> Result<Json<Vec<SharedReplay>>, AppError> {
     require_visible(&state.db, &account, "replays").await?;
     let mut rows = sqlx::query_as::<_, SharedReplay>(
-        "SELECT share_id, race_kind, race_id, cm_id, recorded_at, summary, owner_overview
+        "SELECT replay_id::text AS share_id, race_kind, race_id, cm_id, recorded_at, summary, owner_overview
          FROM race_replays
          WHERE account_id = $1 AND visibility = 'public' AND NOT redact_trainer
-           AND share_id IS NOT NULL AND share_id <> ''
            AND ($2::text IS NULL OR race_kind = $2)
            AND ($3::int IS NULL OR cm_id = $3)
-         ORDER BY recorded_at DESC, share_id LIMIT $4 OFFSET $5",
+         ORDER BY recorded_at DESC, replay_id LIMIT $4 OFFSET $5",
     )
     .bind(account)
     .bind(query.race_kind)

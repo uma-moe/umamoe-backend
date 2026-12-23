@@ -33,7 +33,6 @@ use chrono::Utc;
 pub(crate) use cm_win_rates::process_cm_uploads;
 use futures::stream::{self, StreamExt};
 pub(super) use loh::account_results as loh_account_results;
-use rand::{distributions::Alphanumeric, Rng};
 pub(crate) use replay_overview::run as process_replay_overviews;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -186,62 +185,65 @@ const RUN_SHARE_CACHE_POLICY: &str = "private, no-store";
 async fn read_shared_run_log(
     r2: &R2Client,
     run: &TrainingRunRow,
+    is_owner: bool,
 ) -> Result<Option<serde_json::Value>, AppError> {
-    let Some(share_id) = &run.share_id else {
-        return Ok(None);
-    };
-    if run.share_scope != "full_replay" || !run.has_turn_log || run.run_mode != "manual" {
-        return Ok(None);
-    }
-    if !matches!(run.visibility.as_str(), "public" | "unlisted") {
-        return Ok(None);
-    }
-    if run.auto_shared {
+    if !is_owner {
+        if run.share_scope != "full_replay" || !run.has_turn_log || run.run_mode != "manual" {
+            return Ok(None);
+        }
+        if !matches!(run.visibility.as_str(), "public" | "unlisted") {
+            return Ok(None);
+        }
         if run.status != "completed" {
             return Ok(None);
         }
-        return fetch_run_turn_log_from_r2(r2, run).await;
     }
 
-    let key = format!("runs/{share_id}.json.gz");
-    let Some(gz) = r2
-        .get_object(&r2.config.shares_bucket, &key)
-        .await
-        .map_err(map_r2_err)?
-    else {
-        return Ok(None);
-    };
-    let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-    let mut snapshot = serde_json::from_slice::<serde_json::Value>(&raw)
-        .map_err(|_| AppError::BadRequest("Unreadable run share".into()))?;
-    Ok(snapshot.get_mut("turn_log").map(serde_json::Value::take))
-}
+    if let Some(log) = fetch_run_turn_log_from_r2(r2, run).await? {
+        return Ok(Some(log));
+    }
 
-async fn get_public_run_share(
-    _: RecordsViewer,
-    State(state): State<AppState>,
-    Path(share_id): Path<String>,
-    Query(query): Query<IncludeLogQuery>,
-) -> Result<Response, AppError> {
-    let mut run =
-        training_logs::detail(&state.db, training_logs::Detail::Shared(&share_id)).await?;
-
-    let shares_base = shares_public_base_url(state.r2.as_deref());
-    let cdn_url = format!("{shares_base}/runs/{share_id}.json.gz");
-
-    let has_turn_log = run.share_scope == "full_replay"
-        && run.has_turn_log
-        && run.turn_count > 0
-        && run.run_mode == "manual";
-    let mut turn_log = None;
-    if query.include_log.unwrap_or(false) && has_turn_log {
-        if let Some(r2) = state.r2.as_deref() {
-            turn_log = read_shared_run_log(r2, &run).await?;
+    if let Some(share_id) = run.share_id.as_deref().filter(|_| !run.auto_shared) {
+        let key = format!("runs/{share_id}.json.gz");
+        if let Some(gz) = r2
+            .get_object(&r2.config.shares_bucket, &key)
+            .await
+            .map_err(map_r2_err)?
+        {
+            let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+            let mut snapshot = serde_json::from_slice::<serde_json::Value>(&raw)
+                .map_err(|_| AppError::BadRequest("Unreadable run share".into()))?;
+            return Ok(snapshot.get_mut("turn_log").map(serde_json::Value::take));
         }
     }
 
-    // Older snapshots can still contain identity fields even when the owner chose redaction.
-    if run.redact_trainer {
+    Ok(None)
+}
+
+async fn get_public_run_share(
+    RecordsViewer(viewer): RecordsViewer,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<IncludeLogQuery>,
+) -> Result<Response, AppError> {
+    let (mut run, is_owner) = training_logs::shared_detail(&state.db, &id, viewer.user_id).await?;
+
+    let has_turn_log = if is_owner {
+        run.has_turn_log && run.turn_count > 0
+    } else {
+        run.share_scope == "full_replay"
+            && run.has_turn_log
+            && run.turn_count > 0
+            && run.run_mode == "manual"
+    };
+    let mut turn_log = None;
+    if query.include_log.unwrap_or(false) && has_turn_log {
+        if let Some(r2) = state.r2.as_deref() {
+            turn_log = read_shared_run_log(r2, &run, is_owner).await?;
+        }
+    }
+
+    if !is_owner && run.redact_trainer {
         for payload in [
             &mut run.summary_metrics,
             &mut run.final_stats,
@@ -258,9 +260,9 @@ async fn get_public_run_share(
     }
 
     let response = PublicRunShareResponse {
-        share_id,
+        share_id: run.run_id.to_string(),
         run_id: run.run_id,
-        account_id: (!run.redact_trainer).then_some(run.account_id),
+        account_id: (is_owner || !run.redact_trainer).then_some(run.account_id),
         trained_chara_id: run.trained_chara_id,
         card_id: run.card_id,
         scenario_id: run.scenario_id,
@@ -284,7 +286,8 @@ async fn get_public_run_share(
         sparks: run.sparks,
         summary_metrics: run.summary_metrics,
         completed_at: run.completed_at,
-        cdn_url,
+        cdn_url: String::new(),
+        is_owner,
         turn_log,
     };
     Ok((
@@ -1419,7 +1422,11 @@ async fn list_runs(
 
     Ok(Json(
         rows.into_iter()
-            .map(training_logs::WithBuild::into_run)
+            .map(|row| {
+                let mut run = row.into_run();
+                run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
+                run
+            })
             .collect(),
     ))
 }
@@ -1432,7 +1439,7 @@ async fn get_run_detail(
 ) -> Result<Json<TrainingRunDetailResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    let run = training_logs::detail(
+    let mut run = training_logs::detail(
         &state.db,
         training_logs::Detail::Owned {
             account_id: &account_id,
@@ -1451,21 +1458,12 @@ async fn get_run_detail(
         None
     };
 
-    let share_cdn_url = run
-        .share_id
-        .as_deref()
-        .filter(|_| run.visibility != "private")
-        .map(|sid| {
-            format!(
-                "{}/runs/{sid}.json.gz",
-                shares_public_base_url(state.r2.as_deref())
-            )
-        });
+    run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
 
     Ok(Json(TrainingRunDetailResponse {
         run,
         turn_log,
-        share_cdn_url,
+        share_cdn_url: None,
     }))
 }
 
@@ -1476,7 +1474,7 @@ async fn update_run_share(
     Json(body): Json<UpdateRunShareRequest>,
 ) -> Result<Json<RunShareResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let mut run = fetch_owned_run(&state.db, &account_id, run_id).await?;
+    let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
 
     let desired_scope = body
         .share_scope
@@ -1485,104 +1483,44 @@ async fn update_run_share(
     let redact_trainer = body.redact_trainer.unwrap_or(run.redact_trainer);
     validate_run_share_request(&run.run_mode, &body.visibility, desired_scope)?;
 
-    let r2 = state
-        .r2
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
-
-    if body.visibility == "private" {
-        if let Some(old_share_id) = &run.share_id {
-            let old_key = format!("runs/{old_share_id}.json.gz");
-            r2.delete_object(&r2.config.shares_bucket, &old_key)
-                .await
-                .map_err(map_r2_err)?;
-        }
-
-        sqlx::query(
-            r#"
-            UPDATE training_runs
-            SET sharing_decided = TRUE, auto_shared = FALSE, visibility = 'private',
-                share_scope = $3,
-                redact_trainer = $4,
-                share_id = NULL,
-                updated_at = NOW()
-            WHERE account_id = $1 AND run_id = $2
-            "#,
-        )
-        .bind(&account_id)
-        .bind(run_id)
-        .bind(desired_scope)
-        .bind(redact_trainer)
-        .execute(&state.db)
-        .await?;
-
-        return Ok(Json(RunShareResponse {
-            run_id,
-            visibility: "private".to_string(),
-            share_scope: desired_scope.to_string(),
-            redact_trainer,
-            share_id: None,
-            share_cdn_url: None,
-        }));
-    }
-
-    let share_id = run.share_id.clone().unwrap_or_else(generate_share_id);
-    let turn_log = if desired_scope == "full_replay" && run.has_turn_log {
-        fetch_run_turn_log_from_r2(r2, &run).await?
-    } else {
-        None
-    };
-
-    run.visibility = body.visibility.clone();
-    run.share_scope = desired_scope.to_string();
-    run.redact_trainer = redact_trainer;
-    run.share_id = Some(share_id.clone());
-
-    let snapshot = build_run_share_snapshot(&run, turn_log.as_ref());
-    let json_bytes = serde_json::to_vec(&snapshot)
-        .map_err(|e| AppError::DatabaseError(format!("Failed to serialize share snapshot: {e}")))?;
-    let gz_bytes = r2::gzip_bytes(&json_bytes).map_err(map_r2_err)?;
-    let share_key = format!("runs/{share_id}.json.gz");
-
-    r2.put_object(
-        &r2.config.shares_bucket,
-        &share_key,
-        gz_bytes,
-        "application/json",
-        Some("gzip"),
-        Some(RUN_SHARE_CACHE_POLICY),
-    )
-    .await
-    .map_err(map_r2_err)?;
-
     sqlx::query(
         r#"
         UPDATE training_runs
-        SET sharing_decided = TRUE, auto_shared = FALSE, visibility = $3,
+        SET sharing_decided = TRUE,
+            auto_shared = FALSE,
+            visibility = $3,
             share_scope = $4,
             redact_trainer = $5,
-            share_id = $6,
+            share_id = NULL,
             updated_at = NOW()
         WHERE account_id = $1 AND run_id = $2
         "#,
     )
     .bind(&account_id)
     .bind(run_id)
-    .bind(&run.visibility)
-    .bind(&run.share_scope)
+    .bind(&body.visibility)
+    .bind(desired_scope)
     .bind(redact_trainer)
-    .bind(&share_id)
     .execute(&state.db)
     .await?;
 
-    let cdn_url = format!("{}/runs/{share_id}.json.gz", r2.config.shares_public_url);
+    if let (Some(r2), Some(old_share_id)) = (state.r2.as_deref(), run.share_id.as_deref()) {
+        let _ = r2
+            .delete_object(
+                &r2.config.shares_bucket,
+                &format!("runs/{old_share_id}.json.gz"),
+            )
+            .await;
+    }
+
+    let share_id = (body.visibility != "private").then(|| run_id.to_string());
     Ok(Json(RunShareResponse {
         run_id,
-        visibility: run.visibility,
-        share_scope: run.share_scope,
+        visibility: body.visibility,
+        share_scope: desired_scope.to_string(),
         redact_trainer,
-        share_id: Some(share_id),
-        share_cdn_url: Some(cdn_url),
+        share_id,
+        share_cdn_url: None,
     }))
 }
 
@@ -1701,6 +1639,15 @@ async fn list_replays(
         Err(err) => return Err(err.into()),
     };
 
+    let rows = rows
+        .into_iter()
+        .map(|mut replay| {
+            replay.share_id =
+                (replay.visibility != "private").then(|| replay.replay_id.to_string());
+            replay
+        })
+        .collect();
+
     Ok(Json(rows))
 }
 
@@ -1711,7 +1658,7 @@ async fn get_replay_detail(
     auth_user: AuthenticatedUser,
 ) -> Result<Json<RaceReplayDetailResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let (replay, setup_json) =
+    let (mut replay, setup_json) =
         fetch_owned_replay_with_setup(&state.db, &account_id, replay_id).await?;
 
     let payload = if query.include_payload.unwrap_or(false) {
@@ -1757,21 +1704,12 @@ async fn get_replay_detail(
         None
     };
 
-    let share_cdn_url = replay
-        .share_id
-        .as_deref()
-        .filter(|_| replay.visibility != "private")
-        .map(|sid| {
-            format!(
-                "{}/replays/{sid}.json.gz",
-                shares_public_base_url(state.r2.as_deref())
-            )
-        });
+    replay.share_id = (replay.visibility != "private").then(|| replay.replay_id.to_string());
 
     Ok(Json(RaceReplayDetailResponse {
         replay,
         payload,
-        share_cdn_url,
+        share_cdn_url: None,
     }))
 }
 
@@ -2654,6 +2592,7 @@ pub fn validate_run_share_request(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn build_run_share_snapshot(
     run: &TrainingRunRow,
     turn_log: Option<&serde_json::Value>,
@@ -2700,14 +2639,6 @@ pub fn build_run_share_snapshot(
     obj
 }
 
-fn generate_share_id() -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(16)
-        .map(char::from)
-        .collect()
-}
-
 fn attestation_pepper() -> Result<String, AppError> {
     static WARNED_DEV_PEPPER: OnceLock<()> = OnceLock::new();
 
@@ -2739,11 +2670,6 @@ pub fn compute_account_hash(pepper: &str, account_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{pepper}:{account_id}").as_bytes());
     hex::encode(hasher.finalize())
-}
-
-fn shares_public_base_url(r2: Option<&R2Client>) -> &str {
-    r2.map(|c| c.config.shares_public_url.as_str())
-        .unwrap_or("https://share.uma.moe")
 }
 
 fn map_r2_err(err: R2Error) -> AppError {
