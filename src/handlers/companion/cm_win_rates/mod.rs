@@ -8,6 +8,7 @@ mod stored;
 #[cfg(test)]
 use capture::Upload;
 pub(crate) use stored::run as process_cm_uploads;
+pub(in crate::handlers::companion) use stored::{resolve_course_id, resolve_owner_gates_from_db};
 #[cfg(test)]
 mod tests;
 

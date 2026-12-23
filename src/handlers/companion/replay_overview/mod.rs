@@ -64,15 +64,45 @@ pub(super) async fn process_batch(db: &PgPool, storage: &R2Client) -> Result<usi
         };
 
         // Empty metadata marks a permanently unreadable recording as processed.
-        let overview = tokio::task::spawn_blocking(move || {
-            read_recording(&bytes, MAX_RECORDING_BYTES)
-                .map(|payload| extract::overview(&payload, &replay.account_id))
-                .unwrap_or_else(|| json!({}))
-        })
-        .await;
-        let Ok(overview) = overview else {
+        let decoded = tokio::task::spawn_blocking(move || read_recording(&bytes, MAX_RECORDING_BYTES)).await;
+        let Ok(decoded) = decoded else {
             deferred += 1;
             continue;
+        };
+        let overview = match decoded {
+            Some(payload) => {
+                let initial = extract::overview(&payload, &replay.account_id);
+                let resolved_course_id = if initial.get("course_id").is_none() {
+                    match initial.get("race_instance_id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) {
+                        Some(id) => super::cm_win_rates::resolve_course_id(id).await,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let extra_own_gates = if initial.get("won").is_none() {
+                    super::cm_win_rates::resolve_owner_gates_from_db(
+                        db,
+                        &replay.account_id,
+                        &payload,
+                        &Value::Null,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                if resolved_course_id.is_some() || extra_own_gates.is_some() {
+                    extract::overview_with_hints(
+                        &payload,
+                        &replay.account_id,
+                        extra_own_gates.as_deref(),
+                        resolved_course_id,
+                    )
+                } else {
+                    initial
+                }
+            }
+            None => json!({}),
         };
 
         sqlx::query(

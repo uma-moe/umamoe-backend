@@ -1,7 +1,535 @@
 use super::{calculate, capture::Upload, AppError, AppState, RUNNERS};
 use serde_json::{json, Value};
-use std::time::Duration;
+use sqlx::PgPool;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{OnceLock, RwLock},
+    time::Duration,
+};
 use uuid::Uuid;
+
+static COURSE_ID_CACHE: OnceLock<RwLock<HashMap<u32, u32>>> = OnceLock::new();
+static RESOURCES_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[derive(Default)]
+struct UploadHints {
+    cm_id: Option<i32>,
+    round_no: Option<i16>,
+    race_num: Option<i16>,
+    course_id: Option<u32>,
+    own_gates: Option<Vec<u8>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MatchedRecordedRace {
+    cm_id: i32,
+    round_no: i16,
+    race_num: i16,
+    race: Value,
+}
+
+fn resources_urls() -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Ok(url) = std::env::var("RESOURCES_INTERNAL_URL") {
+        let trimmed = url.trim().trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() {
+            urls.push(trimmed);
+        }
+    }
+    let is_beta = std::env::var("APP_ENV")
+        .map(|v| v.eq_ignore_ascii_case("beta"))
+        .unwrap_or(false);
+    let defaults = if is_beta {
+        [
+            "http://umamoe-resources-beta:3204",
+            "http://umamoe-resources:3204",
+        ]
+    } else {
+        [
+            "http://umamoe-resources:3204",
+            "http://umamoe-resources-beta:3204",
+        ]
+    };
+    for url in defaults {
+        if !urls.iter().any(|existing| existing == url) {
+            urls.push(url.to_owned());
+        }
+    }
+    urls
+}
+
+pub(in crate::handlers::companion) async fn resolve_course_id(
+    race_instance_id: u32,
+) -> Option<u32> {
+    if race_instance_id == 0 {
+        return None;
+    }
+    let cache = COURSE_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(&course_id) = guard.get(&race_instance_id) {
+            return Some(course_id);
+        }
+    }
+
+    let client = RESOURCES_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+
+    let sql = format!(
+        "SELECT ri.id, r.course_set FROM race_instance ri JOIN race r ON r.id = ri.race_id WHERE ri.id = {race_instance_id}"
+    );
+    for base in resources_urls() {
+        let Ok(mut url) = reqwest::Url::parse(&format!("{base}/resources/current/sql")) else {
+            continue;
+        };
+        url.query_pairs_mut().append_pair("sql", &sql);
+        let Ok(response) = client.get(url).send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(body) = response.json::<Value>().await else {
+            continue;
+        };
+        let Some(rows) = body.get("rows").and_then(Value::as_array) else {
+            continue;
+        };
+        for row in rows {
+            let Some(cells) = row.as_array() else {
+                continue;
+            };
+            let id = cells.first().and_then(number).and_then(|v| u32::try_from(v).ok());
+            let course = cells.get(1).and_then(number).and_then(|v| u32::try_from(v).ok());
+            if let (Some(id), Some(course)) = (id, course) {
+                if id == race_instance_id && course > 0 {
+                    if let Ok(mut guard) = cache.write() {
+                        if guard.len() < 4096 {
+                            guard.insert(id, course);
+                        }
+                    }
+                    return Some(course);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn normalized_runner(wrapper: &Value) -> Option<Value> {
+    let runner = first(wrapper, &["_responseHorseData", "responseHorseData"]).unwrap_or(wrapper);
+    let mut entrant: serde_json::Map<_, _> = runner
+        .as_object()?
+        .iter()
+        .map(|(key, value)| {
+            let stripped = key
+                .strip_prefix('<')
+                .and_then(|rest| rest.strip_suffix(">k__BackingField"))
+                .unwrap_or(key);
+            (snake_case(stripped), value.clone())
+        })
+        .collect();
+    if !entrant.contains_key("pow") {
+        if let Some(v) = entrant
+            .get("power")
+            .or_else(|| entrant.get("power_value"))
+            .cloned()
+        {
+            entrant.insert("pow".to_owned(), v);
+        }
+    }
+    if !entrant.contains_key("wiz") {
+        if let Some(v) = entrant
+            .get("wit")
+            .or_else(|| entrant.get("wisdom"))
+            .or_else(|| entrant.get("intelligence"))
+            .or_else(|| entrant.get("wiz_value"))
+            .cloned()
+        {
+            entrant.insert("wiz".to_owned(), v);
+        }
+    }
+    if !entrant.contains_key("speed") {
+        if let Some(v) = entrant.get("speed_value").cloned() {
+            entrant.insert("speed".to_owned(), v);
+        }
+    }
+    if !entrant.contains_key("stamina") {
+        if let Some(v) = entrant.get("stamina_value").cloned() {
+            entrant.insert("stamina".to_owned(), v);
+        }
+    }
+    if !entrant.contains_key("guts") {
+        if let Some(v) = entrant.get("guts_value").cloned() {
+            entrant.insert("guts".to_owned(), v);
+        }
+    }
+    if !entrant.contains_key("skill_array") {
+        if let Some(v) = entrant
+            .get("skill_data_array")
+            .or_else(|| entrant.get("skills"))
+            .cloned()
+        {
+            entrant.insert("skill_array".to_owned(), v);
+        }
+    }
+    Some(Value::Object(entrant))
+}
+
+fn payload_sources<'a>(payload: &'a Value, extra: &'a Value) -> [&'a Value; 6] {
+    let race = first(payload, &["data", "race"]).unwrap_or(payload);
+    let start_info = first(race, &["race_start_info", "raceStartInfo"]).unwrap_or(&Value::Null);
+    let room = first(race, &["room_info", "roomInfo"]).unwrap_or(&Value::Null);
+    [race, start_info, &payload["replay"], room, payload, extra]
+}
+
+fn find_in<'a>(sources: &[&'a Value], names: &[&str]) -> Option<&'a Value> {
+    sources.iter().find_map(|obj| first(obj, names))
+}
+
+fn extract_raw_runners<'a>(sources: &[&'a Value]) -> Option<&'a [Value]> {
+    find_in(
+        sources,
+        &[
+            "race_horse_data_array",
+            "raceHorseDataArray",
+            "race_horse_data",
+            "raceHorse",
+            "<RaceHorse>k__BackingField",
+            "runners",
+        ],
+    )?
+    .as_array()
+    .map(Vec::as_slice)
+}
+
+fn extract_player_member_gates(sources: &[&Value], runner_count: usize) -> Vec<u8> {
+    let mut gates = Vec::new();
+    let Some(members) = find_in(
+        sources,
+        &[
+            "player_team_member_array",
+            "playerTeamMemberArray",
+            "PlayerTeamMemberArray",
+            "<PlayerTeamMemberArray>k__BackingField",
+        ],
+    )
+    .and_then(Value::as_array) else {
+        return gates;
+    };
+    for member in members {
+        let gate = match first(member, &["horseIndex", "horse_index"]) {
+            Some(idx) => number(idx)
+                .filter(|&n| (n as usize) < runner_count)
+                .and_then(|n| u8::try_from(n + 1).ok()),
+            None => first(member, &["frame_order", "frameOrder"])
+                .and_then(number)
+                .filter(|&n| n >= 1 && (n as usize) <= runner_count)
+                .and_then(|n| u8::try_from(n).ok()),
+        };
+        if let Some(gate) = gate {
+            if !gates.contains(&gate) {
+                gates.push(gate);
+            }
+        }
+    }
+    gates
+}
+
+fn has_distinct_teams(entrants: &[Value]) -> bool {
+    let mut teams = HashSet::new();
+    for entrant in entrants {
+        let Some(team) = first(entrant, &["team_id", "teamId"]).and_then(number) else {
+            return false;
+        };
+        teams.insert(team);
+    }
+    teams.len() >= 2
+}
+
+fn unique_team_gates(entrants: &[Value], matched_indices: &HashSet<usize>) -> Option<Vec<u8>> {
+    if matched_indices.is_empty() {
+        return None;
+    }
+    let mut matched_teams = HashSet::new();
+    let mut team_gates: HashMap<u64, Vec<u8>> = HashMap::new();
+    for (idx, entrant) in entrants.iter().enumerate() {
+        let gate = number(&entrant["frame_order"])
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or((idx + 1) as u8);
+        if let Some(team) = number(first(entrant, &["team_id", "teamId"])?) {
+            team_gates.entry(team).or_default().push(gate);
+            if matched_indices.contains(&idx) {
+                matched_teams.insert(team);
+            }
+        } else {
+            return None;
+        }
+    }
+    if team_gates.len() < 2 || matched_teams.len() != 1 {
+        return None;
+    }
+    let team = *matched_teams.iter().next()?;
+    let mut gates = team_gates.remove(&team)?;
+    gates.sort_unstable();
+    gates.dedup();
+    (!gates.is_empty()).then_some(gates)
+}
+
+fn raw_matched_gates(entrants: &[Value], matched: &HashSet<usize>) -> Option<Vec<u8>> {
+    if matched.is_empty() || (entrants.len() > 1 && matched.len() == entrants.len()) {
+        return None;
+    }
+    let mut gates: Vec<u8> = matched
+        .iter()
+        .map(|&idx| {
+            number(&entrants[idx]["frame_order"])
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or((idx + 1) as u8)
+        })
+        .collect();
+    gates.sort_unstable();
+    gates.dedup();
+    (!gates.is_empty()).then_some(gates)
+}
+
+fn resolve_matched_gates(entrants: &[Value], matched: &HashSet<usize>) -> Option<Vec<u8>> {
+    if has_distinct_teams(entrants) {
+        unique_team_gates(entrants, matched)
+    } else {
+        raw_matched_gates(entrants, matched)
+    }
+}
+
+fn gates_from_recorded_race(
+    entrants: &[Value],
+    recorded_race: &Value,
+    account_id: &str,
+) -> Option<Vec<u8>> {
+    let runners = recorded_race.get("runners").and_then(Value::as_array)?;
+    let mut own_team_ids = HashSet::new();
+    let mut own_cards = Vec::new();
+    for runner in runners {
+        if roster_member(runner, account_id) {
+            if let Some(team) = runner.get("team_id").and_then(number) {
+                own_team_ids.insert(team);
+            }
+            if let Some(card) = runner.get("card_id").and_then(number) {
+                if card > 0 {
+                    own_cards.push(card);
+                }
+            }
+        }
+    }
+    own_cards.sort_unstable();
+    if own_team_ids.len() == 1 {
+        let target_team = *own_team_ids.iter().next()?;
+        let mut by_team = Vec::new();
+        let mut team_cards = Vec::new();
+        for (idx, entrant) in entrants.iter().enumerate() {
+            if entrant.get("team_id").and_then(number) == Some(target_team) {
+                let gate = number(&entrant["frame_order"])
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or((idx + 1) as u8);
+                by_team.push(gate);
+                if let Some(card) = entrant.get("card_id").and_then(number) {
+                    team_cards.push(card);
+                }
+            }
+        }
+        team_cards.sort_unstable();
+        if by_team.len() == 3 && (own_cards.is_empty() || team_cards == own_cards) {
+            by_team.sort_unstable();
+            return Some(by_team);
+        }
+    }
+    if own_cards.len() == 3 {
+        let mut groups: HashMap<u64, (Vec<u8>, Vec<u64>)> = HashMap::new();
+        for (idx, entrant) in entrants.iter().enumerate() {
+            let team = entrant.get("team_id").and_then(number)?;
+            let gate = number(&entrant["frame_order"])
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or((idx + 1) as u8);
+            let card = entrant.get("card_id").and_then(number).unwrap_or(0);
+            let entry = groups.entry(team).or_default();
+            entry.0.push(gate);
+            entry.1.push(card);
+        }
+        let mut matching = Vec::new();
+        for (_, (mut gates, mut cards)) in groups {
+            cards.sort_unstable();
+            if gates.len() == 3 && cards == own_cards {
+                gates.sort_unstable();
+                matching.push(gates);
+            }
+        }
+        if matching.len() == 1 {
+            return matching.into_iter().next();
+        }
+    }
+    None
+}
+
+pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db(
+    db: &PgPool,
+    account_id: &str,
+    payload: &Value,
+    extra: &Value,
+) -> Option<Vec<u8>> {
+    let sources = payload_sources(payload, extra);
+    let raw_runners = extract_raw_runners(&sources)?;
+    let entrants: Vec<Value> = raw_runners.iter().filter_map(normalized_runner).collect();
+    if entrants.len() != raw_runners.len() || entrants.is_empty() {
+        return None;
+    }
+
+    let trained_ids: Vec<i64> = entrants
+        .iter()
+        .filter_map(|e| e.get("trained_chara_id").and_then(number))
+        .filter_map(|id| i64::try_from(id).ok().filter(|&v| v > 0))
+        .collect();
+    if !trained_ids.is_empty() {
+        let mut owned_ids: HashSet<i64> = HashSet::new();
+        for sql in [
+            "SELECT trained_chara_id FROM veteran_characters
+             WHERE account_id = $1 AND trained_chara_id = ANY($2)",
+            "SELECT trained_chara_id FROM training_runs
+             WHERE account_id = $1 AND trained_chara_id = ANY($2)",
+            "SELECT trained_chara_id FROM trainer_cm_chara_stats
+             WHERE account_id = $1 AND trained_chara_id = ANY($2)",
+            "SELECT trained_chara_id FROM trainer_loh_chara_stats
+             WHERE account_id = $1 AND trained_chara_id = ANY($2)",
+        ] {
+            if let Ok(rows) = sqlx::query_scalar::<_, i64>(sql)
+                .bind(account_id)
+                .bind(&trained_ids)
+                .fetch_all(db)
+                .await
+            {
+                owned_ids.extend(rows);
+            }
+        }
+        if !owned_ids.is_empty() {
+            let matched: HashSet<usize> = entrants
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| {
+                    let id = e
+                        .get("trained_chara_id")
+                        .and_then(number)
+                        .and_then(|v| i64::try_from(v).ok())?;
+                    owned_ids.contains(&id).then_some(idx)
+                })
+                .collect();
+            if let Some(gates) = resolve_matched_gates(&entrants, &matched) {
+                return Some(gates);
+            }
+        }
+    }
+
+    let trainer_name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM trainer WHERE account_id = $1 AND name IS NOT NULL AND btrim(name) <> ''",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    if let Some(name) = trainer_name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+        let mut matched: HashSet<usize> = entrants
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                e.get("trainer_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|&n| n == name)
+                    .map(|_| idx)
+            })
+            .collect();
+        if matched.is_empty() {
+            if let Some(users) = find_in(&sources, &["room_user_array", "roomUserArray"])
+                .and_then(Value::as_array)
+            {
+                let matching_teams: HashSet<u64> = users
+                    .iter()
+                    .filter(|u| {
+                        first(u, &["name", "trainer_name", "trainerName"])
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            == Some(name.as_str())
+                    })
+                    .filter_map(|u| first(u, &["team_id", "teamId"]).and_then(number))
+                    .collect();
+                if matching_teams.len() == 1 {
+                    let target_team = *matching_teams.iter().next()?;
+                    for (idx, e) in entrants.iter().enumerate() {
+                        if e.get("team_id").and_then(number) == Some(target_team) {
+                            matched.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(gates) = resolve_matched_gates(&entrants, &matched) {
+            return Some(gates);
+        }
+    }
+
+    None
+}
+
+async fn match_recorded_cm_race(
+    db: &PgPool,
+    account_id: &str,
+    cm_id: i32,
+    room_id: Option<i64>,
+    random_seed: Option<i32>,
+    race_instance_id: Option<i32>,
+) -> Option<MatchedRecordedRace> {
+    if room_id.is_none() && random_seed.is_none() {
+        return None;
+    }
+    let rows = sqlx::query_as::<_, MatchedRecordedRace>(
+        "SELECT r.cm_id, r.round_no, (f.race->>'race_num')::smallint AS race_num, f.race
+         FROM trainer_cm_results r
+         CROSS JOIN LATERAL jsonb_array_elements(
+             CASE WHEN jsonb_typeof(r.team_json->'races') = 'array' THEN r.team_json->'races' ELSE '[]'::jsonb END
+         ) AS f(race)
+         WHERE r.account_id = $1
+           AND ($2 = 0 OR r.cm_id = $2)
+           AND f.race->>'race_num' ~ '^[1-9][0-9]?$'
+           AND (
+               ($3::bigint IS NOT NULL AND f.race->>'room_id' = $3::text)
+               OR (
+                   $3::bigint IS NULL
+                   AND $4::int IS NOT NULL
+                   AND f.race->>'random_seed' = $4::text
+                   AND ($5::int IS NULL OR f.race->>'race_instance_id' = $5::text)
+               )
+           )
+         LIMIT 2",
+    )
+    .bind(account_id)
+    .bind(cm_id)
+    .bind(room_id)
+    .bind(random_seed)
+    .bind(race_instance_id)
+    .fetch_all(db)
+    .await
+    .ok()?;
+    (rows.len() == 1).then(|| rows.into_iter().next().unwrap())
+}
 
 #[derive(sqlx::FromRow)]
 pub(super) struct Lobby {
@@ -178,48 +706,163 @@ impl Lobby {
     }
 
     pub(super) async fn load(&self, state: &AppState) -> Result<Upload, AppError> {
-        let Some(key) = &self.r2_key else {
-            return self.upload(&self.source).ok_or_else(incompatible);
+        let payload = if let Some(key) = &self.r2_key {
+            let bucket = state.r2.as_ref().ok_or_else(super::unavailable)?;
+            let compressed = bucket
+                .get_object(&bucket.config.replays_bucket, key)
+                .await
+                .map_err(|_| super::unavailable())?
+                .ok_or_else(|| AppError::NotFound("Race replay not found.".into()))?;
+            let bytes = super::scenario::expand(&compressed).ok_or_else(incompatible)?;
+            let payload: Value = serde_json::from_slice(&bytes).map_err(|_| incompatible())?;
+            for source in [
+                &payload,
+                &payload["race"],
+                &payload["data"],
+                &payload["replay"],
+                &self.source,
+            ] {
+                self.check_slot(source)?;
+            }
+            payload
+        } else {
+            self.source.clone()
         };
-        let bucket = state.r2.as_ref().ok_or_else(super::unavailable)?;
-        let compressed = bucket
-            .get_object(&bucket.config.replays_bucket, key)
-            .await
-            .map_err(|_| super::unavailable())?
-            .ok_or_else(|| AppError::NotFound("Race replay not found.".into()))?;
-        let bytes = super::scenario::expand(&compressed).ok_or_else(incompatible)?;
-        let payload: Value = serde_json::from_slice(&bytes).map_err(|_| incompatible())?;
-        for source in [
-            &payload,
-            &payload["race"],
-            &payload["data"],
-            &payload["replay"],
-            &self.source,
-        ] {
-            self.check_slot(source)?;
-        }
-        self.upload(&payload).ok_or_else(incompatible)
+        let hints = self.resolve_hints(&state.db, &payload).await;
+        self.upload_with_hints(&payload, &hints)
+            .ok_or_else(incompatible)
     }
 
-    fn upload(&self, payload: &Value) -> Option<Upload> {
-        let race = first(payload, &["data", "race"]).unwrap_or(payload);
-        let room = first(race, &["room_info", "roomInfo"]).unwrap_or(&Value::Null);
-        let lookup = |names: &[&str]| {
-            [race, &payload["replay"], room, payload, &self.source]
-                .into_iter()
-                .find_map(|obj| first(obj, names))
-        };
-        let source = lookup(&[
-            "race_horse_data_array",
-            "raceHorseDataArray",
-            "raceHorse",
-            "<RaceHorse>k__BackingField",
-            "runners",
-        ])?
-        .as_array()?;
+    async fn resolve_hints(&self, db: &PgPool, payload: &Value) -> UploadHints {
+        let mut hints = UploadHints::default();
+        let sources = payload_sources(payload, &self.source);
+
+        let has_course = find_in(
+            &sources,
+            &["course_id", "courseId", "<CourseId>k__BackingField"],
+        )
+        .and_then(number)
+        .is_some_and(|id| id > 0)
+            || find_in(
+                &sources,
+                &[
+                    "race_course_set",
+                    "raceCourseSet",
+                    "RaceCourseSet",
+                    "<RaceCourseSet>k__BackingField",
+                ],
+            )
+            .and_then(|set| first(set, &["id", "Id", "<Id>k__BackingField"]))
+            .and_then(number)
+            .is_some_and(|id| id > 0);
+        let race_instance = find_in(
+            &sources,
+            &[
+                "race_instance_id",
+                "raceInstanceId",
+                "RaceInstanceId",
+                "<RaceInstanceId>k__BackingField",
+            ],
+        )
+        .and_then(number)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+        if !has_course {
+            if let Some(instance_id) = race_instance {
+                hints.course_id = resolve_course_id(instance_id).await;
+            }
+        }
+
+        let room_id = find_in(&sources, &["room_id", "roomId"])
+            .and_then(number)
+            .and_then(|v| i64::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let seed = find_in(
+            &sources,
+            &["random_seed", "randomSeed", "<RandomSeed>k__BackingField"],
+        )
+        .and_then(recorded_seed);
+
+        let mut matched_race: Option<Value> = None;
+        if self.cm_id == 0 || self.round_no == 0 || self.race_num == 0 {
+            if let Some(found) = match_recorded_cm_race(
+                db,
+                &self.account_id,
+                self.cm_id,
+                room_id,
+                seed,
+                race_instance.and_then(|v| i32::try_from(v).ok()),
+            )
+            .await
+            {
+                hints.cm_id = Some(found.cm_id);
+                hints.round_no = Some(found.round_no);
+                hints.race_num = Some(found.race_num);
+                matched_race = Some(found.race);
+            }
+        }
+
+        if let Some(raw_runners) = extract_raw_runners(&sources) {
+            let entrants: Vec<Value> = raw_runners.iter().filter_map(normalized_runner).collect();
+            if entrants.len() == RUNNERS {
+                let has_direct_owner = entrants
+                    .iter()
+                    .any(|e| roster_member(e, &self.account_id))
+                    || find_in(&sources, &["own_gates"])
+                        .and_then(Value::as_array)
+                        .is_some_and(|gates| gates.len() == 3)
+                    || extract_player_member_gates(&sources, RUNNERS).len() == 3;
+                if !has_direct_owner {
+                    if matched_race.is_none()
+                        && self.cm_id > 0
+                        && self.round_no > 0
+                        && self.race_num > 0
+                    {
+                        matched_race = recorded_race(
+                            db,
+                            &self.account_id,
+                            self.cm_id,
+                            self.round_no,
+                            self.race_num,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    }
+                    if let Some(race) = matched_race.as_ref() {
+                        hints.own_gates =
+                            gates_from_recorded_race(&entrants, race, &self.account_id);
+                    }
+                    if hints.own_gates.is_none() {
+                        hints.own_gates =
+                            resolve_owner_gates_from_db(db, &self.account_id, payload, &self.source)
+                                .await;
+                    }
+                }
+            }
+        }
+
+        hints
+    }
+
+    fn upload_with_hints(&self, payload: &Value, hints: &UploadHints) -> Option<Upload> {
+        let sources = payload_sources(payload, &self.source);
+        let lookup = |names: &[&str]| find_in(&sources, names);
+        let source = extract_raw_runners(&sources)?;
         if source.len() != RUNNERS {
             return None;
         }
+        let room_own_team = find_in(&sources, &["room_user_array", "roomUserArray"])
+            .and_then(Value::as_array)
+            .and_then(|users| {
+                users.iter().find_map(|u| {
+                    let viewer = first(u, &["viewer_id", "viewerId", "trainer_id", "trainerId"])
+                        .and_then(number)?;
+                    (viewer.to_string() == self.account_id)
+                        .then(|| first(u, &["team_id", "teamId"]).and_then(number))
+                        .flatten()
+                })
+            });
         let mut teams = Vec::new();
         let mut own = Vec::new();
         let scenario = lookup(&[
@@ -234,16 +877,11 @@ impl Lobby {
         let mut ranks = [None; RUNNERS];
         let mut runners = Vec::with_capacity(RUNNERS);
         for wrapper in source {
-            let runner =
-                first(wrapper, &["_responseHorseData", "responseHorseData"]).unwrap_or(wrapper);
-            let entrant: serde_json::Map<_, _> = runner
-                .as_object()?
-                .iter()
-                .map(|(key, value)| (snake_case(key), value.clone()))
-                .collect();
-            let mut entrant = Value::Object(entrant);
+            let mut entrant = normalized_runner(wrapper)?;
             let frame = number(&entrant["frame_order"])?;
-            if roster_member(&entrant, &self.account_id) {
+            let in_room_team = room_own_team.is_some()
+                && entrant.get("team_id").and_then(number) == room_own_team;
+            if roster_member(&entrant, &self.account_id) || in_room_team {
                 own.push(frame);
             }
             let gate = usize::try_from(frame).ok()?.checked_sub(1)?;
@@ -269,36 +907,63 @@ impl Lobby {
             runners.push(entrant);
         }
         let attr = |names: &[&str]| number(lookup(names)?);
-        let resolve = |value: i64, names: &[&str]| {
+        let resolve = |value: i64, hint: Option<i64>, names: &[&str]| {
             if value > 0 {
                 Some(value)
+            } else if let Some(h) = hint.filter(|&v| v > 0) {
+                Some(h)
             } else {
                 i64::try_from(attr(names)?).ok()
             }
         };
-        let cm_id = resolve(i64::from(self.cm_id), &["cm_id", "cmId"])?;
-        let round_no = resolve(i64::from(self.round_no), &["round_no", "roundNo"])?;
-        let race_num = resolve(i64::from(self.race_num), &["race_num", "raceNum"])?;
+        let cm_id = resolve(
+            i64::from(self.cm_id),
+            hints.cm_id.map(i64::from),
+            &["cm_id", "cmId", "champions_id", "championsId"],
+        )?;
+        let round_no = resolve(
+            i64::from(self.round_no),
+            hints.round_no.map(i64::from),
+            &["round_no", "roundNo"],
+        )?;
+        let race_num = resolve(
+            i64::from(self.race_num),
+            hints.race_num.map(i64::from),
+            &["race_num", "raceNum"],
+        )?;
         let winner = match winners.as_slice() {
             [gate] => *gate,
             [] => attr(&["winner_gate", "winnerGate"])?,
             _ => return None,
         };
-        let own = if own.is_empty() {
-            lookup(&["own_gates"])?.clone()
-        } else {
+        let own = if !own.is_empty() {
             json!(own)
+        } else if let Some(gates) = lookup(&["own_gates"])
+            .filter(|v| v.as_array().is_some_and(|items| items.len() == 3))
+        {
+            gates.clone()
+        } else {
+            let member_gates = extract_player_member_gates(&sources, RUNNERS);
+            if member_gates.len() == 3 {
+                json!(member_gates)
+            } else if let Some(gates) = hints.own_gates.as_ref().filter(|g| g.len() == 3) {
+                json!(gates)
+            } else {
+                return None;
+            }
         };
-        let course =
-            attr(&["course_id", "courseId", "<CourseId>k__BackingField"]).or_else(|| {
-                number(
-                    &lookup(&[
-                        "race_course_set",
-                        "raceCourseSet",
-                        "<RaceCourseSet>k__BackingField",
-                    ])?["id"],
-                )
-            })?;
+        let course = attr(&["course_id", "courseId", "<CourseId>k__BackingField"])
+            .filter(|&id| id > 0)
+            .or_else(|| {
+                let set = lookup(&[
+                    "race_course_set",
+                    "raceCourseSet",
+                    "RaceCourseSet",
+                    "<RaceCourseSet>k__BackingField",
+                ])?;
+                number(first(set, &["id", "Id", "<Id>k__BackingField"])?).filter(|&id| id > 0)
+            })
+            .or_else(|| hints.course_id.map(u64::from))?;
         let season = condition(
             lookup(&["season", "<Season>k__BackingField"])?,
             &["Spring", "Summer", "Fall", "Winter", "CherryBlossom"],
@@ -320,7 +985,7 @@ impl Lobby {
             "round_no":round_no,
             "race_num":race_num,
             "courseId":course,
-            "raceInstanceId":attr(&["race_instance_id","raceInstanceId"]).filter(|id|*id>0),
+            "raceInstanceId":attr(&["race_instance_id","raceInstanceId","RaceInstanceId"]).filter(|id|*id>0),
             "season":season,
             "weather":weather,
             "ground_condition":ground,
@@ -390,5 +1055,115 @@ pub(crate) async fn run(state: AppState) {
             cursor = Default::default();
             tokio::time::sleep(Duration::from_secs(120)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scrubbed_cm_payload() -> Value {
+        let runners: Vec<Value> = (0..9)
+            .map(|idx| {
+                json!({
+                    "team_id": idx % 3,
+                    "team_member_id": idx / 3 + 1,
+                    "frame_order": idx + 1,
+                    "card_id": 100101 + idx * 100,
+                    "trained_chara_id": 5000 + idx,
+                    "trainer_name": format!("Trainer {}", idx % 3),
+                    "speed": 1200,
+                    "stamina": 900,
+                    "power": 910,
+                    "guts": 700,
+                    "wit": 1010,
+                    "running_style": 2,
+                    "motivation": 3,
+                    "proper_distance_short": 1,
+                    "proper_distance_mile": 6,
+                    "proper_distance_middle": 8,
+                    "proper_distance_long": 7,
+                    "proper_running_style_nige": 1,
+                    "proper_running_style_senko": 7,
+                    "proper_running_style_sashi": 1,
+                    "proper_running_style_oikomi": 1,
+                    "proper_ground_turf": 7,
+                    "proper_ground_dirt": 1,
+                    "rank": if idx == 3 { 1 } else { idx + 2 },
+                    "skill_data_array": [{"skill_id": 200011, "level": 1}]
+                })
+            })
+            .collect();
+        json!({
+            "room_info": {
+                "room_id": 888111,
+                "race_instance_id": 600027,
+                "season": 1,
+                "weather": 2,
+                "ground_condition": 1,
+                "random_seed": 12345
+            },
+            "room_user_array": [
+                {"room_id": 888111, "team_id": 0, "name": "Trainer 0"},
+                {"room_id": 888111, "team_id": 1, "name": "Trainer 1"},
+                {"room_id": 888111, "team_id": 2, "name": "Trainer 2"}
+            ],
+            "race_horse_data_array": runners
+        })
+    }
+
+    #[test]
+    fn scrubbed_cm_payload_parses_with_course_and_owner_gate_hints() {
+        let payload = scrubbed_cm_payload();
+        let lobby = Lobby {
+            account_id: "280420104509".to_owned(),
+            user_id: Uuid::nil(),
+            cm_id: 24,
+            round_no: 1,
+            race_num: 1,
+            source: json!({"race_instance_id": 600027}),
+            replay_id: Some(Uuid::nil()),
+            r2_key: Some("u/280420104509/2026-12/test.json.gz".to_owned()),
+        };
+        let hints = UploadHints {
+            course_id: Some(10606),
+            own_gates: Some(vec![1, 4, 7]),
+            ..UploadHints::default()
+        };
+
+        let mut upload = lobby
+            .upload_with_hints(&payload, &hints)
+            .expect("scrubbed CM payload should parse with hints");
+        let prepared = upload.prepare().expect("prepared CM upload should be valid");
+        assert!(upload.won());
+        assert_eq!(upload.lineup.course, 10606);
+        assert_eq!(upload.lineup.instance, Some(600027));
+        assert_eq!(
+            prepared.own,
+            [true, false, false, true, false, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn resolve_matched_gates_handles_zero_indexed_teams_ambiguity_and_non_team_races() {
+        let cm_entrants: Vec<Value> = (0..9)
+            .map(|idx| json!({"team_id": idx % 3, "frame_order": idx + 1}))
+            .collect();
+        let single_match = HashSet::from([3_usize]);
+        assert_eq!(
+            resolve_matched_gates(&cm_entrants, &single_match),
+            Some(vec![1, 4, 7])
+        );
+
+        let ambiguous = HashSet::from([0_usize, 1_usize]);
+        assert_eq!(resolve_matched_gates(&cm_entrants, &ambiguous), None);
+
+        let room_match_entrants: Vec<Value> = (0..9)
+            .map(|idx| json!({"team_id": 0, "frame_order": idx + 1}))
+            .collect();
+        assert_eq!(
+            resolve_matched_gates(&room_match_entrants, &HashSet::from([2_usize])),
+            Some(vec![3])
+        );
     }
 }

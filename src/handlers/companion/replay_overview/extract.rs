@@ -53,7 +53,7 @@ fn trials(starts: &[Value], results: &[Value], account_id: &str) -> Value {
             team_trial: true,
         };
         let mut out = race.course();
-        race.standings(&mut out, account_id);
+        race.standings(&mut out, account_id, None);
         out
     } else {
         // Each round has its own course and clock. Preview one home runner per round.
@@ -225,7 +225,7 @@ impl<'a> Race<'a> {
         out
     }
 
-    fn standings(&self, out: &mut Value, account_id: &str) {
+    fn standings(&self, out: &mut Value, account_id: &str, extra_own_gates: Option<&[u8]>) {
         let capture = self.lookup(&[
             "race_horse_data_array",
             "raceHorseDataArray",
@@ -267,11 +267,11 @@ impl<'a> Race<'a> {
             }
         }
 
-        self.apply_gates(out, &mut runners);
+        self.apply_gates(out, &mut runners, extra_own_gates);
         add_results(out, &mut runners);
     }
 
-    fn apply_gates(&self, out: &mut Value, runners: &mut [Runner]) {
+    fn apply_gates(&self, out: &mut Value, runners: &mut [Runner], extra_own_gates: Option<&[u8]>) {
         if runners.iter().any(|r| r.gate.is_none()) {
             return;
         }
@@ -285,7 +285,7 @@ impl<'a> Race<'a> {
         {
             return;
         }
-        let gates = player_gates(
+        let mut gates = player_gates(
             self.lookup(&["own_gates"]),
             self.lookup(&[
                 "player_team_member_array",
@@ -295,6 +295,16 @@ impl<'a> Race<'a> {
             ]),
             count,
         );
+        if gates.is_empty() {
+            if let Some(extra) = extra_own_gates {
+                for &gate in extra {
+                    let g = u32::from(gate);
+                    if g >= 1 && (g as usize) <= count && !gates.contains(&g) {
+                        gates.push(g);
+                    }
+                }
+            }
+        }
         let finish = self
             .lookup(&[
                 "race_scenario",
@@ -332,6 +342,15 @@ impl<'a> Race<'a> {
 }
 
 pub(super) fn overview(payload: &Value, account_id: &str) -> Value {
+    overview_with_hints(payload, account_id, None, None)
+}
+
+pub(super) fn overview_with_hints(
+    payload: &Value,
+    account_id: &str,
+    extra_own_gates: Option<&[u8]>,
+    resolved_course_id: Option<u32>,
+) -> Value {
     // Replays exported with a resimulation still describe the original recorded finish.
     let capture = payload.get("capture").filter(|value| value.is_object());
     let source = capture.unwrap_or(payload);
@@ -342,17 +361,22 @@ pub(super) fn overview(payload: &Value, account_id: &str) -> Value {
     ) {
         return trials(starts, results, account_id);
     }
+    let start_info = first(race, &["race_start_info", "raceStartInfo"]).unwrap_or(&Value::Null);
     let room = first(race, &["room_info", "roomInfo"]).unwrap_or(&Value::Null);
     let race = Race {
-        sources: &[race, &source["replay"], room, source],
+        sources: &[race, start_info, &source["replay"], room, source],
         team_trial: false,
     };
     let mut out = race.course();
     if let Some(id) = capture.and_then(|_| positive(&payload["courseId"])) {
         out["course_id"] = json!(id);
+    } else if out.get("course_id").is_none() {
+        if let Some(id) = resolved_course_id.filter(|&id| id > 0) {
+            out["course_id"] = json!(id);
+        }
     }
 
-    race.standings(&mut out, account_id);
+    race.standings(&mut out, account_id, extra_own_gates);
     out
 }
 
@@ -609,5 +633,32 @@ mod tests {
         );
         payload["data"]["race_result_array"][1] = json!({});
         assert_eq!(overview(&payload, "42"), json!({"rounds":2}));
+    }
+
+    #[test]
+    fn overview_with_hints_recovers_course_and_owner_finish_on_scrubbed_cm_replay() {
+        let payload = json!({
+            "room_info": {
+                "room_id": 888111,
+                "race_instance_id": 600027,
+                "race_scenario": two_runner_scenario()
+            },
+            "race_horse_data_array": [
+                {"frame_order": 1, "team_id": 0, "card_id": 100101},
+                {"frame_order": 2, "team_id": 1, "card_id": 100201}
+            ]
+        });
+
+        let without_hints = overview(&payload, "280420104509");
+        assert_eq!(without_hints["race_instance_id"], 600027);
+        assert!(without_hints.get("course_id").is_none());
+        assert!(without_hints.get("won").is_none());
+
+        let with_hints = overview_with_hints(&payload, "280420104509", Some(&[2]), Some(10606));
+        assert_eq!(with_hints["course_id"], 10606);
+        assert_eq!(with_hints["winner_card_id"], 100201);
+        assert_eq!(with_hints["best_card_id"], 100201);
+        assert_eq!(with_hints["best_rank"], 1);
+        assert_eq!(with_hints["won"], true);
     }
 }

@@ -240,7 +240,7 @@ jobs:
           ROUTER_IMAGE: ${{ env.ROUTER_IMAGE }}
           USER_WRITES_DISABLED: 'false'
           DISABLE_DB_BACKGROUND_JOBS: 'true'
-          DATABASE_MAX_CONNECTIONS: '2'
+          DATABASE_MAX_CONNECTIONS: '4'
           DATABASE_MIN_CONNECTIONS: '1'
           DATABASE_ACQUIRE_TIMEOUT_SECONDS: '5'
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -416,6 +416,8 @@ jobs:
             -e USER_WRITES_DISABLED="$user_writes_disabled"
             -e BETA_READ_ONLY=false
             -e DISABLE_DB_BACKGROUND_JOBS="$disable_db_background_jobs"
+            -e ENABLE_COMPANION_BACKGROUND_WORKERS=true
+            -e RESOURCES_INTERNAL_URL=http://umamoe-resources-beta:3204
             -e DATABASE_MAX_CONNECTIONS="$database_max_connections"
             -e DATABASE_MIN_CONNECTIONS="$database_min_connections"
             -e DATABASE_ACQUIRE_TIMEOUT_SECONDS="$database_acquire_timeout_seconds"
@@ -827,6 +829,7 @@ jobs:
             -e BROWSER_PROOF_INTERNAL_PORT="$internal_app_port"
             -e APP_ENV=production
             -e SEARCH_SERVICE_URL="$search_service_url"
+            -e RESOURCES_INTERNAL_URL=http://umamoe-resources:3204
             -e REDIS_URL=redis://redis:6379/0
             -e REDIS_KEY_PREFIX=umamoe
             -e SHADOW_BLOCKED_NETWORKS_FILE=/run/secrets/shadow-networks
@@ -834,6 +837,8 @@ jobs:
             -e USER_WRITES_DISABLED="$user_writes_disabled"
             -e BETA_READ_ONLY=false
             -e DISABLE_DB_BACKGROUND_JOBS="$disable_db_background_jobs"
+            -e ENABLE_COMPANION_BACKGROUND_WORKERS=true
+            -e RESOURCES_INTERNAL_URL=http://umamoe-resources-beta:3204
             -e DATABASE_MAX_CONNECTIONS="$database_max_connections"
             -e DATABASE_MIN_CONNECTIONS="$database_min_connections"
             -e DATABASE_ACQUIRE_TIMEOUT_SECONDS="$database_acquire_timeout_seconds"

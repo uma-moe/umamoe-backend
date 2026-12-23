@@ -385,15 +385,18 @@ async fn main() -> anyhow::Result<()> {
     let db_background_jobs_disabled = skip_migrations
         || env_flag("DISABLE_DB_BACKGROUND_JOBS")
         || env_flag("DISABLE_DB_MAINTENANCE_TASKS");
-    if user_writes_disabled || db_background_jobs_disabled {
-        warn!(
-            "Skipping DB-writing background jobs (user_writes_disabled={}, skip_or_disabled={})",
-            user_writes_disabled, db_background_jobs_disabled
-        );
-    } else {
+    let companion_workers_enabled = !user_writes_disabled
+        && (!db_background_jobs_disabled || env_flag("ENABLE_COMPANION_BACKGROUND_WORKERS"));
+    if companion_workers_enabled {
         tokio::spawn(companion::process_cm_uploads(state.clone()));
         tokio::spawn(companion::process_replay_overviews(state.clone()));
-
+    }
+    if user_writes_disabled || db_background_jobs_disabled {
+        warn!(
+            "Skipping DB-writing background jobs (user_writes_disabled={}, skip_or_disabled={}, companion_workers={})",
+            user_writes_disabled, db_background_jobs_disabled, companion_workers_enabled
+        );
+    } else {
         // Start background task to refresh materialized views every hour
         tokio::spawn(refresh_stats_task(pool.clone()));
 

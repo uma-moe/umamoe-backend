@@ -1526,7 +1526,7 @@ async fn list_replays(
                share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
         FROM race_replays
         WHERE account_id = $1
-          AND ($2::text IS NULL OR race_kind = $2)
+          AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
           AND ($3::int IS NULL OR cm_id = $3)
         ORDER BY recorded_at DESC
         LIMIT $4 OFFSET $5
