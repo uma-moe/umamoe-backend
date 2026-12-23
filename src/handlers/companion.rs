@@ -10,6 +10,7 @@ mod rankings;
 #[cfg(test)]
 mod records_tests;
 mod replay_overview;
+mod replay_setup;
 mod replay_shares;
 mod rewards;
 mod scout_activity;
@@ -277,7 +278,7 @@ async fn cm_replay_recaps(
         SELECT $1::varchar AS account_id,
                r.cm_id,
                (SELECT region FROM account_region) AS region,
-               0::smallint AS round_no,
+               COALESCE(r.round_no, 0)::smallint AS round_no,
                ''::varchar AS league,
                NULL::varchar AS group_id,
                LEAST(COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'true'), 32767)::smallint AS wins,
@@ -294,11 +295,13 @@ async fn cm_replay_recaps(
           AND r.owner_overview ? 'won'
           AND NOT EXISTS (
               SELECT 1 FROM trainer_cm_results t
-              WHERE t.account_id = r.account_id AND t.cm_id = r.cm_id
+              WHERE t.account_id = r.account_id
+                AND t.cm_id = r.cm_id
+                AND (r.round_no IS NULL OR t.round_no = r.round_no)
           )
-        GROUP BY r.cm_id
+        GROUP BY r.cm_id, COALESCE(r.round_no, 0)
         HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
-        ORDER BY r.cm_id DESC
+        ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
         "#,
     )
     .bind(account_id)
@@ -344,9 +347,16 @@ pub(super) async fn cm_account_results(
     if include_replay_fallback {
         let fallbacks = cm_replay_recaps(db, account_id).await?;
         if !fallbacks.is_empty() {
-            let existing: BTreeSet<i32> = rows.iter().map(|row| row.cm_id).collect();
+            let existing_pairs: BTreeSet<(i32, i16)> =
+                rows.iter().map(|row| (row.cm_id, row.round_no)).collect();
+            let existing_cms: BTreeSet<i32> = rows.iter().map(|row| row.cm_id).collect();
             for row in fallbacks {
-                if !existing.contains(&row.cm_id) {
+                let skip = if row.round_no == 0 {
+                    existing_cms.contains(&row.cm_id)
+                } else {
+                    existing_pairs.contains(&(row.cm_id, row.round_no))
+                };
+                if !skip {
                     rows.push(row);
                 }
             }
@@ -1610,10 +1620,11 @@ async fn list_replays(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
 
-    let rows = sqlx::query_as::<_, RaceReplayRow>(
+    let rows = match sqlx::query_as::<_, RaceReplayRow>(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
-               r2_key, r2_size_bytes,
+               round_no, race_num, room_id, course_id, random_seed,
+               r2_key, r2_size_bytes, sim_status,
                CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
                           OR jsonb_typeof(summary) <> 'object' THEN summary
                     ELSE summary || jsonb_build_object('overview', owner_overview)
@@ -1628,12 +1639,42 @@ async fn list_replays(
         "#,
     )
     .bind(&account_id)
-    .bind(query.race_kind)
+    .bind(query.race_kind.clone())
     .bind(query.cm_id)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
-    .await?;
+    .await
+    {
+        Ok(rows) => rows,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query_as::<_, RaceReplayRow>(
+                r#"
+                SELECT replay_id, account_id, race_kind, race_id, cm_id,
+                       r2_key, r2_size_bytes,
+                       CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
+                                  OR jsonb_typeof(summary) <> 'object' THEN summary
+                            ELSE summary || jsonb_build_object('overview', owner_overview)
+                       END AS summary,
+                       share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
+                FROM race_replays
+                WHERE account_id = $1
+                  AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
+                  AND ($3::int IS NULL OR cm_id = $3)
+                ORDER BY recorded_at DESC
+                LIMIT $4 OFFSET $5
+                "#,
+            )
+            .bind(&account_id)
+            .bind(query.race_kind)
+            .bind(query.cm_id)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     Ok(Json(rows))
 }
@@ -1645,25 +1686,49 @@ async fn get_replay_detail(
     auth_user: AuthenticatedUser,
 ) -> Result<Json<RaceReplayDetailResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let replay = fetch_owned_replay(&state.db, &account_id, replay_id).await?;
+    let (replay, setup_json) =
+        fetch_owned_replay_with_setup(&state.db, &account_id, replay_id).await?;
 
     let payload = if query.include_payload.unwrap_or(false) {
-        let r2 = state
-            .r2
-            .as_deref()
-            .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
-        match r2
-            .get_object(&r2.config.replays_bucket, &replay.r2_key)
-            .await
-            .map_err(map_r2_err)?
-        {
-            Some(gz) => {
+        let mut from_r2 = None;
+        if let Some(r2_key) = replay.r2_key.as_deref() {
+            let r2 = state.r2.as_deref().ok_or_else(|| {
+                AppError::ServiceUnavailable("R2 storage is not configured".into())
+            })?;
+            if let Some(gz) = r2
+                .get_object(&r2.config.replays_bucket, r2_key)
+                .await
+                .map_err(map_r2_err)?
+            {
                 let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
                 let val: serde_json::Value = serde_json::from_slice(&raw)
                     .map_err(|e| AppError::DatabaseError(format!("Corrupt replay JSON: {e}")))?;
-                Some(val)
+                from_r2 = Some(val);
             }
-            None => None,
+        }
+        if let Some(val) = from_r2 {
+            Some(val)
+        } else if let Some(setup) = setup_json.as_ref() {
+            let simulator = state.simulator.as_deref().ok_or_else(|| {
+                AppError::ServiceUnavailable("Simulator is not configured".into())
+            })?;
+            let _run = simulator
+                .guard
+                .startRun(
+                    &auth_user.user_id.to_string(),
+                    "replay-playback",
+                    crate::handlers::simulator_guard::RouteLimit::PerMinute(24),
+                )
+                .map_err(|_| {
+                    AppError::ServiceUnavailable("Simulator busy. Retry shortly.".into())
+                })?;
+            let course_hint = replay.course_id.and_then(|v| u32::try_from(v).ok());
+            let race_hint = replay.race_id.and_then(|v| u32::try_from(v).ok());
+            Some(
+                replay_setup::reconstruct_payload(simulator, setup, course_hint, race_hint).await?,
+            )
+        } else {
+            None
         }
     } else {
         None
@@ -1702,9 +1767,9 @@ async fn delete_replay(
         .await?;
 
     if let Some(r2) = state.r2.as_deref() {
-        let _ = r2
-            .delete_object(&r2.config.replays_bucket, &replay.r2_key)
-            .await;
+        if let Some(r2_key) = replay.r2_key.as_deref() {
+            let _ = r2.delete_object(&r2.config.replays_bucket, r2_key).await;
+        }
         if let Some(share_id) = replay.share_id.as_deref() {
             let _ = r2
                 .delete_object(
@@ -1962,7 +2027,10 @@ async fn export_companion_data(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let replay_keys: Vec<String> = race_replays.iter().map(|r| r.r2_key.clone()).collect();
+    let replay_keys: Vec<String> = race_replays
+        .iter()
+        .filter_map(|r| r.r2_key.clone())
+        .collect();
 
     Ok(Json(CompanionExportBundle {
         account_id: account_id.clone(),
@@ -2348,16 +2416,25 @@ async fn fetch_owned_run(
     .ok_or_else(|| AppError::NotFound("Training run not found".into()))
 }
 
-async fn fetch_owned_replay(
+#[derive(sqlx::FromRow)]
+struct OwnedReplayWithSetup {
+    #[sqlx(flatten)]
+    replay: RaceReplayRow,
+    #[sqlx(default)]
+    setup_json: Option<serde_json::Value>,
+}
+
+async fn fetch_owned_replay_with_setup(
     db: &sqlx::PgPool,
     account_id: &str,
     replay_id: Uuid,
-) -> Result<RaceReplayRow, AppError> {
-    sqlx::query_as::<_, RaceReplayRow>(
+) -> Result<(RaceReplayRow, Option<serde_json::Value>), AppError> {
+    let entry = match sqlx::query_as::<_, OwnedReplayWithSetup>(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
-               r2_key, r2_size_bytes, summary, share_id, visibility,
-               redact_trainer, recorded_at, created_at, updated_at
+               round_no, race_num, room_id, course_id, random_seed,
+               r2_key, r2_size_bytes, sim_status, summary, share_id, visibility,
+               redact_trainer, recorded_at, created_at, updated_at, setup_json
         FROM race_replays
         WHERE account_id = $1 AND replay_id = $2
         "#,
@@ -2365,8 +2442,43 @@ async fn fetch_owned_replay(
     .bind(account_id)
     .bind(replay_id)
     .fetch_optional(db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Race replay not found".into()))
+    .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            let row = sqlx::query_as::<_, RaceReplayRow>(
+                r#"
+                SELECT replay_id, account_id, race_kind, race_id, cm_id,
+                       r2_key, r2_size_bytes, summary, share_id, visibility,
+                       redact_trainer, recorded_at, created_at, updated_at
+                FROM race_replays
+                WHERE account_id = $1 AND replay_id = $2
+                "#,
+            )
+            .bind(account_id)
+            .bind(replay_id)
+            .fetch_optional(db)
+            .await?;
+            row.map(|replay| OwnedReplayWithSetup {
+                replay,
+                setup_json: None,
+            })
+        }
+        Err(err) => return Err(err.into()),
+    }
+    .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
+
+    Ok((entry.replay, entry.setup_json))
+}
+
+async fn fetch_owned_replay(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    replay_id: Uuid,
+) -> Result<RaceReplayRow, AppError> {
+    Ok(fetch_owned_replay_with_setup(db, account_id, replay_id)
+        .await?
+        .0)
 }
 
 async fn fetch_run_turn_log_from_r2(

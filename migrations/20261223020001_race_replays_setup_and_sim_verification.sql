@@ -1,0 +1,17 @@
+ALTER TABLE race_replays
+    ALTER COLUMN r2_key DROP NOT NULL,
+    ADD COLUMN IF NOT EXISTS setup_json JSONB,
+    ADD COLUMN IF NOT EXISTS round_no SMALLINT,
+    ADD COLUMN IF NOT EXISTS race_num SMALLINT,
+    ADD COLUMN IF NOT EXISTS room_id BIGINT,
+    ADD COLUMN IF NOT EXISTS course_id INTEGER,
+    ADD COLUMN IF NOT EXISTS random_seed INTEGER,
+    ADD COLUMN IF NOT EXISTS sim_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    ADD COLUMN IF NOT EXISTS sim_engine_build VARCHAR(64),
+    ADD COLUMN IF NOT EXISTS sim_verified_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS sim_validation JSONB;
+
+UPDATE race_replays
+SET overview_due = NOW()
+WHERE sim_status = 'pending'
+  AND r2_key IS NOT NULL;

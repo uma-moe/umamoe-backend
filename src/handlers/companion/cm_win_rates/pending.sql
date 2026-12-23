@@ -1,18 +1,20 @@
 WITH candidates AS (
     SELECT r.account_id, r.cm_id, r.round_no,
            CASE WHEN f.race->>'race_num' ~ '^[1-9][0-9]?$' THEN (f.race->>'race_num')::smallint END AS race_num,
-           f.race AS source, NULL::uuid AS replay_id, NULL::text AS r2_key
+           f.race AS source, NULL::uuid AS replay_id, NULL::text AS r2_key,
+           NULL::jsonb AS setup_json, r.recorded_at AS recorded_at
     FROM trainer_cm_results r
     CROSS JOIN LATERAL jsonb_array_elements(
         CASE WHEN jsonb_typeof(team_json->'races') = 'array' THEN team_json->'races' ELSE '[]' END
     ) AS f(race)
     WHERE f.race#>'{runners,0,speed}' IS NOT NULL OR f.race#>'{race_horse_data_array,0,speed}' IS NOT NULL
     UNION ALL
-    -- Missing slot fields are filled from the stored recording before simulation.
-    SELECT r.account_id, COALESCE(r.cm_id, 0), 0::smallint, 0::smallint,
-           summary, replay_id, r2_key
+    -- Missing slot fields are filled from the stored setup or recording before simulation.
+    SELECT r.account_id, COALESCE(r.cm_id, 0), COALESCE(r.round_no, 0)::smallint, COALESCE(r.race_num, 0)::smallint,
+           summary, replay_id, r2_key, setup_json, r.recorded_at
     FROM race_replays r
-    WHERE $5 AND r.race_kind IN ('cm', 'champions_meeting')
+    WHERE (r.setup_json IS NOT NULL OR ($5 AND r.r2_key IS NOT NULL))
+      AND r.race_kind IN ('cm', 'champions_meeting')
       AND (r.r2_size_bytes IS NULL OR r.r2_size_bytes BETWEEN 1 AND 8388608)
       AND ($7::timestamptz IS NULL OR r.updated_at >= $7)
 )
