@@ -7,8 +7,8 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
     http::{header::CACHE_CONTROL, HeaderMap, Request, StatusCode},
-    routing::get,
-    Router,
+    routing::{get, post},
+    Json, Router,
 };
 use sqlx::PgPool;
 use std::{
@@ -96,6 +96,13 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     ))
     .execute(db)
     .await?;
+    for migration in [
+        include_str!("../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"),
+        include_str!("../../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"),
+        include_str!("../../../../migrations/20261223020004_record_sharing.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(db).await?;
+    }
     let owner = insert_user(db, "Trainer").await?;
     let viewer = insert_user(db, "Visitor").await?;
     sqlx::query("INSERT INTO linked_accounts(account_id,user_id,verification_status) VALUES('42',$1,'verified')")
@@ -119,6 +126,14 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     });
     let compressed = gzip_bytes(&serde_json::to_vec(&payload)?)?;
     let bucket = Router::new()
+        .route(
+            "/sim/race",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["capture"]["seed"], -42);
+                assert_eq!(body["capture"]["courseId"], 10606);
+                Json(json!({"replay":{"data":"rebuilt"}}))
+            }),
+        )
         .route("/replays/private", get(move || async move { compressed }))
         .route(
             "/shares/replays/:key",
@@ -131,6 +146,10 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     let host = socket.local_addr()?.to_string();
     let server = tokio::spawn(async move { axum::serve(socket, bucket).await.unwrap() });
     let mut state = state_with(db.clone());
+    state.simulator = Some(Arc::new(crate::handlers::simulator::Simulator::new(
+        &format!("http://{host}"),
+        "unused",
+    )?));
     state.r2 = Some(Arc::new(R2Client::with_config(R2Config {
         endpoint: format!("http://{host}"),
         host,
@@ -236,6 +255,125 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     assert_eq!(visibility, "private");
     assert!(files.lock().unwrap().is_empty());
 
+    check_automatic_playback(db, &app, owner, viewer, &payload, &files).await?;
+    check_setup_only_playback(db, &app, owner, viewer).await?;
+    assert!(files.lock().unwrap().is_empty());
     server.abort();
+    Ok(())
+}
+
+async fn check_setup_only_playback(
+    db: &PgPool,
+    app: &Router,
+    owner: Uuid,
+    viewer: Uuid,
+) -> anyhow::Result<()> {
+    let setup = json!({
+        "course_id": 10606, "random_seed": -42,
+        "race_horse_data_array": [{"frame_order":1, "card_id":100101}]
+    });
+    let (id, token): (Uuid, String) = sqlx::query_as(
+        "INSERT INTO race_replays(account_id, course_id, setup_json)
+         VALUES('42', 10606, $1) RETURNING replay_id, share_id",
+    )
+    .bind(&setup)
+    .fetch_one(db)
+    .await?;
+
+    let url = format!("/shares/replays/{token}?include_payload=true");
+    let get = || send(app.clone(), "GET", &url, session_of(viewer), None);
+    let path = format!("/replays/42/{id}/share");
+    let update = |visibility: &'static str| {
+        send(
+            app.clone(),
+            "PATCH",
+            &path,
+            session_of(owner),
+            Some(json!({"visibility":visibility})),
+        )
+    };
+
+    let automatic = get().await;
+    assert_eq!(automatic.status, StatusCode::OK, "{}", automatic.body);
+    assert_eq!(automatic.body["visibility"], "unlisted");
+    assert_eq!(automatic.body["payload"]["race_scenario"], "rebuilt");
+    assert!(automatic.body["account_id"].is_null());
+
+    let published = update("public").await;
+    assert_eq!(published.body["share_id"], token);
+    let manual = get().await;
+    assert_eq!(manual.body["visibility"], "public");
+    assert_eq!(manual.body["payload"], automatic.body["payload"]);
+
+    let revoked = update("private").await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    assert_eq!(get().await.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+async fn check_automatic_playback(
+    db: &PgPool,
+    app: &Router,
+    owner: Uuid,
+    viewer: Uuid,
+    payload: &serde_json::Value,
+    files: &Snapshots,
+) -> anyhow::Result<()> {
+    let rollout = include_str!("../../../../scripts/alpha_record_sharing.sql");
+    sqlx::raw_sql(rollout).execute(db).await?;
+    let (id, token): (Uuid, String) = sqlx::query_as(
+        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private')
+         RETURNING replay_id, share_id",
+    )
+    .fetch_one(db)
+    .await?;
+
+    let url = format!("/shares/replays/{token}?include_payload=true");
+    let anonymous = send(app.clone(), "GET", &url, None, None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let shared = send(app.clone(), "GET", &url, session_of(viewer), None).await;
+    assert_eq!(shared.status, StatusCode::OK, "{}", shared.body);
+    assert_eq!(shared.body["payload"], *payload);
+    assert_eq!(shared.body["visibility"], "public");
+    assert_eq!(shared.body["account_id"], "42");
+    assert!(files.lock().unwrap().is_empty());
+
+    let revoked = send(
+        app.clone(),
+        "PATCH",
+        &format!("/replays/42/{id}/share"),
+        session_of(owner),
+        Some(json!({"visibility":"private"})),
+    )
+    .await;
+    assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
+    sqlx::raw_sql(rollout).execute(db).await?;
+
+    let missing = send(app.clone(), "GET", &url, session_of(viewer), None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let stays_private: bool = sqlx::query_scalar(
+        "SELECT visibility='private' AND share_id IS NULL AND NOT auto_shared AND sharing_decided
+         FROM race_replays WHERE replay_id=$1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    assert!(stays_private);
+
+    sqlx::query("INSERT INTO user_privacy_settings(account_id,hidden_sections) VALUES('42','{unlisted_new_uploads}')")
+        .execute(db)
+        .await?;
+    let unlisted_token: String = sqlx::query_scalar(
+        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private') RETURNING share_id",
+    )
+    .fetch_one(db)
+    .await?;
+    let path = format!("/shares/replays/{unlisted_token}?include_payload=true");
+    let unlisted = send(app.clone(), "GET", &path, session_of(viewer), None).await;
+    assert_eq!(unlisted.status, StatusCode::OK, "{}", unlisted.body);
+    assert_eq!(unlisted.body["visibility"], "unlisted");
+    assert_eq!(unlisted.body["payload"], *payload);
+    assert!(unlisted.body["account_id"].is_null());
     Ok(())
 }

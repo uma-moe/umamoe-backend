@@ -1,0 +1,340 @@
+use super::{protected_router, public_router, records_db, send, session_of, state_with};
+use crate::r2::{gunzip_bytes, gzip_bytes, R2Client, R2Config};
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{header::CACHE_CONTROL, HeaderMap, StatusCode},
+    routing::get,
+    Router,
+};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+type Snapshot = Arc<Mutex<Option<Bytes>>>;
+
+async fn store_snapshot(State(file): State<Snapshot>, headers: HeaderMap, data: Bytes) {
+    assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+    *file.lock().unwrap() = Some(data);
+}
+
+async fn read_snapshot(State(file): State<Snapshot>) -> Result<Bytes, StatusCode> {
+    file.lock().unwrap().clone().ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn delete_snapshot(State(file): State<Snapshot>) {
+    *file.lock().unwrap() = None;
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn owner_can_publish_downgrade_and_revoke_the_same_run_link() -> anyhow::Result<()> {
+    let (_, owner, db) = records_db().await?;
+    let run_id: Uuid = sqlx::query_scalar(
+        "UPDATE training_runs SET r2_key='private' WHERE share_id='share1' RETURNING run_id",
+    )
+    .fetch_one(&db)
+    .await?;
+
+    let file = Snapshot::default();
+    let raw = json!({"account_id":"1", "turns":[{"trainer_name":"Private", "t":1}]});
+    let compressed = gzip_bytes(&serde_json::to_vec(&raw)?)?;
+    let bucket = Router::new()
+        .route("/runs/private", get(move || async move { compressed }))
+        .route(
+            "/shares/runs/share1.json.gz",
+            get(read_snapshot)
+                .put(store_snapshot)
+                .delete(delete_snapshot),
+        )
+        .with_state(file.clone());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let host = socket.local_addr()?.to_string();
+    let server = tokio::spawn(async move { axum::serve(socket, bucket).await.unwrap() });
+
+    let mut state = state_with(db.clone());
+    state.r2 = Some(Arc::new(R2Client::with_config(R2Config {
+        endpoint: format!("http://{host}"),
+        host,
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        replays_bucket: String::new(),
+        runs_bucket: "runs".into(),
+        shares_bucket: "shares".into(),
+        data_bucket: String::new(),
+        shares_public_url: "https://example.invalid".into(),
+        data_public_url: String::new(),
+    })));
+
+    let app = public_router().merge(protected_router()).with_state(state);
+    let path = format!("/runs/1/{run_id}/share");
+    let update = |user, visibility: &str, scope: &str, redact: bool| {
+        send(
+            app.clone(),
+            "PATCH",
+            &path,
+            session_of(user),
+            Some(json!({
+                "visibility": visibility, "share_scope": scope, "redact_trainer": redact
+            })),
+        )
+    };
+    let get_link = || {
+        send(
+            app.clone(),
+            "GET",
+            "/shares/runs/share1?include_log=true",
+            session_of(owner),
+            None,
+        )
+    };
+    let snapshot = || -> anyhow::Result<Value> {
+        let data = file.lock().unwrap();
+        let bytes = gunzip_bytes(data.as_ref().unwrap())?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+
+    let denied = update(Uuid::new_v4(), "public", "full_replay", false).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert!(file.lock().unwrap().is_none());
+
+    let link = update(owner, "unlisted", "full_replay", false).await;
+    assert_eq!(link.status, StatusCode::OK, "{}", link.body);
+    assert_eq!(link.body["share_id"], "share1");
+    assert_eq!(snapshot()?["turn_log"], raw);
+
+    let published = update(owner, "public", "full_replay", true).await;
+    assert_eq!(published.body["share_id"], "share1");
+    let anonymous_log = json!({"turns":[{"t":1}]});
+    assert_eq!(snapshot()?["turn_log"], anonymous_log);
+    assert_eq!(get_link().await.body["turn_log"], anonymous_log);
+
+    // Old R2 snapshots may have been written before nested identity redaction.
+    let legacy = gzip_bytes(&serde_json::to_vec(&json!({"turn_log": raw}))?)?;
+    *file.lock().unwrap() = Some(legacy.into());
+    assert_eq!(get_link().await.body["turn_log"], anonymous_log);
+
+    let history = || {
+        send(
+            app.clone(),
+            "GET",
+            "/training-history/public/1?ids=share1,share3,summary,restricted,second",
+            session_of(owner),
+            None,
+        )
+    };
+    assert_eq!(history().await.body, json!({}));
+
+    let named = update(owner, "public", "full_replay", false).await;
+    assert_eq!(named.body["share_id"], "share1");
+    let stored = json!({"turn_log":{"turns":[{"t":9}]}});
+    *file.lock().unwrap() = Some(gzip_bytes(&serde_json::to_vec(&stored)?)?.into());
+    let public = history().await;
+    assert_eq!(public.status, StatusCode::OK, "{}", public.body);
+    assert_eq!(public.body, json!({"share1":{"turns":[{"t":9}]}}));
+
+    sqlx::query("UPDATE training_runs SET auto_shared=true WHERE share_id='share1'")
+        .execute(&db)
+        .await?;
+    assert_eq!(history().await.body, json!({"share1":raw}));
+
+    sqlx::query("UPDATE training_runs SET visibility='unlisted', redact_trainer=true WHERE share_id='share1'")
+        .execute(&db)
+        .await?;
+    let unlisted = get_link().await;
+    assert_eq!(unlisted.body["turn_log"], anonymous_log);
+    assert!(unlisted.body["account_id"].is_null());
+    assert_eq!(history().await.body, json!({}));
+
+    let summary = update(owner, "public", "summary_only", false).await;
+    assert_eq!(summary.body["share_id"], "share1");
+    assert!(snapshot()?.get("turn_log").is_none());
+    let result = get_link().await;
+    assert_eq!(result.status, StatusCode::OK);
+    assert_eq!(result.body["has_turn_log"], false);
+    assert!(result.body.get("turn_log").is_none());
+    assert_eq!(history().await.body, json!({}));
+
+    let revoked = update(owner, "private", "summary_only", false).await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    assert!(revoked.body["share_id"].is_null());
+    assert!(file.lock().unwrap().is_none());
+    assert_eq!(get_link().await.status, StatusCode::NOT_FOUND);
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn trainer_runs_use_share_scope_even_when_the_owner_has_a_log() -> anyhow::Result<()> {
+    let (app, viewer, db) = records_db().await?;
+    sqlx::raw_sql(
+        r#"
+        UPDATE linked_accounts SET user_id = gen_random_uuid();
+        UPDATE trainer SET name = 'Player 1' WHERE account_id = '3';
+        ALTER TABLE training_runs ADD COLUMN deck_card_ids int[],
+          ADD COLUMN historical_log_score smallint DEFAULT 67,
+          ADD COLUMN historical_log_score_runs int DEFAULT 101,
+          ADD COLUMN current_log_score smallint DEFAULT 74,
+          ADD COLUMN log_score_locked_at timestamptz;
+        UPDATE training_runs SET trained_chara_id=71, deck='[30028]', deck_card_ids='{30028}'
+            WHERE share_id IN ('share1','summary','ind1');
+        INSERT INTO veteran_characters VALUES ('1',71,101101,1,NULL,'[{"skill_id":202051}]',4,
+            '[{"support_card_id":30028,"limit_break_count":3}]');
+        "#,
+    )
+    .execute(&db)
+    .await?;
+
+    let path = "/training-logs/public/1";
+    let response = send(app.clone(), "GET", path, session_of(viewer), None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    let entries = response.body.as_array().unwrap();
+    assert_eq!(entries.len(), 5);
+    for row in entries {
+        assert_eq!(row["account_id"], "1");
+        assert_eq!(row["name"], "Player 1");
+        for key in [
+            "run_id",
+            "share_id",
+            "visibility",
+            "share_scope",
+            "redact_trainer",
+        ] {
+            assert!(row.get(key).is_none());
+        }
+
+        match row["reference"].as_str().unwrap() {
+            "share1" => {
+                assert_eq!(row["has_turn_log"], true);
+                assert_eq!(row["historical_log_score"], 67);
+                assert_eq!(row["current_log_score"], 74);
+                assert_eq!(row["talent_level"], 4);
+                assert_eq!(row["final_skill_ids"][0], 202051);
+                assert_eq!(row["deck"][0]["limit_break_count"], 3);
+            }
+            "alternative" => assert_eq!(row["has_turn_log"], true),
+            "summary" | "ind1" | "second" => {
+                assert_eq!(row["has_turn_log"], false);
+                assert!(row.get("talent_level").is_none());
+                assert!(row.get("final_skill_ids").is_none());
+                if row["reference"] != "second" {
+                    assert_eq!(row["deck"][0], 30028);
+                }
+            }
+            unexpected => panic!("unexpected share {unexpected}"),
+        }
+    }
+
+    sqlx::query("INSERT INTO user_privacy_settings VALUES ('1',false,'{veterans}')")
+        .execute(&db)
+        .await?;
+    let hidden = send(app, "GET", path, session_of(viewer), None).await;
+    let rows = hidden.body.as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    let full = rows
+        .iter()
+        .find(|row| row["reference"] == "share1")
+        .unwrap();
+    assert_eq!(full["deck"][0], 30028);
+    assert!(full.get("talent_level").is_none());
+    assert!(full.get("final_skill_ids").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn trainer_runs_exclude_undiscoverable_and_unfinished_shares() -> anyhow::Result<()> {
+    let (app, viewer, db) = records_db().await?;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO linked_accounts SELECT account_id,gen_random_uuid(),'verified'
+            FROM trainer WHERE account_id::int BETWEEN 5 AND 14;
+        UPDATE user_privacy_settings SET hidden_sections='{companion_summary}' WHERE account_id='12';
+        UPDATE training_runs SET redact_trainer=true WHERE account_id='3';
+        UPDATE training_runs SET visibility='unlisted' WHERE account_id='6';
+        UPDATE training_runs SET visibility='private' WHERE account_id='5';
+        UPDATE training_runs SET share_id=NULL WHERE account_id='7';
+        UPDATE training_runs SET status='in_progress' WHERE account_id='8';
+        "#,
+    )
+    .execute(&db)
+    .await?;
+
+    for account_id in [2, 4, 13, 999] {
+        let path = format!("/training-logs/public/{account_id}");
+        let response = send(app.clone(), "GET", &path, session_of(viewer), None).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    for account_id in [3, 5, 6, 7, 8, 11, 12, 14] {
+        let path = format!("/training-logs/public/{account_id}");
+        let response = send(app.clone(), "GET", &path, session_of(viewer), None).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}");
+        assert_eq!(response.body, serde_json::json!([]), "{path}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn public_trainer_pages_keep_a_lookahead_row() -> anyhow::Result<()> {
+    let (app, viewer, db) = records_db().await?;
+    sqlx::query(
+        "INSERT INTO training_runs (account_id,share_id,rank_score,redact_trainer,has_turn_log,
+            share_scope,visibility,status,region,scenario_id,run_mode)
+         SELECT '1','page'||n,200+n,false,false,'summary_only','public','completed','global',2,'independent'
+         FROM generate_series(1,27) n",
+    )
+    .execute(&db)
+    .await?;
+
+    let path = "/training-logs/public/1?scenario=2&best=true";
+    let first = send(app.clone(), "GET", path, session_of(viewer), None).await;
+    let next = send(
+        app,
+        "GET",
+        &format!("{path}&offset=25"),
+        session_of(viewer),
+        None,
+    )
+    .await;
+
+    assert_eq!(first.body.as_array().unwrap().len(), 26);
+    assert_eq!(first.body[0]["reference"], "page27");
+    assert_eq!(first.body[25], next.body[0]);
+    assert_eq!(next.body.as_array().unwrap().len(), 2);
+    assert_eq!(next.body[1]["reference"], "page1");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn older_anonymous_run_links_hide_identity_until_revoked() -> anyhow::Result<()> {
+    let (app, viewer, db) = records_db().await?;
+    sqlx::query(
+        r#"UPDATE training_runs SET summary_metrics='{"player_label":"Secret","turns":72,
+           "career_static":{"account_id":"3","trainer_label":"Secret"}}'
+           WHERE share_id='share3'"#,
+    )
+    .execute(&db)
+    .await?;
+
+    let path = "/shares/runs/share3?include_log=true";
+    let response = send(app.clone(), "GET", path, session_of(viewer), None).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert!(response.body["account_id"].is_null());
+    assert_eq!(
+        response.body["summary_metrics"],
+        serde_json::json!({"turns":72, "career_static":{}})
+    );
+
+    sqlx::query("UPDATE training_runs SET visibility='private' WHERE share_id='share3'")
+        .execute(&db)
+        .await?;
+    let revoked = send(app, "GET", path, session_of(viewer), None).await;
+    assert_eq!(revoked.status, StatusCode::NOT_FOUND);
+    Ok(())
+}

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct LogFilter {
     region: Option<Region>,
     scenario: Option<i32>,
@@ -30,6 +30,18 @@ pub(super) struct LogFilter {
 #[derive(sqlx::FromRow, Serialize)]
 pub(super) struct LogSummary {
     reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
+    run_mode: String,
+    has_turn_log: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visibility: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redact_trainer: Option<bool>,
     name: Option<String>,
     card_id: Option<i32>,
     scenario_id: i32,
@@ -37,6 +49,8 @@ pub(super) struct LogSummary {
     rank_score: Option<i64>,
     turn_count: i32,
     final_stats: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sparks: Option<serde_json::Value>,
     deck: serde_json::Value,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,6 +79,7 @@ pub(super) const DISCOVERABLE_RUN: &str = r#"
     AND NOT COALESCE(p.profile_hidden, FALSE)
     AND NOT COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
     AND NOT COALESCE('companion_summary' = ANY(p.hidden_sections), FALSE)
+    AND NOT COALESCE('runs' = ANY(p.hidden_sections), FALSE)
 "#;
 
 pub(super) const IDENTIFIED_TRAINER: &str = r#"
@@ -231,7 +246,31 @@ pub(super) async fn public_logs(
     State(state): State<AppState>,
     Query(query): Query<LogFilter>,
 ) -> Result<Json<Vec<LogSummary>>, AppError> {
-    list(&state.db, query, None).await
+    list(&state.db, query, Listing::Community).await
+}
+
+pub(super) async fn trainer_logs(
+    _: super::RecordsViewer,
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<LogFilter>,
+) -> Result<Json<Vec<LogSummary>>, AppError> {
+    super::profile_records::require_visible(&state.db, &account_id, "runs").await?;
+    list(&state.db, query, Listing::Trainer(&account_id)).await
+}
+
+pub(super) async fn rolling_runs(
+    _: super::RecordsViewer,
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+) -> Result<Json<Vec<LogSummary>>, AppError> {
+    super::profile_records::require_visible(&state.db, &account_id, "rolling_luck").await?;
+    list(
+        &state.db,
+        LogFilter::default(),
+        Listing::RollingLuck(&account_id),
+    )
+    .await
 }
 
 pub(super) async fn personal_logs(
@@ -241,13 +280,20 @@ pub(super) async fn personal_logs(
     super::RecordsViewer(user): super::RecordsViewer,
 ) -> Result<Json<Vec<LogSummary>>, AppError> {
     require_owner(&state, &user, &account_id).await?;
-    list(&state.db, query, Some(&account_id)).await
+    list(&state.db, query, Listing::Owner(&account_id)).await
+}
+
+enum Listing<'a> {
+    Community,
+    Trainer(&'a str),
+    RollingLuck(&'a str),
+    Owner(&'a str),
 }
 
 async fn list(
     db: &PgPool,
     query: LogFilter,
-    owner: Option<&str>,
+    listing: Listing<'_>,
 ) -> Result<Json<Vec<LogSummary>>, AppError> {
     let trainer_regex = query
         .trainer
@@ -255,13 +301,22 @@ async fn list(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(name_search::name_contains_regex);
+
+    let rolling = matches!(listing, Listing::RollingLuck(_));
+    let (owner, public_trainer) = match listing {
+        Listing::Community => (None, None),
+        Listing::Trainer(account_id) | Listing::RollingLuck(account_id) => (None, Some(account_id)),
+        Listing::Owner(account_id) => (Some(account_id), None),
+    };
+
     // Resolve veteran builds only for the selected page of eligible logs.
     let order = "CASE WHEN $6 THEN r.rank_score END DESC NULLS LAST, r.completed_at DESC NULLS LAST, r.run_id";
     let build_sql = |filters: &str, score_cols: &str| {
         format!(
             r#"
             WITH page AS (
-                SELECT r.*, t.name, {VETERAN_VISIBLE} AS show_build
+                SELECT r.*, t.name, {VETERAN_VISIBLE} AS show_build,
+                       ($1::text IS NOT NULL OR ({FULL_REPLAY})) AS can_view_log
                 FROM training_runs r
                 LEFT JOIN trainer t ON t.account_id = r.account_id
                 LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
@@ -269,18 +324,26 @@ async fn list(
                 WHERE r.status = 'completed'
                   AND (($1 IS NOT NULL AND r.account_id = $1 AND r.has_turn_log
                         AND r.turn_count > 0 AND r.run_mode = 'manual')
-                       OR ($1 IS NULL AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}))
+                       OR ($1 IS NULL AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER}
+                           AND (($9::text IS NULL AND {FULL_REPLAY}) OR r.account_id = $9)))
                   AND {filters}
                 ORDER BY {order}
-                LIMIT 26 OFFSET $7
+                LIMIT (CASE WHEN $10::boolean THEN 100 ELSE 26 END) OFFSET $7
             )
             SELECT CASE WHEN $1::text IS NULL THEN r.share_id ELSE r.run_id::text END AS reference,
+                   CASE WHEN $1 IS NULL THEN r.account_id END AS account_id,
+                   r.run_mode, r.can_view_log AS has_turn_log,
+                   CASE WHEN $1 IS NOT NULL THEN r.visibility END AS visibility,
+                   CASE WHEN $1 IS NOT NULL THEN r.share_id END AS share_id,
+                   CASE WHEN $1 IS NOT NULL THEN r.share_scope END AS share_scope,
+                   CASE WHEN $1 IS NOT NULL THEN r.redact_trainer END AS redact_trainer,
                    r.name, r.card_id, r.scenario_id, r.region, r.rank_score, r.turn_count, r.completed_at,
+                   CASE WHEN $10 THEN r.sparks END AS sparks,
                    r.final_stats, r.deck, {score_cols}build.*
             FROM page r
-            {BUILD_JOIN} ON r.show_build
+            {BUILD_JOIN} ON r.show_build AND r.can_view_log
             ORDER BY {order}
-        "#
+            "#
         )
     };
 
@@ -297,6 +360,8 @@ async fn list(
         .bind(query.best)
         .bind(i64::from(query.offset))
         .bind(query.support)
+        .bind(public_trainer)
+        .bind(rolling)
         .fetch_all(db)
         .await
     {
@@ -312,6 +377,8 @@ async fn list(
                 .bind(query.best)
                 .bind(i64::from(query.offset))
                 .bind(query.support)
+                .bind(public_trainer)
+                .bind(rolling)
                 .fetch_all(db)
                 .await?
         }
@@ -321,12 +388,42 @@ async fn list(
         .into_iter()
         .map(|mut row| {
             row.run.deck = row.supports.public_deck(&row.run.deck);
+            row.run.sparks = row.run.sparks.map(visible_sparks);
             row.run.talent_level = row.talent_level();
             row.run.final_skill_ids = final_skill_ids(row.skill_array);
             row.run
         })
         .collect();
     Ok(Json(logs))
+}
+
+fn visible_sparks(mut sparks: serde_json::Value) -> serde_json::Value {
+    let Some(fields) = sparks.as_object_mut() else {
+        return serde_json::json!({});
+    };
+
+    fields.retain(|key, value| match key.as_str() {
+        "blue_stars" | "green_stars" | "pink_stars" | "white_count" => value.is_u64(),
+        "factors" => {
+            let Some(factors) = value.as_array_mut() else {
+                return false;
+            };
+
+            for factor in factors {
+                if let Some(fields) = factor.as_object_mut() {
+                    fields.retain(|key, field| {
+                        matches!(key.as_str(), "factor_id" | "level" | "rarity") && field.is_u64()
+                    });
+                } else if !factor.is_u64() {
+                    *factor = serde_json::Value::Null;
+                }
+            }
+
+            true
+        }
+        _ => false,
+    });
+    sparks
 }
 
 #[cfg(test)]

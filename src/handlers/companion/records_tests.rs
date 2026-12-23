@@ -1,8 +1,24 @@
+mod profile_records;
+mod run_sharing;
+mod sharing_defaults;
+
 use super::{protected_router, public_router};
 use crate::handlers::test_support::{send, session_of, state_with, DATABASE_URL_VARIABLE};
 use axum::{http::StatusCode, Router};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
+
+async fn expire_snapshots(db: &sqlx::PgPool) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE community_stat_snapshots SET refreshed_at = now() -
+         CASE WHEN name = 'log-scores-v1' THEN interval '48 hours 1 minute'
+              ELSE interval '6 hours 1 minute' END",
+    )
+    .execute(db)
+    .await?;
+    super::community_stats::clear_test_snapshots();
+    Ok(())
+}
 
 async fn fixture() -> anyhow::Result<(Router, Uuid)> {
     let (app, user, _) = records_db().await?;
@@ -67,7 +83,7 @@ async fn records_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
             account_id text, trained_chara_id bigint, card_id int, scenario_id int,
             rank_score bigint, skill_array jsonb, talent_level int, support_card_list jsonb NOT NULL DEFAULT '[]',
             PRIMARY KEY(account_id, trained_chara_id));
-        ALTER TABLE training_runs ADD COLUMN trained_chara_id bigint,
+        ALTER TABLE training_runs ADD COLUMN auto_shared boolean NOT NULL DEFAULT false, ADD COLUMN sharing_decided boolean NOT NULL DEFAULT false, ADD COLUMN trained_chara_id bigint,
             ADD COLUMN last_turn int, ADD COLUMN r2_key text, ADD COLUMN r2_prefix text,
             ADD COLUMN r2_turns_prefix text, ADD COLUMN r2_archived_key text, ADD COLUMN r2_size_bytes bigint,
             ADD COLUMN luck_score double precision, ADD COLUMN parents jsonb NOT NULL DEFAULT '[]',
@@ -909,6 +925,9 @@ async fn comparison_lists_only_publishable_logs_but_keeps_all_of_the_owners_logs
     let entries = listing.body.as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["reference"], "share1");
+    assert_eq!(entries[0]["account_id"], "1");
+    assert_eq!(entries[0]["has_turn_log"], true);
+    assert!(entries[0].get("visibility").is_none());
     assert_eq!(entries[1]["reference"], "alternative");
     assert!(entries[0].get("run_id").is_none());
     assert_eq!(entries[0]["final_stats"]["speed"], 1200);
@@ -948,6 +967,15 @@ async fn comparison_lists_only_publishable_logs_but_keeps_all_of_the_owners_logs
     assert_eq!(owned.status, StatusCode::OK);
     let owned = owned.body.as_array().unwrap();
     assert_eq!(owned.len(), 4);
+    let summary = owned
+        .iter()
+        .find(|row| row["share_id"] == "summary")
+        .unwrap();
+    assert_eq!(summary["share_scope"], "summary_only");
+    assert_eq!(summary["visibility"], "public");
+    assert_eq!(summary["redact_trainer"], false);
+    assert_eq!(summary["has_turn_log"], true);
+    assert!(owned.iter().any(|row| row["visibility"] == "private"));
     assert!(owned.iter().all(|row| row["reference"]
         .as_str()
         .is_some_and(|id| Uuid::parse_str(id).is_ok())));
@@ -1039,9 +1067,7 @@ async fn training_benchmarks_serve_only_prepared_distributions_for_the_requested
     .await;
     assert_eq!(absent.status, StatusCode::SERVICE_UNAVAILABLE);
 
-    sqlx::query("UPDATE community_stat_snapshots SET refreshed_at = now() - interval '16 minutes'")
-        .execute(&db)
-        .await?;
+    expire_snapshots(&db).await?;
     let expired = send(app, "GET", "/training-benchmarks", session_of(user), None).await;
     assert_eq!(expired.status, StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
@@ -1100,6 +1126,7 @@ async fn records_need_a_signed_in_viewer_and_one_used_active_ingest_session() ->
     let (app, viewer) = fixture().await?;
     for path in [
         "/training-logs",
+        "/training-logs/public/1",
         "/log-scores",
         "/cm-scores",
         "/rankings?board=awards",
@@ -1171,12 +1198,10 @@ async fn community_pull_months_require_records_access() -> anyhow::Result<()> {
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn missing_or_expired_snapshots_never_trigger_a_community_scan() -> anyhow::Result<()> {
     let (app, user, db) = records_db().await?;
-    sqlx::raw_sql(
-        "UPDATE community_stat_snapshots SET refreshed_at = now() - interval '16 minutes';
-         DELETE FROM community_stat_snapshots WHERE name = 'activity-v1';",
-    )
-    .execute(&db)
-    .await?;
+    expire_snapshots(&db).await?;
+    sqlx::query("DELETE FROM community_stat_snapshots WHERE name = 'activity-v1'")
+        .execute(&db)
+        .await?;
 
     for path in [
         "/luck/1?kind=pulls",
@@ -1414,9 +1439,7 @@ async fn log_scores_read_only_the_prepared_snapshot() -> anyhow::Result<()> {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body, payload);
 
-    sqlx::query("UPDATE community_stat_snapshots SET refreshed_at = now() - interval '16 minutes'")
-        .execute(&db)
-        .await?;
+    expire_snapshots(&db).await?;
     let expired = send(app, "GET", "/log-scores", session_of(user), None).await;
     assert_eq!(expired.status, StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
@@ -1444,9 +1467,7 @@ async fn cm_scores_only_publish_aggregate_fields_from_a_fresh_snapshot() -> anyh
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body, expected);
 
-    sqlx::query("UPDATE community_stat_snapshots SET refreshed_at = now() - interval '16 minutes'")
-        .execute(&db)
-        .await?;
+    expire_snapshots(&db).await?;
     let expired = send(app, "GET", "/cm-scores", session_of(user), None).await;
     assert_eq!(expired.status, StatusCode::SERVICE_UNAVAILABLE);
     Ok(())

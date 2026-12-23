@@ -11,7 +11,15 @@ const DEFAULT_MAX_AGE_HOURS: i64 = 6;
 const DAILY_LOG_SCORES_MAX_AGE_HOURS: i64 = 48;
 
 fn l1_key(name: &str) -> String {
+    // Each current-thread integration test has its own temporary snapshot table.
+    #[cfg(test)]
+    let name = format!("{:?}:{name}", std::thread::current().id());
     format!("community_snapshot:{name}")
+}
+
+#[cfg(test)]
+pub(super) fn clear_test_snapshots() {
+    cache::invalidate_prefix(&l1_key(""));
 }
 
 // Never rebuild a missing snapshot in an HTTP request; read through L1 DashMap -> L2 Redis -> Postgres

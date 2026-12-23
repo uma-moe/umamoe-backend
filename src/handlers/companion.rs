@@ -6,6 +6,7 @@ mod competition_logs;
 mod loh;
 mod luck;
 mod population;
+mod profile_records;
 mod rankings;
 #[cfg(test)]
 mod records_tests;
@@ -13,6 +14,7 @@ mod replay_overview;
 mod replay_setup;
 mod replay_shares;
 mod rewards;
+mod run_privacy;
 mod scout_activity;
 mod training_history;
 mod training_logs;
@@ -81,6 +83,7 @@ pub fn public_router() -> Router<AppState> {
         .route("/training-benchmarks", get(benchmarks::benchmarks))
         .route("/population", get(population::get_population))
         .route("/training-logs", get(training_logs::public_logs))
+        .merge(profile_records::router())
         .route("/competition-logs", get(competition_logs::reports))
         .route("/competition-logs/events", get(competition_logs::events))
         .route("/rankings", get(rankings::rankings))
@@ -178,37 +181,83 @@ pub fn protected_router() -> Router<AppState> {
 
 // ── Public / Privacy-Checked Endpoints ───────────────────────────────────────
 
+const RUN_SHARE_CACHE_POLICY: &str = "private, no-store";
+
+async fn read_shared_run_log(
+    r2: &R2Client,
+    run: &TrainingRunRow,
+) -> Result<Option<serde_json::Value>, AppError> {
+    let Some(share_id) = &run.share_id else {
+        return Ok(None);
+    };
+    if run.share_scope != "full_replay" || !run.has_turn_log || run.run_mode != "manual" {
+        return Ok(None);
+    }
+    if !matches!(run.visibility.as_str(), "public" | "unlisted") {
+        return Ok(None);
+    }
+    if run.auto_shared {
+        if run.status != "completed" {
+            return Ok(None);
+        }
+        return fetch_run_turn_log_from_r2(r2, run).await;
+    }
+
+    let key = format!("runs/{share_id}.json.gz");
+    let Some(gz) = r2
+        .get_object(&r2.config.shares_bucket, &key)
+        .await
+        .map_err(map_r2_err)?
+    else {
+        return Ok(None);
+    };
+    let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+    let mut snapshot = serde_json::from_slice::<serde_json::Value>(&raw)
+        .map_err(|_| AppError::BadRequest("Unreadable run share".into()))?;
+    Ok(snapshot.get_mut("turn_log").map(serde_json::Value::take))
+}
+
 async fn get_public_run_share(
     _: RecordsViewer,
     State(state): State<AppState>,
     Path(share_id): Path<String>,
     Query(query): Query<IncludeLogQuery>,
-) -> Result<Json<PublicRunShareResponse>, AppError> {
-    let run = training_logs::detail(&state.db, training_logs::Detail::Shared(&share_id)).await?;
+) -> Result<Response, AppError> {
+    let mut run =
+        training_logs::detail(&state.db, training_logs::Detail::Shared(&share_id)).await?;
 
     let shares_base = shares_public_base_url(state.r2.as_deref());
     let cdn_url = format!("{shares_base}/runs/{share_id}.json.gz");
 
+    let has_turn_log = run.share_scope == "full_replay"
+        && run.has_turn_log
+        && run.turn_count > 0
+        && run.run_mode == "manual";
     let mut turn_log = None;
-    if query.include_log.unwrap_or(false) && run.share_scope == "full_replay" && run.has_turn_log {
+    if query.include_log.unwrap_or(false) && has_turn_log {
         if let Some(r2) = state.r2.as_deref() {
-            let snapshot_key = format!("runs/{share_id}.json.gz");
-            if let Some(gz) = r2
-                .get_object(&r2.config.shares_bucket, &snapshot_key)
-                .await
-                .map_err(map_r2_err)?
-            {
-                let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                    turn_log = parsed.get("turn_log").cloned();
-                }
-            } else {
-                turn_log = fetch_run_turn_log_from_r2(r2, &run).await?;
-            }
+            turn_log = read_shared_run_log(r2, &run).await?;
         }
     }
 
-    Ok(Json(PublicRunShareResponse {
+    // Older snapshots can still contain identity fields even when the owner chose redaction.
+    if run.redact_trainer {
+        for payload in [
+            &mut run.summary_metrics,
+            &mut run.final_stats,
+            &mut run.deck,
+            &mut run.parents,
+            &mut run.sparks,
+        ] {
+            run_privacy::redact_trainer(payload);
+        }
+
+        if let Some(log) = &mut turn_log {
+            run_privacy::redact_trainer(log);
+        }
+    }
+
+    let response = PublicRunShareResponse {
         share_id,
         run_id: run.run_id,
         account_id: (!run.redact_trainer).then_some(run.account_id),
@@ -218,7 +267,7 @@ async fn get_public_run_share(
         region: run.region,
         run_mode: run.run_mode,
         status: run.status,
-        has_turn_log: run.has_turn_log,
+        has_turn_log,
         turn_count: run.turn_count,
         visibility: run.visibility,
         share_scope: run.share_scope,
@@ -237,7 +286,12 @@ async fn get_public_run_share(
         completed_at: run.completed_at,
         cdn_url,
         turn_log,
-    }))
+    };
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, RUN_SHARE_CACHE_POLICY)],
+        Json(response),
+    )
+        .into_response())
 }
 
 async fn get_cm_results(
@@ -1109,6 +1163,53 @@ async fn get_trainees(
     Ok(Json(rows))
 }
 
+async fn pull_summary(
+    db: &sqlx::PgPool,
+    account: &str,
+    banner: Option<i32>,
+) -> Result<GachaSummary, sqlx::Error> {
+    let cached = sqlx::query_as::<_, GachaSummary>(
+        r#"
+        SELECT COALESCE(SUM(total_pulls), 0)::bigint AS total_pulls,
+               COALESCE(SUM(rarity_3_pulls), 0)::bigint AS ssr_or_3star_pulls,
+               COALESCE(SUM(rarity_2_pulls), 0)::bigint AS sr_or_2star_pulls,
+               COALESCE(SUM(pickup_pulls), 0)::bigint AS pickup_pulls,
+               COALESCE(SUM(free_pulls), 0)::bigint AS free_pulls
+        FROM trainer_gacha_banner_summary
+        WHERE account_id = $1 AND ($2::int IS NULL OR banner_id = $2)
+        "#,
+    )
+    .bind(account)
+    .bind(banner)
+    .fetch_one(db)
+    .await;
+
+    match cached {
+        Ok(row) if row.total_pulls > 0 => return Ok(row),
+        Ok(_) => {}
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => {}
+        Err(err) => return Err(err),
+    }
+
+    sqlx::query_as::<_, GachaSummary>(
+        r#"
+        SELECT
+            COUNT(*)::bigint AS total_pulls,
+            COUNT(*) FILTER (WHERE rarity >= 3)::bigint AS ssr_or_3star_pulls,
+            COUNT(*) FILTER (WHERE rarity = 2)::bigint AS sr_or_2star_pulls,
+            COUNT(*) FILTER (WHERE is_pickup)::bigint AS pickup_pulls,
+            COUNT(*) FILTER (WHERE is_free)::bigint AS free_pulls
+        FROM trainer_gacha_pulls
+        WHERE account_id = $1
+          AND ($2::int IS NULL OR banner_id = $2)
+        "#,
+    )
+    .bind(account)
+    .bind(banner)
+    .fetch_one(db)
+    .await
+}
+
 async fn get_gacha_pulls(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
@@ -1120,77 +1221,7 @@ async fn get_gacha_pulls(
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0).max(0);
 
-    #[derive(sqlx::FromRow)]
-    struct SummaryRow {
-        total_pulls: i64,
-        ssr_or_3star_pulls: i64,
-        sr_or_2star_pulls: i64,
-        pickup_pulls: i64,
-        free_pulls: i64,
-    }
-
-    let summary_fut = async {
-        let fast = sqlx::query_as::<_, SummaryRow>(
-            r#"
-            SELECT
-                COALESCE(SUM(total_pulls), 0)::bigint AS total_pulls,
-                COALESCE(SUM(rarity_3_pulls), 0)::bigint AS ssr_or_3star_pulls,
-                COALESCE(SUM(rarity_2_pulls), 0)::bigint AS sr_or_2star_pulls,
-                COALESCE(SUM(pickup_pulls), 0)::bigint AS pickup_pulls,
-                COALESCE(SUM(free_pulls), 0)::bigint AS free_pulls
-            FROM trainer_gacha_banner_summary
-            WHERE account_id = $1
-              AND ($2::int IS NULL OR banner_id = $2)
-            "#,
-        )
-        .bind(&account_id)
-        .bind(query.banner_id)
-        .fetch_one(&state.db)
-        .await;
-
-        match fast {
-            Ok(row) if row.total_pulls > 0 => Ok::<SummaryRow, sqlx::Error>(row),
-            Ok(_) => {
-                sqlx::query_as::<_, SummaryRow>(
-                    r#"
-                    SELECT
-                        COUNT(*)::bigint AS total_pulls,
-                        COUNT(*) FILTER (WHERE rarity >= 3)::bigint AS ssr_or_3star_pulls,
-                        COUNT(*) FILTER (WHERE rarity = 2)::bigint AS sr_or_2star_pulls,
-                        COUNT(*) FILTER (WHERE is_pickup)::bigint AS pickup_pulls,
-                        COUNT(*) FILTER (WHERE is_free)::bigint AS free_pulls
-                    FROM trainer_gacha_pulls
-                    WHERE account_id = $1
-                      AND ($2::int IS NULL OR banner_id = $2)
-                    "#,
-                )
-                .bind(&account_id)
-                .bind(query.banner_id)
-                .fetch_one(&state.db)
-                .await
-            }
-            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => {
-                sqlx::query_as::<_, SummaryRow>(
-                    r#"
-                    SELECT
-                        COUNT(*)::bigint AS total_pulls,
-                        COUNT(*) FILTER (WHERE rarity >= 3)::bigint AS ssr_or_3star_pulls,
-                        COUNT(*) FILTER (WHERE rarity = 2)::bigint AS sr_or_2star_pulls,
-                        COUNT(*) FILTER (WHERE is_pickup)::bigint AS pickup_pulls,
-                        COUNT(*) FILTER (WHERE is_free)::bigint AS free_pulls
-                    FROM trainer_gacha_pulls
-                    WHERE account_id = $1
-                      AND ($2::int IS NULL OR banner_id = $2)
-                    "#,
-                )
-                .bind(&account_id)
-                .bind(query.banner_id)
-                .fetch_one(&state.db)
-                .await
-            }
-            Err(err) => Err(err),
-        }
-    };
+    let summary_fut = pull_summary(&state.db, &account_id, query.banner_id);
 
     let pulls_fut = sqlx::query_as::<_, GachaPullEntry>(
         r#"
@@ -1209,17 +1240,11 @@ async fn get_gacha_pulls(
     .bind(offset)
     .fetch_all(&state.db);
 
-    let (summary_row, pulls) = tokio::try_join!(summary_fut, pulls_fut)?;
+    let (summary, pulls) = tokio::try_join!(summary_fut, pulls_fut)?;
 
     Ok(Json(GachaListResponse {
         account_id,
-        summary: GachaSummary {
-            total_pulls: summary_row.total_pulls,
-            ssr_or_3star_pulls: summary_row.ssr_or_3star_pulls,
-            sr_or_2star_pulls: summary_row.sr_or_2star_pulls,
-            pickup_pulls: summary_row.pickup_pulls,
-            free_pulls: summary_row.free_pulls,
-        },
+        summary,
         pulls,
     }))
 }
@@ -1476,7 +1501,7 @@ async fn update_run_share(
         sqlx::query(
             r#"
             UPDATE training_runs
-            SET visibility = 'private',
+            SET sharing_decided = TRUE, auto_shared = FALSE, visibility = 'private',
                 share_scope = $3,
                 redact_trainer = $4,
                 share_id = NULL,
@@ -1525,7 +1550,7 @@ async fn update_run_share(
         gz_bytes,
         "application/json",
         Some("gzip"),
-        Some("public, max-age=300"),
+        Some(RUN_SHARE_CACHE_POLICY),
     )
     .await
     .map_err(map_r2_err)?;
@@ -1533,7 +1558,7 @@ async fn update_run_share(
     sqlx::query(
         r#"
         UPDATE training_runs
-        SET visibility = $3,
+        SET sharing_decided = TRUE, auto_shared = FALSE, visibility = $3,
             share_scope = $4,
             redact_trainer = $5,
             share_id = $6,
@@ -1724,9 +1749,7 @@ async fn get_replay_detail(
                 })?;
             let course_hint = replay.course_id.and_then(|v| u32::try_from(v).ok());
             let race_hint = replay.race_id.and_then(|v| u32::try_from(v).ok());
-            Some(
-                replay_setup::reconstruct_payload(simulator, setup, course_hint, race_hint).await?,
-            )
+            Some(replay_setup::reconstruct_payload(simulator, setup, course_hint, race_hint).await?)
         } else {
             None
         }
@@ -2125,7 +2148,10 @@ async fn delete_companion_data(
             .await?;
         if exists {
             let sql = format!("DELETE FROM {optional_table} WHERE account_id = $1");
-            let res = sqlx::query(&sql).bind(&account_id).execute(&mut *tx).await?;
+            let res = sqlx::query(&sql)
+                .bind(&account_id)
+                .execute(&mut *tx)
+                .await?;
             deleted_postgres_rows += res.rows_affected();
         }
     }
@@ -2492,8 +2518,9 @@ async fn fetch_run_turn_log_from_r2(
             .map_err(map_r2_err)?
         {
             let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-            let parsed: serde_json::Value = serde_json::from_slice(&raw)
-                .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+            let parsed: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+                AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}"))
+            })?;
             return Ok(Some(parsed));
         }
     }
@@ -2529,8 +2556,8 @@ async fn fetch_run_turn_log_from_r2(
         keys.sort();
         if !keys.is_empty() {
             let bucket = r2.config.runs_bucket.as_str();
-            let mut indexed: Vec<(usize, serde_json::Value)> = stream::iter(
-                keys.into_iter().enumerate().map(|(idx, key)| async move {
+            let mut indexed: Vec<(usize, serde_json::Value)> =
+                stream::iter(keys.into_iter().enumerate().map(|(idx, key)| async move {
                     let gz = r2.get_object(bucket, &key).await.map_err(map_r2_err)?;
                     let Some(gz) = gz else {
                         return Ok::<Option<(usize, serde_json::Value)>, AppError>(None);
@@ -2539,16 +2566,15 @@ async fn fetch_run_turn_log_from_r2(
                     let parsed: serde_json::Value = serde_json::from_slice(&raw)
                         .map_err(|e| AppError::DatabaseError(format!("Corrupt turn JSON: {e}")))?;
                     Ok(Some((idx, parsed)))
-                }),
-            )
-            .buffer_unordered(16)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+                }))
+                .buffer_unordered(16)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             indexed.sort_by_key(|(idx, _)| *idx);
             let turns: Vec<serde_json::Value> = indexed.into_iter().map(|(_, v)| v).collect();
             return Ok(Some(serde_json::json!({
@@ -2632,17 +2658,11 @@ pub fn build_run_share_snapshot(
     run: &TrainingRunRow,
     turn_log: Option<&serde_json::Value>,
 ) -> serde_json::Value {
-    let account_id = if run.redact_trainer {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(run.account_id.clone())
-    };
     let mut obj = serde_json::json!({
         "v": 1,
         "kind": "training_run",
         "share_id": run.share_id,
         "run_id": run.run_id,
-        "account_id": account_id,
         "trained_chara_id": run.trained_chara_id,
         "card_id": run.card_id,
         "scenario_id": run.scenario_id,
@@ -2665,12 +2685,18 @@ pub fn build_run_share_snapshot(
     if let Some(metrics) = obj["summary_metrics"].as_object_mut() {
         metrics.remove("deck_limit_breaks");
         metrics.remove("talent_level");
+        metrics.remove("final_skill_ids");
     }
     if run.share_scope == "full_replay" {
         if let Some(log) = turn_log {
             obj["turn_log"] = log.clone();
         }
     }
+    if run.redact_trainer {
+        run_privacy::redact_trainer(&mut obj);
+    }
+
+    obj["account_id"] = serde_json::json!((!run.redact_trainer).then_some(&run.account_id));
     obj
 }
 
@@ -2735,6 +2761,7 @@ mod tests {
             format!("u/123456789012/runs/{run_mode}/2026-12/00000000-0000-0000-0000-000000000000");
         TrainingRunRow {
             run_id: Uuid::nil(),
+            auto_shared: false,
             account_id: "123456789012".to_string(),
             trained_chara_id: Some(42),
             card_id: Some(100101),
@@ -2797,6 +2824,7 @@ mod tests {
     fn run_share_snapshot_redacts_trainer_and_respects_scope() {
         let mut run = sample_run("manual", true);
         run.summary_metrics["talent_level"] = serde_json::json!(5);
+        run.summary_metrics["final_skill_ids"] = serde_json::json!([123]);
         run.summary_metrics["deck_limit_breaks"] =
             serde_json::json!([{"support_card_id": 30001,"limit_break_count": 4}]);
         let turn_log = serde_json::json!({"turns": [{"t": 1}]});
@@ -2824,6 +2852,27 @@ mod tests {
         let ind_snap = build_run_share_snapshot(&ind, None);
         assert_eq!(ind_snap["run_mode"], "independent");
         assert_eq!(ind_snap["turn_count"], 0);
+    }
+
+    #[test]
+    fn anonymous_snapshots_strip_identity_from_nested_fields_without_editing_owner_data() {
+        let mut run = sample_run("manual", true);
+        run.share_scope = "full_replay".into();
+        run.summary_metrics = json!({"player_label": "Private", "turns": 2});
+        run.parents = json!([{"viewer_id": 123, "card_id": 42}]);
+        let log = json!({"account_id": "123", "turns": [{"trainer_name": "Private", "t": 1}]});
+
+        let shared = build_run_share_snapshot(&run, Some(&log));
+
+        assert!(shared["account_id"].is_null());
+        assert_eq!(shared["summary_metrics"], json!({"turns": 2}));
+        assert_eq!(shared["parents"], json!([{"card_id": 42}]));
+        assert_eq!(shared["turn_log"], json!({"turns": [{"t": 1}]}));
+
+        run.redact_trainer = false;
+        let named = build_run_share_snapshot(&run, Some(&log));
+        assert_eq!(named["summary_metrics"]["player_label"], "Private");
+        assert_eq!(named["turn_log"], log);
     }
 
     #[test]
