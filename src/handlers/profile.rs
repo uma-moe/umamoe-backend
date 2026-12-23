@@ -295,7 +295,9 @@ pub async fn get_profile(
         if !show_cm {
             return Ok::<Option<Vec<crate::models::companion::CmResultEntry>>, AppError>(None);
         }
-        let rows = super::companion::cm_account_results(&state.db, &account_id, Some(50)).await?;
+        let rows =
+            super::companion::cm_account_results(&state.db, &account_id, Some(50), is_owner, true)
+                .await?;
         Ok((!rows.is_empty()).then_some(rows))
     };
 

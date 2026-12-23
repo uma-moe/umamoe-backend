@@ -1242,23 +1242,47 @@ async fn competition_logs_only_link_visible_claimed_reports() -> anyhow::Result<
 
     let hidden = send(app.clone(), "GET", "/loh/10", session_of(user), None).await;
     assert_eq!(hidden.status, StatusCode::FORBIDDEN);
+    let hidden_cm = send(app.clone(), "GET", "/cm/9", session_of(user), None).await;
+    assert_eq!(hidden_cm.status, StatusCode::FORBIDDEN);
 
-    for (kind, expected) in [("cm", vec![12, 10, 3, 1]), ("loh", vec![12, 9, 3, 1])] {
+    for (kind, expected) in [
+        ("cm", vec![13, 12, 11, 10, 9, 3, 1]),
+        ("loh", vec![12, 9, 3, 1]),
+    ] {
         let path = format!("/competition-logs/events?kind={kind}");
         let events = send(app.clone(), "GET", &path, session_of(user), None).await;
         assert_eq!(events.body, serde_json::json!(expected));
         let path = format!("/competition-logs?kind={kind}");
         let response = send(app.clone(), "GET", &path, session_of(user), None).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
-        let ids: Vec<_> = response
-            .body
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["event"].as_i64().unwrap())
-            .collect();
+        let rows = response.body.as_array().unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r["event"].as_i64().unwrap()).collect();
         assert_eq!(ids, expected);
+        if kind == "cm" {
+            for row in rows {
+                let event = row["event"].as_i64().unwrap();
+                if matches!(event, 13 | 11 | 9) {
+                    assert!(row["account_id"].is_null(), "{row}");
+                    assert!(row["name"].is_null(), "{row}");
+                    assert_eq!(row["anonymous"], true, "{row}");
+                    assert_eq!(row["cards"], serde_json::json!([]), "{row}");
+                } else {
+                    assert_eq!(row["account_id"], event.to_string(), "{row}");
+                    assert_eq!(row["anonymous"], false, "{row}");
+                }
+            }
+        }
     }
+
+    let search_hidden = send(
+        app.clone(),
+        "GET",
+        "/competition-logs?kind=cm&trainer=Player%209",
+        session_of(user),
+        None,
+    )
+    .await;
+    assert_eq!(search_hidden.body, serde_json::json!([]));
 
     let filtered = send(
         app.clone(),
@@ -1278,7 +1302,7 @@ async fn competition_logs_only_link_visible_claimed_reports() -> anyhow::Result<
     )
     .await;
     assert_eq!(page.body.as_array().unwrap().len(), 1);
-    assert_eq!(page.body[0]["event"], 10);
+    assert_eq!(page.body[0]["event"], 12);
 
     let meeting = &filtered.body[0];
     assert_eq!(meeting["final"], 1);
@@ -1327,7 +1351,7 @@ async fn competition_logs_filter_cups_by_region_before_paging() -> anyhow::Resul
     .execute(&db)
     .await?;
 
-    for (region, ids) in [("jp", vec![7, 6]), ("global", vec![9, 8, 7])] {
+    for (region, ids) in [("jp", vec![10, 7, 6]), ("global", vec![9, 8, 7])] {
         let path = format!("/competition-logs/events?kind=cm&region={region}");
         let events = send(app.clone(), "GET", &path, session_of(user), None).await;
         assert_eq!(events.body, serde_json::json!(ids));
@@ -1343,10 +1367,14 @@ async fn competition_logs_filter_cups_by_region_before_paging() -> anyhow::Resul
 
         if region == "jp" {
             assert_eq!(reports[0]["region"], "jp");
-            assert_eq!(reports[0]["account_id"], "3");
-            assert_eq!(reports[0]["rounds"], 2);
-            assert_eq!(reports[0]["wins"], 7);
-            assert_eq!(reports[0]["losses"], 3);
+            assert!(reports[0]["account_id"].is_null());
+            assert!(reports[0]["name"].is_null());
+            assert_eq!(reports[0]["anonymous"], true);
+            assert_eq!(reports[1]["region"], "jp");
+            assert_eq!(reports[1]["account_id"], "3");
+            assert_eq!(reports[1]["rounds"], 2);
+            assert_eq!(reports[1]["wins"], 7);
+            assert_eq!(reports[1]["losses"], 3);
         } else {
             assert_eq!(reports[0]["region"], serde_json::Value::Null);
             assert_eq!(reports[1]["region"], serde_json::Value::Null);
@@ -1358,7 +1386,7 @@ async fn competition_logs_filter_cups_by_region_before_paging() -> anyhow::Resul
     let page = send(
         app.clone(),
         "GET",
-        "/competition-logs?kind=cm&region=JP&limit=1&offset=1",
+        "/competition-logs?kind=cm&region=JP&limit=1&offset=2",
         session_of(user),
         None,
     )

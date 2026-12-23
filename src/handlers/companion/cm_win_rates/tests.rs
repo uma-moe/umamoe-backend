@@ -330,6 +330,7 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
             report = accepted.body;
             assert_eq!(report["replay_id"], json!(id));
             assert_eq!(report["replay_available"], true);
+            assert_eq!(report["race_details_visible"], true);
             assert_eq!(report["team_wins"], 381);
             assert!(report["dealt_team_wins"].is_null());
             assert_eq!(report["can_draw_moods"], true);
@@ -410,17 +411,23 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
     assert_eq!(count.load(Ordering::Relaxed), 7);
 
     let public = send(router.clone(), "GET", ENDPOINT, session_of(viewer), None).await;
-    assert_eq!(public.body.as_array().unwrap().len(), 1);
-    assert_eq!(public.body[0]["race_num"], 2);
-    assert_eq!(public.body[0]["replay_available"], false);
-    assert_eq!(public.body[0]["dealt_team_wins"], 600);
-    assert_eq!(public.body[0]["can_draw_moods"], false);
-    assert!(public.body[0].get("moods").is_none());
-    assert_eq!(public.body[0]["runners"].as_array().unwrap().len(), 9);
+    let public_rows = public.body.as_array().unwrap();
+    assert_eq!(public_rows.len(), 3);
+    for (idx, expected_race) in [1, 2, 3].into_iter().enumerate() {
+        assert_eq!(public_rows[idx]["race_num"], expected_race);
+        assert_eq!(public_rows[idx]["race_details_visible"], false);
+        assert_eq!(public_rows[idx]["replay_available"], false);
+        assert!(public_rows[idx].get("replay_id").is_none());
+        assert_eq!(public_rows[idx]["dealt_team_wins"], 600);
+        assert_eq!(public_rows[idx]["can_draw_moods"], false);
+        assert!(public_rows[idx].get("moods").is_none());
+        assert_eq!(public_rows[idx]["runners"], json!([]));
+    }
     let private = send(router.clone(), "GET", ENDPOINT, session_of(owner), None).await;
     assert_eq!(private.body[0], report);
     let owner_rows = outcomes(db, "42", Some(5), owner).await?;
     assert_eq!(owner_rows.len(), 3);
+    assert!(owner_rows.iter().all(|row| row.race_details_visible));
     assert!(!owner_rows[2].won);
     assert!(!owner_rows[2].replay_available);
     assert!(owner_rows[1].replay_available);
@@ -485,6 +492,12 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
         .bind(id)
         .execute(db)
         .await?;
+    let shared_view = send(router.clone(), "GET", ENDPOINT, session_of(viewer), None).await;
+    assert_eq!(shared_view.body[0]["race_details_visible"], true);
+    assert_eq!(shared_view.body[0]["replay_available"], true);
+    assert_eq!(shared_view.body[0]["runners"].as_array().unwrap().len(), 9);
+    assert_eq!(shared_view.body[1]["race_details_visible"], false);
+    assert_eq!(shared_view.body[1]["runners"], json!([]));
     assert_eq!(
         send(router.clone(), "GET", &playback, session_of(viewer), None)
             .await
@@ -495,6 +508,10 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
         .bind(id)
         .execute(db)
         .await?;
+    let redacted_view = send(router.clone(), "GET", ENDPOINT, session_of(viewer), None).await;
+    assert_eq!(redacted_view.body[0]["race_details_visible"], false);
+    assert_eq!(redacted_view.body[0]["replay_available"], false);
+    assert_eq!(redacted_view.body[0]["runners"], json!([]));
     assert_eq!(
         send(router.clone(), "GET", &playback, session_of(viewer), None)
             .await

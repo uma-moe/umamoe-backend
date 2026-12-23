@@ -240,26 +240,95 @@ async fn get_public_run_share(
 }
 
 async fn get_cm_results(
-    _: RecordsViewer,
+    RecordsViewer(viewer): RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
-    auth_user: Option<AuthenticatedUser>,
 ) -> Result<Json<Vec<CmResultEntry>>, AppError> {
-    enforce_section_visibility(&state, auth_user.as_ref(), &account_id, "cm_results").await?;
+    enforce_section_visibility(&state, Some(&viewer), &account_id, "cm_results").await?;
+    let is_owner = is_verified_owner(&state.db, Some(&viewer), &account_id).await?;
 
-    let rows = cm_account_results(&state.db, &account_id, None).await?;
+    let rows = cm_account_results(&state.db, &account_id, None, is_owner, true).await?;
     Ok(Json(rows))
+}
+
+async fn cm_replay_recaps(
+    db: &sqlx::PgPool,
+    account_id: &str,
+) -> Result<Vec<CmResultEntry>, sqlx::Error> {
+    let result = sqlx::query_as::<_, CmResultEntry>(
+        r#"
+        WITH account_region AS (
+            SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
+            FROM (VALUES ('global'), ('jp')) AS server(region)
+            WHERE EXISTS (
+                SELECT 1 FROM trainer_inventory_sync i
+                WHERE i.account_id = $1 AND i.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM trainer_loh_results l
+                WHERE l.account_id = $1 AND l.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM training_runs t
+                WHERE t.account_id = $1 AND t.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM trainer_play_rewards p
+                WHERE p.account_id = $1 AND p.region = server.region
+            )
+        )
+        SELECT $1::varchar AS account_id,
+               r.cm_id,
+               (SELECT region FROM account_region) AS region,
+               0::smallint AS round_no,
+               ''::varchar AS league,
+               NULL::varchar AS group_id,
+               LEAST(COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'true'), 32767)::smallint AS wins,
+               LEAST(COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'false'), 32767)::smallint AS losses,
+               NULL::smallint AS final_rank,
+               '[]'::jsonb AS team_json,
+               MIN(r.recorded_at) AS recorded_at,
+               MAX(r.updated_at) AS updated_at
+        FROM race_replays r
+        WHERE r.account_id = $1
+          AND r.race_kind IN ('cm', 'champions_meeting')
+          AND r.cm_id IS NOT NULL AND r.cm_id > 0
+          AND r.owner_overview IS NOT NULL
+          AND r.owner_overview ? 'won'
+          AND NOT EXISTS (
+              SELECT 1 FROM trainer_cm_results t
+              WHERE t.account_id = r.account_id AND t.cm_id = r.cm_id
+          )
+        GROUP BY r.cm_id
+        HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
+        ORDER BY r.cm_id DESC
+        "#,
+    )
+    .bind(account_id)
+    .fetch_all(db)
+    .await;
+
+    match result {
+        Ok(rows) => Ok(rows),
+        Err(sqlx::Error::Database(err))
+            if matches!(err.code().as_deref(), Some("42P01") | Some("42703")) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) async fn cm_account_results(
     db: &sqlx::PgPool,
     account_id: &str,
     limit: Option<i64>,
+    include_private_details: bool,
+    include_replay_fallback: bool,
 ) -> Result<Vec<CmResultEntry>, sqlx::Error> {
-    sqlx::query_as(
+    let mut rows = sqlx::query_as::<_, CmResultEntry>(
         r#"
         SELECT account_id, cm_id, region, round_no, league, group_id,
-               wins, losses, final_rank, team_json, recorded_at, updated_at
+               wins, losses, final_rank,
+               CASE WHEN $3 THEN team_json ELSE '[]'::jsonb END AS team_json,
+               recorded_at, updated_at
         FROM trainer_cm_results_with_region
         WHERE account_id = $1
         ORDER BY cm_id DESC, round_no DESC
@@ -268,8 +337,31 @@ pub(super) async fn cm_account_results(
     )
     .bind(account_id)
     .bind(limit)
+    .bind(include_private_details)
     .fetch_all(db)
-    .await
+    .await?;
+
+    if include_replay_fallback {
+        let fallbacks = cm_replay_recaps(db, account_id).await?;
+        if !fallbacks.is_empty() {
+            let existing: BTreeSet<i32> = rows.iter().map(|row| row.cm_id).collect();
+            for row in fallbacks {
+                if !existing.contains(&row.cm_id) {
+                    rows.push(row);
+                }
+            }
+            rows.sort_by(|a, b| {
+                b.cm_id
+                    .cmp(&a.cm_id)
+                    .then_with(|| b.round_no.cmp(&a.round_no))
+            });
+            if let Some(max_rows) = limit.and_then(|v| usize::try_from(v).ok()) {
+                rows.truncate(max_rows);
+            }
+        }
+    }
+
+    Ok(rows)
 }
 
 async fn get_achievements(
@@ -296,23 +388,26 @@ async fn get_achievements(
 }
 
 async fn get_cm_chara_stats(
-    _: RecordsViewer,
+    RecordsViewer(viewer): RecordsViewer,
     State(state): State<AppState>,
     Path(account_id): Path<String>,
-    auth_user: Option<AuthenticatedUser>,
 ) -> Result<Json<Vec<CmCharaStatEntry>>, AppError> {
-    enforce_section_visibility(&state, auth_user.as_ref(), &account_id, "cm_results").await?;
+    enforce_section_visibility(&state, Some(&viewer), &account_id, "cm_results").await?;
+    let is_owner = is_verified_owner(&state.db, Some(&viewer), &account_id).await?;
 
     let rows = sqlx::query_as::<_, CmCharaStatEntry>(
         r#"
         SELECT account_id, cm_id, trained_chara_id, card_id,
-               race_count, win_count, second_count, third_count, history_json, updated_at
+               race_count, win_count, second_count, third_count,
+               CASE WHEN $2 THEN history_json ELSE '[]'::jsonb END AS history_json,
+               updated_at
         FROM trainer_cm_chara_stats
         WHERE account_id = $1
         ORDER BY cm_id DESC, win_count DESC, trained_chara_id DESC
         "#,
     )
     .bind(&account_id)
+    .bind(is_owner)
     .fetch_all(&state.db)
     .await?;
 
@@ -1732,7 +1827,7 @@ async fn export_companion_data(
     .fetch_all(&state.db)
     .await?;
 
-    let cm_results = cm_account_results(&state.db, &account_id, None).await?;
+    let cm_results = cm_account_results(&state.db, &account_id, None, true, false).await?;
 
     let achievements = sqlx::query_as::<_, AchievementEntry>(
         "SELECT account_id, kind, item_id, meta_json, unlocked_at, updated_at FROM trainer_achievements WHERE account_id = $1 ORDER BY kind, item_id",
@@ -2045,26 +2140,31 @@ pub(crate) async fn require_owner(
     Ok(())
 }
 
+async fn is_verified_owner(
+    db: &sqlx::PgPool,
+    auth_user: Option<&AuthenticatedUser>,
+    account_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(user) = auth_user else {
+        return Ok(false);
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM linked_accounts \
+         WHERE user_id = $1 AND account_id = $2 AND verification_status = 'verified')",
+    )
+    .bind(user.user_id)
+    .bind(account_id)
+    .fetch_one(db)
+    .await
+}
+
 async fn enforce_section_visibility(
     state: &AppState,
     auth_user: Option<&AuthenticatedUser>,
     account_id: &str,
     section: &str,
 ) -> Result<(), AppError> {
-    let is_owner = if let Some(user) = auth_user {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM linked_accounts \
-             WHERE user_id = $1 AND account_id = $2 AND verification_status = 'verified')",
-        )
-        .bind(user.user_id)
-        .bind(account_id)
-        .fetch_one(&state.db)
-        .await?
-    } else {
-        false
-    };
-
-    if is_owner {
+    if is_verified_owner(&state.db, auth_user, account_id).await? {
         return Ok(());
     }
 

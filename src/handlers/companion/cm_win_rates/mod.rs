@@ -8,7 +8,9 @@ mod stored;
 #[cfg(test)]
 use capture::Upload;
 pub(crate) use stored::run as process_cm_uploads;
-pub(in crate::handlers::companion) use stored::{resolve_course_id, resolve_owner_gates_from_db};
+pub(in crate::handlers::companion) use stored::{
+    resolve_cm_id, resolve_course_id, resolve_owner_gates_from_db,
+};
 #[cfg(test)]
 mod tests;
 
@@ -66,18 +68,25 @@ pub(super) async fn outcomes(
     viewer: Uuid,
 ) -> Result<Vec<CmWinRate>, sqlx::Error> {
     let fast = sqlx::query_as(
-        "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won, w.runners,
+        "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won,
+                (w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)) AS race_details_visible,
+                CASE
+                    WHEN w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)
+                    THEN w.runners
+                    ELSE '[]'::jsonb
+                END AS runners,
                 w.user_id=$3 AND w.round_no < 3 AND w.dealt_team_wins IS NULL AND (
                     w.replay_input IS NOT NULL OR w.replay_id IS NOT NULL OR w.has_mood_draw_source
                 ) AS can_draw_moods,
                 CASE WHEN w.user_id=$3 THEN w.replay_id END AS replay_id,
-                w.replay_input IS NOT NULL AND (w.user_id=$3 OR w.replay_id IS NOT NULL) AS replay_available
+                w.replay_input IS NOT NULL AND (
+                    w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)
+                ) AS replay_available
          FROM trainer_cm_win_rates w
          JOIN linked_accounts l ON l.account_id=w.account_id AND l.user_id=w.user_id
          LEFT JOIN race_replays r ON r.replay_id=w.replay_id AND r.account_id=w.account_id
          WHERE w.account_id=$1 AND ($2::int IS NULL OR w.cm_id=$2)
            AND l.verification_status='verified'
-           AND (w.replay_id IS NULL OR w.user_id=$3 OR (r.visibility='public' AND NOT r.redact_trainer))
          ORDER BY w.cm_id DESC, w.round_no, w.race_num",
     )
     .bind(account)
@@ -90,7 +99,13 @@ pub(super) async fn outcomes(
         Ok(rows) => Ok(rows),
         Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
             sqlx::query_as(
-                "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won, w.runners,
+                "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won,
+                        (w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)) AS race_details_visible,
+                        CASE
+                            WHEN w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)
+                            THEN w.runners
+                            ELSE '[]'::jsonb
+                        END AS runners,
                         w.user_id=$3 AND w.round_no < 3 AND w.dealt_team_wins IS NULL AND (
                             w.replay_input IS NOT NULL OR w.replay_id IS NOT NULL OR EXISTS (
                                 SELECT 1 FROM trainer_cm_results t
@@ -102,13 +117,14 @@ pub(super) async fn outcomes(
                             )
                         ) AS can_draw_moods,
                         CASE WHEN w.user_id=$3 THEN w.replay_id END AS replay_id,
-                        w.replay_input IS NOT NULL AND (w.user_id=$3 OR w.replay_id IS NOT NULL) AS replay_available
+                        w.replay_input IS NOT NULL AND (
+                            w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)
+                        ) AS replay_available
                  FROM trainer_cm_win_rates w
                  JOIN linked_accounts l ON l.account_id=w.account_id AND l.user_id=w.user_id
                  LEFT JOIN race_replays r ON r.replay_id=w.replay_id AND r.account_id=w.account_id
                  WHERE w.account_id=$1 AND ($2::int IS NULL OR w.cm_id=$2)
                    AND l.verification_status='verified'
-                   AND (w.replay_id IS NULL OR w.user_id=$3 OR (r.visibility='public' AND NOT r.redact_trainer))
                  ORDER BY w.cm_id DESC, w.round_no, w.race_num",
             )
             .bind(account)
@@ -141,6 +157,7 @@ fn conflict() -> Response {
 async fn existing(db: &PgPool, lobby: &stored::Lobby) -> Result<Option<Response>, AppError> {
     let stored = sqlx::query_as::<_, CmWinRate>(
         "SELECT replay_id, cm_id, round_no, race_num, team_wins, dealt_team_wins, runs, won, runners,
+                TRUE AS race_details_visible,
                 round_no < 3 AND dealt_team_wins IS NULL AS can_draw_moods,
                 replay_input IS NOT NULL AS replay_available
          FROM trainer_cm_win_rates WHERE account_id = $1 AND user_id = $6 AND
@@ -278,6 +295,7 @@ async fn calculate(state: &AppState, mut lobby: stored::Lobby) -> Result<Respons
         race_num: lineup.race_num,
         runs: RUNS as i16,
         replay_available: upload.recorded_seed.is_some(),
+        race_details_visible: true,
         runners: sqlx::types::Json(upload.results()),
         team_wins: wins,
         dealt_team_wins: (lineup.round_no == 3).then_some(wins),

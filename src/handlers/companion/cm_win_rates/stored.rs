@@ -1,4 +1,5 @@
 use super::{calculate, capture::Upload, AppError, AppState, RUNNERS};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::{
@@ -8,7 +9,15 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CmScheduleCandidate {
+    cm_id: i32,
+    start_date: Option<i64>,
+    end_date: Option<i64>,
+}
+
 static COURSE_ID_CACHE: OnceLock<RwLock<HashMap<u32, u32>>> = OnceLock::new();
+static CM_ID_CACHE: OnceLock<RwLock<HashMap<u32, Vec<CmScheduleCandidate>>>> = OnceLock::new();
 static RESOURCES_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
 #[derive(Default)]
@@ -116,6 +125,151 @@ pub(in crate::handlers::companion) async fn resolve_course_id(
                     return Some(course);
                 }
             }
+        }
+    }
+
+    None
+}
+
+fn signed_number(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+}
+
+fn pick_cm_id(candidates: &[CmScheduleCandidate], recorded_at: DateTime<Utc>) -> Option<i32> {
+    match candidates {
+        [] => return None,
+        [only] => return Some(only.cm_id),
+        _ => {}
+    }
+
+    let ts = recorded_at.timestamp();
+    const WINDOW_TOLERANCE_SECS: i64 = 7 * 86_400;
+
+    if let Some(best) = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let start = candidate.start_date?;
+            let end = candidate.end_date.unwrap_or(start);
+            let low = start.min(end).saturating_sub(WINDOW_TOLERANCE_SECS);
+            let high = start.max(end).saturating_add(WINDOW_TOLERANCE_SECS);
+            if (low..=high).contains(&ts) {
+                let mid = start / 2 + end / 2;
+                Some((
+                    ts.abs_diff(mid),
+                    std::cmp::Reverse(candidate.cm_id),
+                    candidate.cm_id,
+                ))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|&(dist, rev_id, _)| (dist, rev_id))
+    {
+        return Some(best.2);
+    }
+
+    if let Some(best) = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let anchor = match (candidate.start_date, candidate.end_date) {
+                (Some(start), Some(end)) => start / 2 + end / 2,
+                (Some(start), None) => start,
+                (None, Some(end)) => end,
+                (None, None) => return None,
+            };
+            Some((
+                ts.abs_diff(anchor),
+                std::cmp::Reverse(candidate.cm_id),
+                candidate.cm_id,
+            ))
+        })
+        .min_by_key(|&(dist, rev_id, _)| (dist, rev_id))
+    {
+        return Some(best.2);
+    }
+
+    candidates.iter().map(|c| c.cm_id).max()
+}
+
+pub(in crate::handlers::companion) async fn resolve_cm_id(
+    race_instance_id: u32,
+    recorded_at: DateTime<Utc>,
+) -> Option<i32> {
+    if !(600_000..=609_999).contains(&race_instance_id) {
+        return None;
+    }
+    let cache = CM_ID_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(candidates) = guard.get(&race_instance_id) {
+            return pick_cm_id(candidates, recorded_at);
+        }
+    }
+
+    let client = RESOURCES_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+
+    let sql = format!(
+        "SELECT c.champions_id, MIN(s.start_date), MAX(s.end_date) \
+         FROM champions_race_condition c \
+         LEFT JOIN champions_schedule s ON s.id = c.champions_id \
+         WHERE c.race_instance_id = {race_instance_id} \
+         GROUP BY c.champions_id \
+         ORDER BY c.champions_id DESC"
+    );
+    for base in resources_urls() {
+        let Ok(mut url) = reqwest::Url::parse(&format!("{base}/resources/current/sql")) else {
+            continue;
+        };
+        url.query_pairs_mut().append_pair("sql", &sql);
+        let Ok(response) = client.get(url).send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(body) = response.json::<Value>().await else {
+            continue;
+        };
+        let Some(rows) = body.get("rows").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut candidates = Vec::new();
+        for row in rows {
+            let Some(cells) = row.as_array() else {
+                continue;
+            };
+            let Some(cm_id) = cells
+                .first()
+                .and_then(signed_number)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&v| v > 0)
+            else {
+                continue;
+            };
+            let start_date = cells.get(1).and_then(signed_number).filter(|&v| v > 0);
+            let end_date = cells.get(2).and_then(signed_number).filter(|&v| v > 0);
+            candidates.push(CmScheduleCandidate {
+                cm_id,
+                start_date,
+                end_date,
+            });
+        }
+        if !candidates.is_empty() {
+            if let Ok(mut guard) = cache.write() {
+                if guard.len() < 4096 {
+                    guard.insert(race_instance_id, candidates.clone());
+                }
+            }
+            return pick_cm_id(&candidates, recorded_at);
         }
     }
 
@@ -1165,5 +1319,41 @@ mod tests {
             resolve_matched_gates(&room_match_entrants, &HashSet::from([2_usize])),
             Some(vec![3])
         );
+    }
+
+    #[test]
+    fn pick_cm_id_resolves_unique_and_scheduled_cups() {
+        let recorded = DateTime::<Utc>::from_timestamp(1_760_000_000, 0).unwrap();
+        assert_eq!(pick_cm_id(&[], recorded), None);
+        assert_eq!(
+            pick_cm_id(
+                &[CmScheduleCandidate {
+                    cm_id: 24,
+                    start_date: None,
+                    end_date: None,
+                }],
+                recorded
+            ),
+            Some(24)
+        );
+        let candidates = [
+            CmScheduleCandidate {
+                cm_id: 12,
+                start_date: Some(1_730_000_000),
+                end_date: Some(1_730_500_000),
+            },
+            CmScheduleCandidate {
+                cm_id: 24,
+                start_date: Some(1_759_900_000),
+                end_date: Some(1_760_400_000),
+            },
+        ];
+        assert_eq!(pick_cm_id(&candidates, recorded), Some(24));
+
+        let much_later = DateTime::<Utc>::from_timestamp(1_790_000_000, 0).unwrap();
+        assert_eq!(pick_cm_id(&candidates, much_later), Some(24));
+
+        let much_earlier = DateTime::<Utc>::from_timestamp(1_720_000_000, 0).unwrap();
+        assert_eq!(pick_cm_id(&candidates, much_earlier), Some(12));
     }
 }
