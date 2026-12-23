@@ -280,7 +280,7 @@ jobs:
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "deploy/backend.compose.yml" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_COMPOSE_FILE"
           rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$local_companion_env" "$DEPLOY_USER@$DEPLOY_HOST:$remote_companion_env"
 
-          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
+          ssh -o LogLevel=ERROR -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
             "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$REMOTE_COMPOSE_FILE" "$APP_NETWORK_NAME" "$SEARCH_SERVICE_URL" "$ROUTER_IMAGE" "$USER_WRITES_DISABLED" "$DISABLE_DB_BACKGROUND_JOBS" "$DATABASE_MAX_CONNECTIONS" "$DATABASE_MIN_CONNECTIONS" "$DATABASE_ACQUIRE_TIMEOUT_SECONDS" "$remote_companion_env" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
@@ -384,7 +384,12 @@ jobs:
 
           new_container="${container_name}-${inactive_color}"
 
-          docker rm -f "$new_container" >/dev/null 2>&1 || true
+          if docker inspect "$new_container" >/dev/null 2>&1; then
+            prev_status="$(docker inspect --format '{{.State.Status}} restarting={{.State.Restarting}} restarts={{.RestartCount}} exit={{.State.ExitCode}}' "$new_container" 2>/dev/null || true)"
+            echo "Removing leftover inactive container $new_container ($prev_status)"
+            docker logs --tail=40 "$new_container" 2>&1 || true
+            docker rm -f "$new_container" >/dev/null 2>&1 || true
+          fi
 
           simulator_config_dir="/opt/umamoe-backend/simulator-beta"
           install -d -m 750 "$simulator_config_dir"
@@ -439,18 +444,25 @@ jobs:
           docker run "${docker_args[@]}" "$image_tag"
           rm -f "$companion_env_file"
 
-          # Allow startup migrations up to 15 minutes, plus health-check time.
-          for _ in $(seq 1 480); do
+          for attempt in $(seq 1 480); do
             running="$(docker inspect --format '{{.State.Running}}' "$new_container" 2>/dev/null || true)"
+            restarting="$(docker inspect --format '{{.State.Restarting}}' "$new_container" 2>/dev/null || true)"
+            restart_count="$(docker inspect --format '{{.RestartCount}}' "$new_container" 2>/dev/null || echo 0)"
             health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$new_container" 2>/dev/null || true)"
 
             if [ "$health" = "healthy" ]; then
               break
             fi
 
-            if [ "$running" != "true" ]; then
-              docker logs --tail=120 "$new_container" || true
+            if [ "$running" != "true" ] || [ "$restarting" = "true" ] || [ "${restart_count:-0}" -gt 0 ]; then
+              echo "Container $new_container failed during startup (running=$running restarting=$restarting restarts=$restart_count health=$health)" >&2
+              docker logs --tail=120 "$new_container" 2>&1 || true
               exit 1
+            fi
+
+            if [ $((attempt % 15)) -eq 0 ]; then
+              echo "Waiting for $new_container (attempt=${attempt}/480 health=${health})"
+              docker logs --tail=5 "$new_container" 2>&1 || true
             fi
 
             sleep 2
@@ -458,7 +470,7 @@ jobs:
 
           health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$new_container" 2>/dev/null || true)"
           if [ "$health" != "healthy" ]; then
-            docker logs --tail=120 "$new_container" || true
+            docker logs --tail=120 "$new_container" 2>&1 || true
             exit 1
           fi
 
@@ -700,7 +712,7 @@ jobs:
           rsync -az -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "deploy/backend.compose.yml" "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_COMPOSE_FILE"
           rsync -az --chmod=F600 -e "ssh -o LogLevel=ERROR -p $DEPLOY_PORT" "$local_companion_env" "$DEPLOY_USER@$DEPLOY_HOST:$remote_companion_env"
 
-          ssh -o LogLevel=ERROR -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
+          ssh -o LogLevel=ERROR -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -s' -- \
             "$remote_archive" "$IMAGE_TAG" "$CONTAINER_NAME" "$APP_PORT" "$INTERNAL_APP_PORT" "$HOST_PORT" "$ENV_FILE" "$REMOTE_COMPOSE_FILE" "$APP_NETWORK_NAME" "$SEARCH_SERVICE_URL" "$ROUTER_IMAGE" "$USER_WRITES_DISABLED" "$DISABLE_DB_BACKGROUND_JOBS" "$DATABASE_MAX_CONNECTIONS" "$DATABASE_MIN_CONNECTIONS" "$DATABASE_ACQUIRE_TIMEOUT_SECONDS" "$remote_companion_env" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
@@ -804,7 +816,12 @@ jobs:
 
           new_container="${container_name}-${inactive_color}"
 
-          docker rm -f "$new_container" >/dev/null 2>&1 || true
+          if docker inspect "$new_container" >/dev/null 2>&1; then
+            prev_status="$(docker inspect --format '{{.State.Status}} restarting={{.State.Restarting}} restarts={{.RestartCount}} exit={{.State.ExitCode}}' "$new_container" 2>/dev/null || true)"
+            echo "Removing leftover inactive container $new_container ($prev_status)"
+            docker logs --tail=40 "$new_container" 2>&1 || true
+            docker rm -f "$new_container" >/dev/null 2>&1 || true
+          fi
 
           simulator_config_dir="/opt/umamoe-backend/simulator-production"
           install -d -m 750 "$simulator_config_dir"
@@ -860,18 +877,25 @@ jobs:
           docker run "${docker_args[@]}" "$image_tag"
           rm -f "$companion_env_file"
 
-          # Allow startup migrations up to 15 minutes, plus health-check time.
-          for _ in $(seq 1 480); do
+          for attempt in $(seq 1 480); do
             running="$(docker inspect --format '{{.State.Running}}' "$new_container" 2>/dev/null || true)"
+            restarting="$(docker inspect --format '{{.State.Restarting}}' "$new_container" 2>/dev/null || true)"
+            restart_count="$(docker inspect --format '{{.RestartCount}}' "$new_container" 2>/dev/null || echo 0)"
             health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$new_container" 2>/dev/null || true)"
 
             if [ "$health" = "healthy" ]; then
               break
             fi
 
-            if [ "$running" != "true" ]; then
-              docker logs --tail=120 "$new_container" || true
+            if [ "$running" != "true" ] || [ "$restarting" = "true" ] || [ "${restart_count:-0}" -gt 0 ]; then
+              echo "Container $new_container failed during startup (running=$running restarting=$restarting restarts=$restart_count health=$health)" >&2
+              docker logs --tail=120 "$new_container" 2>&1 || true
               exit 1
+            fi
+
+            if [ $((attempt % 15)) -eq 0 ]; then
+              echo "Waiting for $new_container (attempt=${attempt}/480 health=${health})"
+              docker logs --tail=5 "$new_container" 2>&1 || true
             fi
 
             sleep 2
@@ -879,7 +903,7 @@ jobs:
 
           health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$new_container" 2>/dev/null || true)"
           if [ "$health" != "healthy" ]; then
-            docker logs --tail=120 "$new_container" || true
+            docker logs --tail=120 "$new_container" 2>&1 || true
             exit 1
           fi
 
