@@ -1,3 +1,31 @@
+CREATE OR REPLACE FUNCTION companion_default_visibility(trainer_id text)
+RETURNS text LANGUAGE sql STABLE AS $$
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM linked_accounts l
+            WHERE l.account_id = trainer_id
+              AND l.verification_status = 'verified'
+        ) THEN 'private'
+        WHEN EXISTS (
+            SELECT 1
+            FROM user_privacy_settings p
+            WHERE p.account_id = trainer_id
+              AND (
+                  p.profile_hidden
+                  OR p.hidden_sections && ARRAY['private_new_uploads', 'private_new_runs', 'private_new_replays']
+              )
+        ) THEN 'private'
+        WHEN EXISTS (
+            SELECT 1
+            FROM user_privacy_settings p
+            WHERE p.account_id = trainer_id
+              AND p.hidden_sections && ARRAY['unlisted_new_uploads', 'unlisted_new_runs', 'unlisted_new_replays']
+        ) THEN 'unlisted'
+        ELSE 'public'
+    END
+$$;
+
 CREATE OR REPLACE FUNCTION set_run_sharing_default() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.sharing_decided THEN
@@ -53,7 +81,7 @@ ALTER TABLE training_runs ENABLE TRIGGER training_run_sharing_default;
 ALTER TABLE race_replays ENABLE TRIGGER race_replay_sharing_default;
 
 WITH defaults AS MATERIALIZED (
-    SELECT account_id, companion_default_visibility(account_id) AS setting
+    SELECT DISTINCT account_id, companion_default_visibility(account_id) AS setting
     FROM linked_accounts
     WHERE verification_status = 'verified'
 ), backfill_runs AS (

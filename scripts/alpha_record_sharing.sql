@@ -4,7 +4,7 @@ ALTER TABLE training_runs ENABLE TRIGGER training_run_sharing_default;
 ALTER TABLE race_replays ENABLE TRIGGER race_replay_sharing_default;
 
 WITH defaults AS MATERIALIZED (
-    SELECT account_id, companion_default_visibility(account_id) AS setting
+    SELECT DISTINCT account_id, companion_default_visibility(account_id) AS setting
     FROM linked_accounts WHERE verification_status = 'verified'
 ), backfill_runs AS (
     UPDATE training_runs AS target
