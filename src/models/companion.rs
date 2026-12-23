@@ -76,17 +76,26 @@ pub struct SupportRosterEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraineeHintLevel {
+    pub skill_id: i32,
+    pub level: i16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct TrainerTraineeEntry {
     pub account_id: String,
     pub region: Region,
     pub card_id: i32,
     pub talent_level: i16,
+    pub rarity: Option<i16>,
+    pub hint_levels: Option<sqlx::types::Json<Vec<TraineeHintLevel>>>,
     pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct CmResultEntry {
+    pub region: Option<Region>,
     pub account_id: String,
     pub cm_id: i32,
     pub round_no: i16,
@@ -386,6 +395,33 @@ pub struct RecordAutomationAttestationRequest {
     pub policy_version: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CmRunnerResult {
+    pub frame_order: u8,
+    pub card_id: u32,
+    pub chara_id: u32,
+    pub team_id: u8,
+    pub is_self: bool,
+    pub rank: Option<u8>,
+    pub running_style: u8,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct CmWinRate {
+    pub replay_available: bool,
+    pub runners: sqlx::types::Json<Vec<CmRunnerResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_id: Option<Uuid>,
+    pub cm_id: i32,
+    pub round_no: i16,
+    pub race_num: i16,
+    pub team_wins: i16,
+    pub dealt_team_wins: Option<i16>,
+    pub can_draw_moods: bool,
+    pub runs: i16,
+    pub won: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CompanionExportBundle {
     pub account_id: String,
@@ -394,6 +430,7 @@ pub struct CompanionExportBundle {
     pub support_roster: Vec<SupportRosterEntry>,
     pub trainees: Vec<TrainerTraineeEntry>,
     pub cm_results: Vec<CmResultEntry>,
+    pub cm_win_rates: Vec<CmWinRate>,
     pub achievements: Vec<AchievementEntry>,
     pub gacha_pulls: Vec<GachaPullEntry>,
     pub training_runs: Vec<TrainingRunRow>,
@@ -465,6 +502,8 @@ pub struct LohResultEntry {
     pub league_score: i32,
     pub ranking: Option<i32>,
     pub perfect_league_score: Option<i32>,
+    pub wins: Option<i64>,
+    pub losses: Option<i64>,
     pub is_finalist: bool,
     pub hero_gauge: Option<i32>,
     pub hero_skill_id: Option<i32>,

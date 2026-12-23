@@ -11,9 +11,7 @@ use crate::borrow_key;
 use crate::club_rank::{monthly_club_rank_joins, monthly_club_rank_selects};
 use crate::errors::AppError;
 use crate::middleware::auth::AuthenticatedUser;
-use crate::models::companion::{
-    AchievementEntry, CmResultEntry, LohResultEntry, ProfileCompanionSummary,
-};
+use crate::models::companion::{AchievementEntry, ProfileCompanionSummary};
 use crate::models::profile::{
     BorrowStats, CircleHistoryEntry, CircleInfo, FanHistory, ProfileResponse, ProfileVisibility,
     TeamStadiumMember, TrainerInfo, VeteranCharacter,
@@ -378,26 +376,13 @@ pub async fn get_profile(
         veterans
     };
 
-    let records_visible = |section: &str| {
-        viewer.is_some() && (is_owner || !hidden.iter().any(|s| s == section))
-    };
+    let records_visible =
+        |section: &str| viewer.is_some() && (is_owner || !hidden.iter().any(|s| s == section));
 
     let cm_results = if !records_visible("cm_results") {
         None
     } else {
-        let rows = sqlx::query_as::<_, CmResultEntry>(
-            r#"
-            SELECT account_id, cm_id, round_no, league, group_id,
-                   wins, losses, final_rank, team_json, recorded_at, updated_at
-            FROM trainer_cm_results
-            WHERE account_id = $1
-            ORDER BY cm_id DESC, round_no DESC
-            LIMIT 50
-            "#,
-        )
-        .bind(&account_id)
-        .fetch_all(&state.db)
-        .await?;
+        let rows = super::companion::cm_account_results(&state.db, &account_id, Some(50)).await?;
         (!rows.is_empty()).then_some(rows)
     };
 
@@ -444,21 +429,7 @@ pub async fn get_profile(
     let loh_results = if !records_visible("loh_results") {
         None
     } else {
-        let rows = sqlx::query_as::<_, LohResultEntry>(
-            r#"
-            SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
-                   league_score, ranking, perfect_league_score, is_finalist,
-                   hero_gauge, hero_skill_id, honor_chara_id, team_name,
-                   own_team_json, final_info_json, updated_at
-            FROM trainer_loh_results
-            WHERE account_id = $1
-            ORDER BY heroes_id DESC
-            LIMIT 25
-            "#,
-        )
-        .bind(&account_id)
-        .fetch_all(&state.db)
-        .await?;
+        let rows = super::companion::loh_account_results(&state.db, &account_id, Some(25)).await?;
         (!rows.is_empty()).then_some(rows)
     };
 
