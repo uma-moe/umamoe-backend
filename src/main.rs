@@ -391,6 +391,9 @@ async fn main() -> anyhow::Result<()> {
             user_writes_disabled, db_background_jobs_disabled
         );
     } else {
+        tokio::spawn(companion::process_cm_uploads(state.clone()));
+        tokio::spawn(companion::process_replay_overviews(state.clone()));
+
         // Start background task to refresh materialized views every hour
         tokio::spawn(refresh_stats_task(pool.clone()));
 

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use super::community_stats::snapshot_optional;
 use crate::{cache, errors::AppError, models::region::Region, AppState};
 
 pub(super) const MIN_TRAINERS: i64 = 10;
@@ -35,7 +36,6 @@ pub(super) struct Population {
 
 impl Population {
     fn from_counts(rows: Vec<(Option<i32>, i64)>) -> Self {
-        // The empty grouping set counts each participating trainer once across all items.
         let total = rows
             .iter()
             .find(|(id, _)| id.is_none())
@@ -64,17 +64,33 @@ pub(super) async fn get_population(
         Region::Global => "global",
         Region::Jp => "jp",
     };
+    let snapshot_name = match query.kind {
+        Category::Title => "population-v1:title:all".to_string(),
+        Category::Trophy => "population-v1:trophy:all".to_string(),
+        Category::Mission => "population-v1:mission:all".to_string(),
+        Category::Trainee => format!("population-v1:trainee:{region}"),
+        Category::Support => format!("population-v1:support:{region}"),
+    };
+
+    if let Some(precomputed) = snapshot_optional::<Population>(&state, &snapshot_name).await? {
+        return Ok(Json(precomputed));
+    }
+
     let (source, filter) = match query.kind {
         Category::Title | Category::Trophy => (
             "SELECT account_id, item_id FROM trainer_achievements WHERE kind = $1",
-            if matches!(query.kind, Category::Title) { "title" } else { "trophy" },
+            if matches!(query.kind, Category::Title) {
+                "title"
+            } else {
+                "trophy"
+            },
         ),
         Category::Mission => (
             r#"SELECT account_id,item_id,CASE
                 WHEN meta_json ? 'completed' THEN meta_json->>'completed'='true'
                 ELSE NOT (meta_json ? 'progress') END AS earned
                FROM trainer_achievements WHERE kind='achievement' AND meta_json->>'category'=$1"#,
-            "mission"
+            "mission",
         ),
         Category::Trainee => (
             "SELECT account_id, card_id AS item_id FROM trainer_trainees WHERE region = $1",
@@ -94,7 +110,6 @@ pub(super) async fn get_population(
         query.kind,
         Category::Title | Category::Trophy | Category::Mission
     );
-    // In-progress missions count towards the population, never the number of finishers.
     let item = if matches!(query.kind, Category::Mission) {
         "CASE WHEN earned THEN item_id END"
     } else {

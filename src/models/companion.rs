@@ -19,6 +19,9 @@ pub struct CompanionSyncPrefs {
     pub sync_events: bool,
     #[serde(default = "default_true")]
     pub sync_trainees: bool,
+    #[serde(default = "default_true")]
+    #[sqlx(default)]
+    pub sync_economy: bool,
     pub allow_anon_aggregates: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -37,6 +40,7 @@ impl CompanionSyncPrefs {
             sync_loh_results: true,
             sync_events: true,
             sync_trainees: true,
+            sync_economy: true,
             allow_anon_aggregates: true,
             updated_at: Utc::now(),
         }
@@ -62,6 +66,8 @@ pub struct UpdateCompanionSyncPrefsRequest {
     pub sync_events: bool,
     #[serde(default = "default_true")]
     pub sync_trainees: bool,
+    #[serde(default = "default_true")]
+    pub sync_economy: bool,
     pub allow_anon_aggregates: bool,
 }
 
@@ -76,17 +82,26 @@ pub struct SupportRosterEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraineeHintLevel {
+    pub skill_id: i32,
+    pub level: i16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct TrainerTraineeEntry {
     pub account_id: String,
     pub region: Region,
     pub card_id: i32,
     pub talent_level: i16,
+    pub rarity: Option<i16>,
+    pub hint_levels: Option<sqlx::types::Json<Vec<TraineeHintLevel>>>,
     pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct CmResultEntry {
+    pub region: Option<Region>,
     pub account_id: String,
     pub cm_id: i32,
     pub round_no: i16,
@@ -164,10 +179,25 @@ pub struct TrainingRunRow {
     pub r2_key: Option<String>,
     pub r2_prefix: Option<String>,
     pub r2_turns_prefix: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r2_log_key: Option<String>,
     pub r2_archived_key: Option<String>,
     pub r2_size_bytes: Option<i64>,
     pub rank_score: Option<i64>,
     pub luck_score: Option<f64>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical_log_score: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical_log_score_runs: Option<i32>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_log_score: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_score_locked_at: Option<DateTime<Utc>>,
     pub final_stats: serde_json::Value,
     pub deck: serde_json::Value,
     pub parents: serde_json::Value,
@@ -303,6 +333,14 @@ pub struct PublicRunShareResponse {
     pub redact_trainer: bool,
     pub rank_score: Option<i64>,
     pub luck_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical_log_score: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical_log_score_runs: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_log_score: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_score_locked_at: Option<DateTime<Utc>>,
     pub final_stats: serde_json::Value,
     pub deck: serde_json::Value,
     pub parents: serde_json::Value,
@@ -386,6 +424,33 @@ pub struct RecordAutomationAttestationRequest {
     pub policy_version: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CmRunnerResult {
+    pub frame_order: u8,
+    pub card_id: u32,
+    pub chara_id: u32,
+    pub team_id: u8,
+    pub is_self: bool,
+    pub rank: Option<u8>,
+    pub running_style: u8,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+pub struct CmWinRate {
+    pub replay_available: bool,
+    pub runners: sqlx::types::Json<Vec<CmRunnerResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_id: Option<Uuid>,
+    pub cm_id: i32,
+    pub round_no: i16,
+    pub race_num: i16,
+    pub team_wins: i16,
+    pub dealt_team_wins: Option<i16>,
+    pub can_draw_moods: bool,
+    pub runs: i16,
+    pub won: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CompanionExportBundle {
     pub account_id: String,
@@ -394,6 +459,7 @@ pub struct CompanionExportBundle {
     pub support_roster: Vec<SupportRosterEntry>,
     pub trainees: Vec<TrainerTraineeEntry>,
     pub cm_results: Vec<CmResultEntry>,
+    pub cm_win_rates: Vec<CmWinRate>,
     pub achievements: Vec<AchievementEntry>,
     pub gacha_pulls: Vec<GachaPullEntry>,
     pub training_runs: Vec<TrainingRunRow>,
@@ -465,6 +531,8 @@ pub struct LohResultEntry {
     pub league_score: i32,
     pub ranking: Option<i32>,
     pub perfect_league_score: Option<i32>,
+    pub wins: Option<i64>,
+    pub losses: Option<i64>,
     pub is_finalist: bool,
     pub hero_gauge: Option<i32>,
     pub hero_skill_id: Option<i32>,
@@ -649,4 +717,81 @@ pub struct CompanionSessionSummary {
 #[derive(Debug, Default, Deserialize)]
 pub struct ListCompanionSessionsQuery {
     pub include_revoked: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct TrainingRunDerivedEntry {
+    pub run_id: Uuid,
+    pub schema_version: i16,
+    pub luck_summary: serde_json::Value,
+    pub race_receipts: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EconomyQuery {
+    pub region: Option<String>,
+    pub days: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EconomyBalancesRow {
+    pub account_id: String,
+    pub region: String,
+    pub carats_free: Option<i64>,
+    pub carats_paid: Option<i64>,
+    pub monies: Option<i64>,
+    pub support_points: Option<i64>,
+    pub friend_points: Option<i64>,
+    pub club_points: Option<i64>,
+    pub tp: Option<i32>,
+    pub max_tp: Option<i32>,
+    pub tp_max_recovery_time: Option<i64>,
+    pub rp: Option<i32>,
+    pub max_rp: Option<i32>,
+    pub rp_max_recovery_time: Option<i64>,
+    pub fans: Option<i64>,
+    pub items_json: serde_json::Value,
+    pub observed_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct EconomyDailyRow {
+    pub day: chrono::NaiveDate,
+    pub carats_free_in: i64,
+    pub carats_free_out: i64,
+    pub carats_paid_in: i64,
+    pub carats_paid_out: i64,
+    pub monies_in: i64,
+    pub monies_out: i64,
+    pub support_points_in: i64,
+    pub support_points_out: i64,
+    pub friend_points_in: i64,
+    pub friend_points_out: i64,
+    pub club_points_in: i64,
+    pub club_points_out: i64,
+    pub tp_used: i64,
+    pub tp_recovered: i64,
+    pub tp_resets: i32,
+    pub tp_resets_carats: i32,
+    pub tp_resets_item: i32,
+    pub rp_used: i64,
+    pub rp_recovered: i64,
+    pub rp_resets: i32,
+    pub rp_resets_carats: i32,
+    pub rp_resets_item: i32,
+    pub fans_gained: i64,
+    pub items_in_json: serde_json::Value,
+    pub items_out_json: serde_json::Value,
+    pub carat_deltas_json: serde_json::Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EconomyResponse {
+    pub account_id: String,
+    pub region: String,
+    pub balances: Option<EconomyBalancesRow>,
+    pub daily: Vec<EconomyDailyRow>,
 }
