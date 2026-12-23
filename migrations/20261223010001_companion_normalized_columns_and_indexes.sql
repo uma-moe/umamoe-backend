@@ -132,7 +132,7 @@ WHERE r.account_id = i.account_id
 
 CREATE OR REPLACE VIEW trainer_cm_results_with_region AS
 SELECT account_id, cm_id, round_no, league, group_id, wins, losses,
-       final_rank, team_json, recorded_at, updated_at, region
+       final_rank, team_json, recorded_at, updated_at, region::varchar AS region
 FROM trainer_cm_results;
 
 ALTER TABLE trainer_cm_chara_stats
