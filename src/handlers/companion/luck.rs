@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
 
-use super::{community_stats::snapshot, require_owner};
+use super::{community_stats::snapshot, profile_records, require_owner, training_logs};
 use crate::{errors::AppError, AppState};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -103,27 +103,38 @@ fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
 }
 
 impl Kind {
-    fn raw_source(self) -> &'static str {
+    fn source(self, view: View) -> String {
         match self {
-            Self::Pulls => {
-                r#"
+            Self::Pulls => r#"
                 SELECT account_id, banner_id AS group_id, gacha_type AS metric,
                        '' AS mode, '' AS region, rarity = 3 AS hit, (rarity = 2)::int AS second_tier
                 FROM trainer_gacha_pulls
                 WHERE rarity IN (1, 2, 3) AND gacha_type IN ('character', 'support')
             "#
-            }
+            .to_string(),
             Self::Training => {
-                r#"
-                SELECT account_id, scenario_id AS group_id, metric, run_mode AS mode,
-                       region, stars = '3' AS hit, NULL::int AS second_tier
-                FROM training_runs
+                let shared = match view {
+                    View::Owner => String::new(),
+                    View::Visitor => format!(
+                        "AND {} AND {}",
+                        training_logs::DISCOVERABLE_RUN,
+                        training_logs::IDENTIFIED_TRAINER,
+                    ),
+                };
+                format!(
+                    r#"
+                SELECT r.account_id, r.scenario_id AS group_id, metric, r.run_mode AS mode,
+                       r.region, stars = '3' AS hit, NULL::int AS second_tier
+                FROM training_runs r
+                LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+                LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
                 CROSS JOIN LATERAL (VALUES
                     ('blue', sparks->>'blue_stars'),
                     ('pink', sparks->>'pink_stars')
                 ) AS spark(metric, stars)
-                WHERE status = 'completed' AND stars IN ('1', '2', '3')
+                WHERE r.status = 'completed' AND stars IN ('1', '2', '3') {shared}
             "#
+                )
             }
         }
     }
@@ -189,9 +200,17 @@ impl Kind {
         }
     }
 
-    async fn personal(self, db: &PgPool, account: &str) -> Result<Vec<Sample>, AppError> {
-        if let Some(rolled) = self.personal_from_rollups(db, account).await? {
-            return Ok(rolled);
+    async fn personal(
+        self,
+        db: &PgPool,
+        account: &str,
+        view: View,
+    ) -> Result<Vec<Sample>, AppError> {
+        // Training rollups include the owner's private runs.
+        if matches!(view, View::Owner) || matches!(self, Self::Pulls) {
+            if let Some(rolled) = self.personal_from_rollups(db, account).await? {
+                return Ok(rolled);
+            }
         }
 
         let sql = format!(
@@ -204,11 +223,30 @@ impl Kind {
             GROUP BY group_id, metric, mode, region
             ORDER BY group_id DESC, metric, mode, region
         "#,
-            self.raw_source()
+            self.source(view)
         );
 
         Ok(sqlx::query_as(&sql).bind(account).fetch_all(db).await?)
     }
+}
+
+enum View {
+    Owner,
+    Visitor,
+}
+
+pub(super) async fn public_luck(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<LuckQuery>,
+    _: super::RecordsViewer,
+) -> Result<Json<Comparison>, AppError> {
+    let section = match query.kind {
+        Kind::Pulls => "pulls",
+        Kind::Training => "rolling_luck",
+    };
+    profile_records::require_visible(&state.db, &account_id, section).await?;
+    compare(&state, &account_id, query.kind, View::Visitor).await
 }
 
 pub(super) async fn get_luck(
@@ -218,7 +256,16 @@ pub(super) async fn get_luck(
     super::RecordsViewer(auth_user): super::RecordsViewer,
 ) -> Result<Json<Comparison>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let personal = query.kind.personal(&state.db, &account_id).await?;
+    compare(&state, &account_id, query.kind, View::Owner).await
+}
+
+async fn compare(
+    state: &AppState,
+    account: &str,
+    kind: Kind,
+    view: View,
+) -> Result<Json<Comparison>, AppError> {
+    let personal = kind.personal(&state.db, account, view).await?;
     if personal.is_empty() {
         return Ok(Json(Comparison {
             personal,
@@ -226,11 +273,11 @@ pub(super) async fn get_luck(
         }));
     }
 
-    let key = match query.kind {
+    let key = match kind {
         Kind::Pulls => "pulls-v1",
         Kind::Training => "training-v1",
     };
-    let mut community: Community = snapshot(&state, key).await?;
+    let mut community: Community = snapshot(state, key).await?;
     community.match_personal_groups(&personal);
 
     Ok(Json(Comparison {

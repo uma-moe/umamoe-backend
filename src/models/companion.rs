@@ -147,7 +147,7 @@ pub struct GachaListQuery {
     pub offset: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct GachaSummary {
     pub total_pulls: i64,
     pub ssr_or_3star_pulls: i64,
@@ -203,6 +203,9 @@ pub struct TrainingRunRow {
     pub parents: serde_json::Value,
     pub sparks: serde_json::Value,
     pub summary_metrics: serde_json::Value,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub auto_shared: bool,
     pub share_id: Option<String>,
     pub visibility: String,
     pub share_scope: String,
@@ -286,6 +289,9 @@ pub struct RaceReplayRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sim_status: Option<String>,
     pub summary: serde_json::Value,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub auto_shared: bool,
     pub share_id: Option<String>,
     pub visibility: String,
     pub redact_trainer: bool,

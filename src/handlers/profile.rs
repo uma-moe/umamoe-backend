@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, State},
-    response::Json,
+    http::header::CACHE_CONTROL,
+    response::{IntoResponse, Json},
     routing::{get, put},
     Router,
 };
@@ -496,11 +497,7 @@ pub async fn get_profile(
     } else {
         None
     };
-    let support_card = if show_support {
-        raw_support_card
-    } else {
-        None
-    };
+    let support_card = if show_support { raw_support_card } else { None };
 
     let mut response = ProfileResponse {
         trainer,
@@ -570,13 +567,43 @@ async fn get_veteran(
     Ok(Json(veteran))
 }
 
+// Older clients stored separate defaults. Keep the more restrictive choice for both.
+fn normalize_upload_visibility(sections: &mut Vec<String>, is_owner: bool) {
+    let mut private = false;
+    let mut unlisted = false;
+    sections.retain(|section| {
+        match section.as_str() {
+            "private_new_uploads" | "private_new_runs" | "private_new_replays" => private = true,
+            "unlisted_new_uploads" | "unlisted_new_runs" | "unlisted_new_replays" => {
+                unlisted = true
+            }
+            _ => return true,
+        }
+        false
+    });
+
+    if !is_owner {
+        return;
+    }
+
+    if private {
+        sections.push("private_new_uploads".into());
+    } else if unlisted {
+        sections.push("unlisted_new_uploads".into());
+    }
+}
+
 /// GET /api/v4/user/profile/:account_id/visibility
 async fn get_visibility(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
-) -> Result<Json<ProfileVisibility>, AppError> {
-    let vis = get_privacy_settings(&state.db, &account_id).await?;
-    Ok(Json(vis))
+    auth_user: Option<AuthenticatedUser>,
+) -> Result<impl IntoResponse, AppError> {
+    let mut visibility = get_privacy_settings(&state.db, &account_id).await?;
+    let is_owner = check_is_owner(&state.db, auth_user.as_ref(), &account_id).await?;
+    normalize_upload_visibility(&mut visibility.hidden_sections, is_owner);
+
+    Ok(([(CACHE_CONTROL, "private, no-store")], Json(visibility)))
 }
 
 /// PUT /api/v4/user/profile/:account_id/visibility
@@ -584,7 +611,7 @@ async fn update_visibility(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
     auth_user: AuthenticatedUser,
-    Json(body): Json<ProfileVisibility>,
+    Json(mut body): Json<ProfileVisibility>,
 ) -> Result<Json<ProfileVisibility>, AppError> {
     let is_owner = check_is_owner(&state.db, Some(&auth_user), &account_id).await?;
     if !is_owner {
@@ -593,6 +620,7 @@ async fn update_visibility(
         ));
     }
 
+    normalize_upload_visibility(&mut body.hidden_sections, is_owner);
     sqlx::query(
         r#"INSERT INTO user_privacy_settings (account_id, profile_hidden, hidden_sections)
            VALUES ($1, $2, $3)

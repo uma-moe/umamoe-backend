@@ -1,3 +1,4 @@
+use super::training_logs::{DISCOVERABLE_RUN, FULL_REPLAY, IDENTIFIED_TRAINER};
 use super::{fetch_run_turn_log_from_r2, require_owner, AppError, AppState, TrainingRunRow};
 use crate::models::companion::TrainingRunDerivedEntry;
 use axum::{
@@ -34,6 +35,66 @@ fn parse_ids_with_limit(value: &str, max_len: usize) -> Result<Vec<Uuid>, AppErr
 
 fn parse_ids(value: &str) -> Result<Vec<Uuid>, AppError> {
     parse_ids_with_limit(value, MAX_RAW_HISTORY_IDS)
+}
+
+pub(super) async fn public_history(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<HistoryQuery>,
+    _: super::RecordsViewer,
+) -> Result<Json<BTreeMap<String, Option<Value>>>, AppError> {
+    super::profile_records::require_visible(&state.db, &account_id, "rolling_luck").await?;
+    let mut ids = BTreeSet::new();
+    for token in query.ids.split(',') {
+        if token.is_empty()
+            || token.len() > 32
+            || !token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err(AppError::BadRequest("Invalid shared run ID".into()));
+        }
+        if !ids.insert(token) || ids.len() > MAX_RAW_HISTORY_IDS {
+            return Err(AppError::BadRequest(
+                "Choose up to five distinct shared logs".into(),
+            ));
+        }
+    }
+
+    let sql = format!(
+        "SELECT r.* FROM training_runs r
+         LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+         LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+         WHERE r.account_id = $1 AND r.share_id = ANY($2) AND r.status = 'completed'
+           AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
+    );
+    let rows = sqlx::query_as::<_, TrainingRunRow>(&sql)
+        .bind(account_id)
+        .bind(ids.into_iter().collect::<Vec<_>>())
+        .fetch_all(&state.db)
+        .await?;
+
+    if rows.is_empty() {
+        return Ok(Json(BTreeMap::new()));
+    }
+
+    let r2 = state
+        .r2
+        .as_deref()
+        .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
+    let mut logs = stream::iter(rows)
+        .map(|run| async move {
+            let log = super::read_shared_run_log(r2, &run).await;
+            (run.share_id, log)
+        })
+        .buffer_unordered(2);
+    let mut result = BTreeMap::new();
+    while let Some((id, log)) = logs.next().await {
+        if let Some(id) = id {
+            result.insert(id, log?);
+        }
+    }
+    Ok(Json(result))
 }
 
 pub(super) async fn history(
@@ -106,7 +167,10 @@ pub(super) async fn derived(
         Err(err) => return Err(err.into()),
     };
 
-    let map = rows.into_iter().map(|entry| (entry.run_id, entry)).collect();
+    let map = rows
+        .into_iter()
+        .map(|entry| (entry.run_id, entry))
+        .collect();
     Ok(Json(map))
 }
 
