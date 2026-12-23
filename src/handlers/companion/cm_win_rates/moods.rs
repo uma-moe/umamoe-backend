@@ -91,6 +91,7 @@ pub(in crate::handlers::companion) async fn draw_moods(
     require_owner(&state, &owner, &account).await?;
     let mut race = sqlx::query_as::<_, StoredRace>(
         "SELECT cm_id, round_no, race_num, replay_id, team_wins, dealt_team_wins, runs, won,
+                TRUE AS race_details_visible,
                 runners, replay_input, replay_input IS NOT NULL AS replay_available,
                 round_no < 3 AND dealt_team_wins IS NULL AS can_draw_moods
          FROM trainer_cm_win_rates

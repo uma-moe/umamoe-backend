@@ -28,7 +28,7 @@ pub(super) struct Filter {
 
 #[derive(Serialize, sqlx::FromRow)]
 pub(super) struct Report {
-    account_id: String,
+    account_id: Option<String>,
     name: Option<String>,
     event: i32,
     updated_at: chrono::DateTime<chrono::Utc>,
@@ -52,7 +52,7 @@ struct CompetitionEventsSnapshot {
     loh: RegionEvents,
 }
 
-const ELIGIBLE: &str = r#"
+const LOH_ELIGIBLE: &str = r#"
     LEFT JOIN trainer t ON t.account_id = r.account_id
     LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
     LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
@@ -65,43 +65,35 @@ const ELIGIBLE: &str = r#"
       AND NOT COALESCE($1 = ANY(p.hidden_sections), FALSE)
 "#;
 
-struct CompetitionSource {
-    table: &'static str,
-    event: &'static str,
-    section: &'static str,
-    result_columns: &'static str,
-    finalist_filter: &'static str,
-    runners: &'static str,
-    runner_wins: &'static str,
-    team_record: &'static str,
-}
-
-impl Competition {
-    fn source(self) -> CompetitionSource {
-        match self {
-            Self::Cm => CompetitionSource {
-                table: "trainer_cm_results_with_region",
-                event: "cm_id",
-                section: "cm_results",
-                result_columns: MEETINGS,
-                finalist_filter: "GROUP BY r.account_id, t.name, r.cm_id, r.region HAVING NOT $5 OR MAX(r.final_rank) > 0",
-                runners: "trainer_cm_chara_stats",
-                runner_wins: "win_count",
-                team_record: "",
-            },
-            Self::Loh => CompetitionSource {
-                table: "trainer_loh_results",
-                event: "heroes_id",
-                section: "loh_results",
-                result_columns: LEAGUES,
-                finalist_filter: "AND (NOT $5 OR r.is_finalist OR r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$')",
-                runners: "trainer_loh_chara_stats",
-                runner_wins: "rank_count_1",
-                team_record: loh::TEAM_RECORD,
-            },
-        }
-    }
-}
+const REPLAY_REGIONS_CTE: &str = r#"
+    replay_regions AS (
+        SELECT rr.account_id,
+               CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
+        FROM (
+            SELECT DISTINCT account_id
+            FROM race_replays
+            WHERE race_kind IN ('cm', 'champions_meeting')
+              AND cm_id IS NOT NULL AND cm_id > 0
+              AND owner_overview IS NOT NULL
+              AND owner_overview ? 'won'
+        ) rr
+        CROSS JOIN (VALUES ('global'), ('jp')) AS server(region)
+        WHERE EXISTS (
+            SELECT 1 FROM trainer_inventory_sync i
+            WHERE i.account_id = rr.account_id AND i.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM trainer_loh_results l
+            WHERE l.account_id = rr.account_id AND l.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM training_runs tr
+            WHERE tr.account_id = rr.account_id AND tr.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM trainer_play_rewards pr
+            WHERE pr.account_id = rr.account_id AND pr.region = server.region
+        )
+        GROUP BY rr.account_id
+    )
+"#;
 
 fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
     matches!(
@@ -131,117 +123,181 @@ pub(super) async fn events(
         return Ok(Json(ids));
     }
 
-    let CompetitionSource {
-        table,
-        event,
-        section,
-        ..
-    } = query.kind.source();
-
-    let sql = format!(
-        "SELECT DISTINCT r.{event} FROM {table} r {ELIGIBLE} AND r.{event} > 0 ORDER BY 1 DESC"
-    );
-    let ids = sqlx::query_scalar(&sql)
-        .bind(section)
-        .bind(query.region)
-        .fetch_all(&state.db)
-        .await?;
-    Ok(Json(ids))
+    match query.kind {
+        Competition::Cm => {
+            let with_replays_sql = format!(
+                r#"
+                WITH {REPLAY_REGIONS_CTE}, sources AS (
+                    SELECT r.account_id, r.cm_id, r.region
+                    FROM trainer_cm_results_with_region r
+                    WHERE r.cm_id > 0
+                    UNION
+                    SELECT r.account_id, r.cm_id, rr.region
+                    FROM race_replays r
+                    LEFT JOIN replay_regions rr ON rr.account_id = r.account_id
+                    WHERE r.race_kind IN ('cm', 'champions_meeting')
+                      AND r.cm_id IS NOT NULL AND r.cm_id > 0
+                      AND r.owner_overview IS NOT NULL
+                      AND r.owner_overview->>'won' IN ('true', 'false')
+                )
+                SELECT DISTINCT src.cm_id
+                FROM sources src
+                LEFT JOIN companion_sync_prefs s ON s.account_id = src.account_id
+                WHERE EXISTS (
+                      SELECT 1 FROM linked_accounts l
+                      WHERE l.account_id = src.account_id AND l.verification_status = 'verified'
+                  )
+                  AND ($1::varchar IS NULL OR COALESCE(src.region, 'global') = $1)
+                  AND COALESCE(s.allow_anon_aggregates, TRUE)
+                ORDER BY 1 DESC
+                "#
+            );
+            let ids = match sqlx::query_scalar::<_, i32>(&with_replays_sql)
+                .bind(query.region)
+                .fetch_all(&state.db)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) if is_missing_relation_or_column(&err) => {
+                    sqlx::query_scalar::<_, i32>(
+                        r#"
+                        SELECT DISTINCT r.cm_id
+                        FROM trainer_cm_results_with_region r
+                        LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+                        WHERE r.cm_id > 0
+                          AND EXISTS (
+                              SELECT 1 FROM linked_accounts l
+                              WHERE l.account_id = r.account_id AND l.verification_status = 'verified'
+                          )
+                          AND ($1::varchar IS NULL OR COALESCE(r.region, 'global') = $1)
+                          AND COALESCE(s.allow_anon_aggregates, TRUE)
+                        ORDER BY 1 DESC
+                        "#,
+                    )
+                    .bind(query.region)
+                    .fetch_all(&state.db)
+                    .await?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            Ok(Json(ids))
+        }
+        Competition::Loh => {
+            let sql = format!(
+                "SELECT DISTINCT r.heroes_id FROM trainer_loh_results r {LOH_ELIGIBLE} AND r.heroes_id > 0 ORDER BY 1 DESC"
+            );
+            let ids = sqlx::query_scalar(&sql)
+                .bind("loh_results")
+                .bind(query.region)
+                .fetch_all(&state.db)
+                .await?;
+            Ok(Json(ids))
+        }
+    }
 }
 
-const MEETINGS: &str = r#"
-    SELECT r.account_id, t.name, r.cm_id, MAX(r.updated_at) AS updated_at,
-           SUM(r.wins) AS wins, SUM(r.losses) AS losses,
-           jsonb_build_object('kind', 'cm', 'region', r.region, 'rounds', COUNT(*),
-                'round_no', MAX(r.round_no),
-                'final_played', BOOL_OR(
-                    COALESCE(r.final_rank, 0) > 0
-                    OR (r.round_no = 3 AND (r.wins, r.losses) IN ((1, 0), (0, 1)))
-                ),
-                'full_entry', BOOL_AND((r.wins >= 0 AND r.losses >= 0) IS TRUE)
-                    AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 1), 0) = 40
-                    AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 2), 0) = 40
-                    AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no NOT IN (1, 2)), 0) <= 1,
-                'final', (array_agg(r.final_rank ORDER BY r.round_no DESC) FILTER (WHERE r.final_rank > 0))[1],
-                'league', (array_agg(r.league ORDER BY r.round_no DESC))[1]) AS result
-"#;
-
-const LEAGUES: &str = r#"
-    SELECT r.account_id, t.name, r.heroes_id, r.updated_at,
-           jsonb_build_object('kind', 'loh', 'score', r.league_score, 'ranking', r.ranking,
-                'stage', r.stage, 'stage_step', r.stage_step,
-                'region', r.region, 'finalist', r.is_finalist,
-                'final', CASE WHEN r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$'
-                          THEN (r.final_info_json->>'final_rank')::int END) AS result
-"#;
-
-async fn fast_reports(
+async fn fast_cm_reports(
     state: &AppState,
     query: &Filter,
     trainer_raw: Option<&str>,
     trainer_regex: Option<&str>,
     limit: i64,
 ) -> Result<Option<Vec<Report>>, AppError> {
-    let sql = match query.kind {
-        Competition::Cm => format!(
-            r#"
-            SELECT r.account_id, t.name, r.cm_id AS event, r.updated_at,
-                   r.total_wins::bigint AS wins, r.total_losses::bigint AS losses,
+    let sql = format!(
+        r#"
+        WITH {REPLAY_REGIONS_CTE}, combined AS (
+            SELECT r.account_id,
+                   r.cm_id AS event,
+                   r.region,
+                   r.updated_at,
+                   r.total_wins::bigint AS wins,
+                   r.total_losses::bigint AS losses,
                    r.top_card_ids AS cards,
-                   jsonb_build_object(
-                       'kind', 'cm',
-                       'region', r.region,
-                       'rounds', r.rounds_count,
-                       'round_no', r.max_round_no,
-                       'final_played', r.final_played,
-                       'full_entry', r.full_entry,
-                       'final', r.final_rank,
-                       'league', r.league
-                   ) AS result
+                   r.rounds_count::bigint AS rounds,
+                   r.max_round_no::int AS round_no,
+                   r.final_played,
+                   r.full_entry,
+                   r.final_rank::int AS final_rank,
+                   r.league
             FROM trainer_cm_event_summary r
-            {ELIGIBLE}
-              AND r.cm_id > 0
+            WHERE r.cm_id > 0
               AND ($3::int IS NULL OR r.cm_id = $3)
-              AND ($4::text IS NULL OR t.name ~* $4 OR r.account_id = $8)
               AND (NOT $5 OR r.final_rank > 0)
-            ORDER BY r.updated_at DESC, r.cm_id DESC, r.account_id
-            LIMIT $7 OFFSET $6
-            "#
-        ),
-        Competition::Loh => format!(
-            r#"
-            SELECT r.account_id, t.name, r.heroes_id AS event, r.updated_at,
-                   r.team_wins AS wins, r.team_losses AS losses,
-                   r.top_card_ids AS cards,
-                   jsonb_build_object(
-                       'kind', 'loh',
-                       'score', r.league_score,
-                       'ranking', r.ranking,
-                       'stage', r.stage,
-                       'stage_step', r.stage_step,
-                       'region', r.region,
-                       'finalist', r.is_finalist,
-                       'final', CASE WHEN r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$'
-                                THEN (r.final_info_json->>'final_rank')::int END
-                   ) AS result
-            FROM trainer_loh_results r
-            {ELIGIBLE}
-              AND r.heroes_id > 0
-              AND ($3::int IS NULL OR r.heroes_id = $3)
-              AND ($4::text IS NULL OR t.name ~* $4 OR r.account_id = $8)
-              AND (NOT $5 OR r.is_finalist OR r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$')
-            ORDER BY r.updated_at DESC, r.heroes_id DESC, r.account_id
-            LIMIT $7 OFFSET $6
-            "#
-        ),
-    };
-    let section = match query.kind {
-        Competition::Cm => "cm_results",
-        Competition::Loh => "loh_results",
-    };
+            UNION ALL
+            SELECT r.account_id,
+                   r.cm_id AS event,
+                   rr.region,
+                   MAX(r.updated_at) AS updated_at,
+                   COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'true')::bigint AS wins,
+                   COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'false')::bigint AS losses,
+                   '{{}}'::int[] AS cards,
+                   1::bigint AS rounds,
+                   0::int AS round_no,
+                   FALSE AS final_played,
+                   FALSE AS full_entry,
+                   NULL::int AS final_rank,
+                   ''::varchar AS league
+            FROM race_replays r
+            LEFT JOIN replay_regions rr ON rr.account_id = r.account_id
+            WHERE NOT $5
+              AND r.race_kind IN ('cm', 'champions_meeting')
+              AND r.cm_id IS NOT NULL AND r.cm_id > 0
+              AND ($3::int IS NULL OR r.cm_id = $3)
+              AND r.owner_overview IS NOT NULL
+              AND r.owner_overview ? 'won'
+              AND NOT EXISTS (
+                  SELECT 1 FROM trainer_cm_event_summary s
+                  WHERE s.account_id = r.account_id AND s.cm_id = r.cm_id
+              )
+            GROUP BY r.account_id, r.cm_id, rr.region
+            HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
+        ), labeled AS (
+            SELECT c.*,
+                   t.name AS trainer_name,
+                   (
+                       COALESCE(p.profile_hidden, FALSE)
+                       OR COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
+                       OR COALESCE('cm_results' = ANY(p.hidden_sections), FALSE)
+                   ) AS is_anonymous
+            FROM combined c
+            LEFT JOIN trainer t ON t.account_id = c.account_id
+            LEFT JOIN user_privacy_settings p ON p.account_id = c.account_id
+            LEFT JOIN companion_sync_prefs s ON s.account_id = c.account_id
+            WHERE EXISTS (
+                SELECT 1 FROM linked_accounts l
+                WHERE l.account_id = c.account_id AND l.verification_status = 'verified'
+            )
+              AND ($2::varchar IS NULL OR COALESCE(c.region, 'global') = $2)
+              AND COALESCE(s.allow_anon_aggregates, TRUE)
+        )
+        SELECT
+            CASE WHEN is_anonymous THEN NULL ELSE account_id END AS account_id,
+            CASE WHEN is_anonymous THEN NULL ELSE trainer_name END AS name,
+            event,
+            updated_at,
+            wins,
+            losses,
+            CASE WHEN is_anonymous THEN '{{}}'::int[] ELSE cards END AS cards,
+            jsonb_build_object(
+                'kind', 'cm',
+                'region', region,
+                'rounds', rounds,
+                'round_no', round_no,
+                'final_played', final_played,
+                'full_entry', full_entry,
+                'final', final_rank,
+                'league', league,
+                'anonymous', is_anonymous
+            ) AS result
+        FROM labeled
+        WHERE ($4::text IS NULL OR (NOT is_anonymous AND (trainer_name ~* $4 OR account_id = $8)))
+        ORDER BY updated_at DESC, event DESC, md5(account_id)
+        LIMIT $7 OFFSET $6
+        "#
+    );
 
     match sqlx::query_as::<_, Report>(&sql)
-        .bind(section)
+        .bind("cm_results")
         .bind(query.region)
         .bind(query.event)
         .bind(trainer_regex)
@@ -256,6 +312,337 @@ async fn fast_reports(
         Err(err) if is_missing_relation_or_column(&err) => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+async fn fallback_cm_reports(
+    state: &AppState,
+    query: &Filter,
+    trainer_raw: Option<&str>,
+    trainer_regex: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Report>, AppError> {
+    let with_replays_sql = format!(
+        r#"
+        WITH {REPLAY_REGIONS_CTE}, base AS (
+            SELECT r.account_id,
+                   r.cm_id AS event,
+                   r.region,
+                   MAX(r.updated_at) AS updated_at,
+                   SUM(r.wins)::bigint AS wins,
+                   SUM(r.losses)::bigint AS losses,
+                   COUNT(*)::bigint AS rounds,
+                   MAX(r.round_no)::int AS round_no,
+                   BOOL_OR(
+                       COALESCE(r.final_rank, 0) > 0
+                       OR (r.round_no = 3 AND (r.wins, r.losses) IN ((1, 0), (0, 1)))
+                   ) AS final_played,
+                   BOOL_AND((r.wins >= 0 AND r.losses >= 0) IS TRUE)
+                       AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 1), 0) = 40
+                       AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 2), 0) = 40
+                       AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no NOT IN (1, 2)), 0) <= 1 AS full_entry,
+                   (array_agg(r.final_rank ORDER BY r.round_no DESC) FILTER (WHERE r.final_rank > 0))[1]::int AS final_rank,
+                   (array_agg(r.league ORDER BY r.round_no DESC))[1] AS league,
+                   FALSE AS replay_only
+            FROM trainer_cm_results_with_region r
+            WHERE r.cm_id > 0
+              AND ($3::int IS NULL OR r.cm_id = $3)
+            GROUP BY r.account_id, r.cm_id, r.region
+            HAVING NOT $5 OR MAX(r.final_rank) > 0
+            UNION ALL
+            SELECT r.account_id,
+                   r.cm_id AS event,
+                   rr.region,
+                   MAX(r.updated_at) AS updated_at,
+                   COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'true')::bigint AS wins,
+                   COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'false')::bigint AS losses,
+                   1::bigint AS rounds,
+                   0::int AS round_no,
+                   FALSE AS final_played,
+                   FALSE AS full_entry,
+                   NULL::int AS final_rank,
+                   ''::varchar AS league,
+                   TRUE AS replay_only
+            FROM race_replays r
+            LEFT JOIN replay_regions rr ON rr.account_id = r.account_id
+            WHERE NOT $5
+              AND r.race_kind IN ('cm', 'champions_meeting')
+              AND r.cm_id IS NOT NULL AND r.cm_id > 0
+              AND ($3::int IS NULL OR r.cm_id = $3)
+              AND r.owner_overview IS NOT NULL
+              AND r.owner_overview ? 'won'
+              AND NOT EXISTS (
+                  SELECT 1 FROM trainer_cm_results t
+                  WHERE t.account_id = r.account_id AND t.cm_id = r.cm_id
+              )
+            GROUP BY r.account_id, r.cm_id, rr.region
+            HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
+        ), labeled AS (
+            SELECT b.*,
+                   t.name AS trainer_name,
+                   (
+                       COALESCE(p.profile_hidden, FALSE)
+                       OR COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
+                       OR COALESCE('cm_results' = ANY(p.hidden_sections), FALSE)
+                   ) AS is_anonymous
+            FROM base b
+            LEFT JOIN trainer t ON t.account_id = b.account_id
+            LEFT JOIN user_privacy_settings p ON p.account_id = b.account_id
+            LEFT JOIN companion_sync_prefs s ON s.account_id = b.account_id
+            WHERE EXISTS (
+                SELECT 1 FROM linked_accounts l
+                WHERE l.account_id = b.account_id AND l.verification_status = 'verified'
+            )
+              AND ($2::varchar IS NULL OR COALESCE(b.region, 'global') = $2)
+              AND COALESCE(s.allow_anon_aggregates, TRUE)
+        ), page AS (
+            SELECT *
+            FROM labeled
+            WHERE ($4::text IS NULL OR (NOT is_anonymous AND (trainer_name ~* $4 OR account_id = $8)))
+            ORDER BY updated_at DESC, event DESC, md5(account_id)
+            LIMIT $7 OFFSET $6
+        )
+        SELECT
+            CASE WHEN page.is_anonymous THEN NULL ELSE page.account_id END AS account_id,
+            CASE WHEN page.is_anonymous THEN NULL ELSE page.trainer_name END AS name,
+            page.event,
+            page.updated_at,
+            page.wins,
+            page.losses,
+            CASE
+                WHEN page.is_anonymous OR page.replay_only THEN '{{}}'::int[]
+                ELSE ARRAY(
+                    SELECT c.card_id FROM trainer_cm_chara_stats c
+                    WHERE c.account_id = page.account_id AND c.cm_id = page.event AND c.card_id > 0
+                    ORDER BY c.win_count DESC, c.trained_chara_id LIMIT 3
+                )
+            END AS cards,
+            jsonb_build_object(
+                'kind', 'cm',
+                'region', page.region,
+                'rounds', page.rounds,
+                'round_no', page.round_no,
+                'final_played', page.final_played,
+                'full_entry', page.full_entry,
+                'final', page.final_rank,
+                'league', page.league,
+                'anonymous', page.is_anonymous
+            ) AS result
+        FROM page
+        ORDER BY page.updated_at DESC, page.event DESC, md5(page.account_id)
+        "#
+    );
+
+    match sqlx::query_as::<_, Report>(&with_replays_sql)
+        .bind("cm_results")
+        .bind(query.region)
+        .bind(query.event)
+        .bind(trainer_regex)
+        .bind(query.finalists)
+        .bind(i64::from(query.offset))
+        .bind(limit)
+        .bind(trainer_raw)
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(rows) => Ok(rows),
+        Err(err) if is_missing_relation_or_column(&err) => {
+            let results_only_sql = r#"
+                WITH base AS (
+                    SELECT r.account_id,
+                           r.cm_id AS event,
+                           r.region,
+                           MAX(r.updated_at) AS updated_at,
+                           SUM(r.wins)::bigint AS wins,
+                           SUM(r.losses)::bigint AS losses,
+                           COUNT(*)::bigint AS rounds,
+                           MAX(r.round_no)::int AS round_no,
+                           BOOL_OR(
+                               COALESCE(r.final_rank, 0) > 0
+                               OR (r.round_no = 3 AND (r.wins, r.losses) IN ((1, 0), (0, 1)))
+                           ) AS final_played,
+                           BOOL_AND((r.wins >= 0 AND r.losses >= 0) IS TRUE)
+                               AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 1), 0) = 40
+                               AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no = 2), 0) = 40
+                               AND COALESCE(SUM(r.wins::int + r.losses) FILTER (WHERE r.round_no NOT IN (1, 2)), 0) <= 1 AS full_entry,
+                           (array_agg(r.final_rank ORDER BY r.round_no DESC) FILTER (WHERE r.final_rank > 0))[1]::int AS final_rank,
+                           (array_agg(r.league ORDER BY r.round_no DESC))[1] AS league
+                    FROM trainer_cm_results_with_region r
+                    WHERE r.cm_id > 0
+                      AND ($3::int IS NULL OR r.cm_id = $3)
+                    GROUP BY r.account_id, r.cm_id, r.region
+                    HAVING NOT $5 OR MAX(r.final_rank) > 0
+                ), labeled AS (
+                    SELECT b.*,
+                           t.name AS trainer_name,
+                           (
+                               COALESCE(p.profile_hidden, FALSE)
+                               OR COALESCE('leaderboards' = ANY(p.hidden_sections), FALSE)
+                               OR COALESCE('cm_results' = ANY(p.hidden_sections), FALSE)
+                           ) AS is_anonymous
+                    FROM base b
+                    LEFT JOIN trainer t ON t.account_id = b.account_id
+                    LEFT JOIN user_privacy_settings p ON p.account_id = b.account_id
+                    LEFT JOIN companion_sync_prefs s ON s.account_id = b.account_id
+                    WHERE EXISTS (
+                        SELECT 1 FROM linked_accounts l
+                        WHERE l.account_id = b.account_id AND l.verification_status = 'verified'
+                    )
+                      AND ($2::varchar IS NULL OR COALESCE(b.region, 'global') = $2)
+                      AND COALESCE(s.allow_anon_aggregates, TRUE)
+                ), page AS (
+                    SELECT *
+                    FROM labeled
+                    WHERE ($4::text IS NULL OR (NOT is_anonymous AND (trainer_name ~* $4 OR account_id = $8)))
+                    ORDER BY updated_at DESC, event DESC, md5(account_id)
+                    LIMIT $7 OFFSET $6
+                )
+                SELECT
+                    CASE WHEN page.is_anonymous THEN NULL ELSE page.account_id END AS account_id,
+                    CASE WHEN page.is_anonymous THEN NULL ELSE page.trainer_name END AS name,
+                    page.event,
+                    page.updated_at,
+                    page.wins,
+                    page.losses,
+                    CASE
+                        WHEN page.is_anonymous THEN '{}'::int[]
+                        ELSE ARRAY(
+                            SELECT c.card_id FROM trainer_cm_chara_stats c
+                            WHERE c.account_id = page.account_id AND c.cm_id = page.event AND c.card_id > 0
+                            ORDER BY c.win_count DESC, c.trained_chara_id LIMIT 3
+                        )
+                    END AS cards,
+                    jsonb_build_object(
+                        'kind', 'cm',
+                        'region', page.region,
+                        'rounds', page.rounds,
+                        'round_no', page.round_no,
+                        'final_played', page.final_played,
+                        'full_entry', page.full_entry,
+                        'final', page.final_rank,
+                        'league', page.league,
+                        'anonymous', page.is_anonymous
+                    ) AS result
+                FROM page
+                ORDER BY page.updated_at DESC, page.event DESC, md5(page.account_id)
+            "#;
+            let rows = sqlx::query_as::<_, Report>(results_only_sql)
+                .bind("cm_results")
+                .bind(query.region)
+                .bind(query.event)
+                .bind(trainer_regex)
+                .bind(query.finalists)
+                .bind(i64::from(query.offset))
+                .bind(limit)
+                .bind(trainer_raw)
+                .fetch_all(&state.db)
+                .await?;
+            Ok(rows)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn fast_loh_reports(
+    state: &AppState,
+    query: &Filter,
+    trainer_raw: Option<&str>,
+    trainer_regex: Option<&str>,
+    limit: i64,
+) -> Result<Option<Vec<Report>>, AppError> {
+    let sql = format!(
+        r#"
+        SELECT r.account_id, t.name, r.heroes_id AS event, r.updated_at,
+               r.team_wins AS wins, r.team_losses AS losses,
+               r.top_card_ids AS cards,
+               jsonb_build_object(
+                   'kind', 'loh',
+                   'score', r.league_score,
+                   'ranking', r.ranking,
+                   'stage', r.stage,
+                   'stage_step', r.stage_step,
+                   'region', r.region,
+                   'finalist', r.is_finalist,
+                   'final', CASE WHEN r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$'
+                            THEN (r.final_info_json->>'final_rank')::int END
+               ) AS result
+        FROM trainer_loh_results r
+        {LOH_ELIGIBLE}
+          AND r.heroes_id > 0
+          AND ($3::int IS NULL OR r.heroes_id = $3)
+          AND ($4::text IS NULL OR t.name ~* $4 OR r.account_id = $8)
+          AND (NOT $5 OR r.is_finalist OR r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$')
+        ORDER BY r.updated_at DESC, r.heroes_id DESC, r.account_id
+        LIMIT $7 OFFSET $6
+        "#
+    );
+
+    match sqlx::query_as::<_, Report>(&sql)
+        .bind("loh_results")
+        .bind(query.region)
+        .bind(query.event)
+        .bind(trainer_regex)
+        .bind(query.finalists)
+        .bind(i64::from(query.offset))
+        .bind(limit)
+        .bind(trainer_raw)
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(rows) => Ok(Some(rows)),
+        Err(err) if is_missing_relation_or_column(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn fallback_loh_reports(
+    state: &AppState,
+    query: &Filter,
+    trainer_raw: Option<&str>,
+    trainer_regex: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Report>, AppError> {
+    let team_record = loh::TEAM_RECORD;
+    let sql = format!(
+        r#"
+        WITH page AS (
+            SELECT r.account_id, t.name, r.heroes_id, r.updated_at,
+                   jsonb_build_object('kind', 'loh', 'score', r.league_score, 'ranking', r.ranking,
+                        'stage', r.stage, 'stage_step', r.stage_step,
+                        'region', r.region, 'finalist', r.is_finalist,
+                        'final', CASE WHEN r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$'
+                                  THEN (r.final_info_json->>'final_rank')::int END) AS result
+            FROM trainer_loh_results r
+            {LOH_ELIGIBLE}
+              AND r.heroes_id > 0 AND ($3::int IS NULL OR r.heroes_id = $3)
+              AND ($4::text IS NULL OR t.name ~* $4 OR r.account_id = $8)
+              AND (NOT $5 OR r.is_finalist OR r.final_info_json->>'final_rank' ~ '^[1-9][0-9]{{0,3}}$')
+            ORDER BY updated_at DESC, r.heroes_id DESC, r.account_id
+            LIMIT $7 OFFSET $6
+        )
+        SELECT page.account_id, page.name, page.heroes_id AS event, page.updated_at,
+               wins, losses, page.result, ARRAY(
+                   SELECT c.card_id FROM trainer_loh_chara_stats c
+                   WHERE c.account_id = page.account_id AND c.heroes_id = page.heroes_id AND c.card_id > 0
+                   ORDER BY c.rank_count_1 DESC, c.trained_chara_id LIMIT 3
+               ) AS cards
+        FROM page
+        {team_record}
+        ORDER BY updated_at DESC, event DESC, account_id
+        "#
+    );
+
+    let reports = sqlx::query_as(&sql)
+        .bind("loh_results")
+        .bind(query.region)
+        .bind(query.event)
+        .bind(trainer_regex)
+        .bind(query.finalists)
+        .bind(i64::from(query.offset))
+        .bind(limit)
+        .bind(trainer_raw)
+        .fetch_all(&state.db)
+        .await?;
+    Ok(reports)
 }
 
 pub(super) async fn reports(
@@ -274,54 +661,27 @@ pub(super) async fn reports(
     let trainer_regex = trainer.map(name_search::name_contains_regex);
     let limit = i64::from(query.limit.unwrap_or(26).clamp(1, 26));
 
-    if let Some(rows) = fast_reports(&state, &query, trainer, trainer_regex.as_deref(), limit).await?
-    {
-        return Ok(Json(rows));
-    }
-
-    let CompetitionSource {
-        table,
-        event,
-        section,
-        result_columns,
-        finalist_filter,
-        runners,
-        runner_wins,
-        team_record,
-    } = query.kind.source();
-
-    let sql = format!(
-        r#"
-        WITH page AS (
-            {result_columns} FROM {table} r {ELIGIBLE}
-              AND r.{event} > 0 AND ($3::int IS NULL OR r.{event} = $3)
-              AND ($4::text IS NULL OR t.name ~* $4 OR r.account_id = $8)
-            {finalist_filter}
-            ORDER BY updated_at DESC, r.{event} DESC, r.account_id
-            LIMIT $7 OFFSET $6
-        )
-        SELECT page.account_id, page.name, page.{event} AS event, page.updated_at,
-               wins, losses, page.result, ARRAY(
-                   SELECT c.card_id FROM {runners} c
-                   WHERE c.account_id = page.account_id AND c.{event} = page.{event} AND c.card_id > 0
-                   ORDER BY c.{runner_wins} DESC, c.trained_chara_id LIMIT 3
-               ) AS cards
-        FROM page
-        {team_record}
-        ORDER BY updated_at DESC, event DESC, account_id
-        "#
-    );
-
-    let reports = sqlx::query_as(&sql)
-        .bind(section)
-        .bind(query.region)
-        .bind(query.event)
-        .bind(trainer_regex.as_deref())
-        .bind(query.finalists)
-        .bind(i64::from(query.offset))
-        .bind(limit)
-        .bind(trainer)
-        .fetch_all(&state.db)
-        .await?;
-    Ok(Json(reports))
+    let rows = match query.kind {
+        Competition::Cm => {
+            if let Some(rows) =
+                fast_cm_reports(&state, &query, trainer, trainer_regex.as_deref(), limit).await?
+            {
+                rows
+            } else {
+                fallback_cm_reports(&state, &query, trainer, trainer_regex.as_deref(), limit)
+                    .await?
+            }
+        }
+        Competition::Loh => {
+            if let Some(rows) =
+                fast_loh_reports(&state, &query, trainer, trainer_regex.as_deref(), limit).await?
+            {
+                rows
+            } else {
+                fallback_loh_reports(&state, &query, trainer, trainer_regex.as_deref(), limit)
+                    .await?
+            }
+        }
+    };
+    Ok(Json(rows))
 }

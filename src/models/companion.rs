@@ -438,6 +438,9 @@ pub struct CmRunnerResult {
 #[derive(Debug, Serialize, FromRow)]
 pub struct CmWinRate {
     pub replay_available: bool,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub race_details_visible: bool,
     pub runners: sqlx::types::Json<Vec<CmRunnerResult>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay_id: Option<Uuid>,
