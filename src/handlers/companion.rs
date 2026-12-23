@@ -28,6 +28,7 @@ use axum::{
 };
 use chrono::Utc;
 pub(crate) use cm_win_rates::process_cm_uploads;
+use futures::stream::{self, StreamExt};
 pub(super) use loh::account_results as loh_account_results;
 use rand::{distributions::Alphanumeric, Rng};
 pub(crate) use replay_overview::run as process_replay_overviews;
@@ -56,16 +57,16 @@ use crate::{
         AchievementEntry, AnalyticsRollupEntry, AnalyticsRollupRow, AnalyticsSummaryResponse,
         AutomationAttestationStatus, CmCharaStatEntry, CmResultEntry, CompanionDeleteSummary,
         CompanionExportBundle, CompanionR2Manifest, CompanionSessionSummary, CompanionSyncPrefs,
-        CreateCompanionSessionRequest, CreateCompanionSessionResponse, EventListQuery,
-        EventRankingEntry, EventRankingQuery, GachaListQuery, GachaListResponse, GachaPullEntry,
-        GachaSummary, IncludeLogQuery, IncludePayloadQuery, ListCompanionSessionsQuery,
-        LohAccountResponse, LohBorderPoint, LohCharaStatEntry, LohRankingEntry,
-        PublicRunShareResponse, RaceReplayDetailResponse, RaceReplayRow,
-        RecordAutomationAttestationRequest, RegionQuery, ReplayListQuery, RunListQuery,
-        RunShareResponse, SupportRosterEntry, TrainerEventRecord, TrainerTraineeEntry,
-        TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary, TtCutoffRow,
-        TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse, TtVolumeTermSummary,
-        UpdateCompanionSyncPrefsRequest, UpdateRunShareRequest,
+        CreateCompanionSessionRequest, CreateCompanionSessionResponse, EconomyBalancesRow,
+        EconomyDailyRow, EconomyQuery, EconomyResponse, EventListQuery, EventRankingEntry,
+        EventRankingQuery, GachaListQuery, GachaListResponse, GachaPullEntry, GachaSummary,
+        IncludeLogQuery, IncludePayloadQuery, ListCompanionSessionsQuery, LohAccountResponse,
+        LohBorderPoint, LohCharaStatEntry, LohRankingEntry, PublicRunShareResponse,
+        RaceReplayDetailResponse, RaceReplayRow, RecordAutomationAttestationRequest, RegionQuery,
+        ReplayListQuery, RunListQuery, RunShareResponse, SupportRosterEntry, TrainerEventRecord,
+        TrainerTraineeEntry, TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary,
+        TtCutoffRow, TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse,
+        TtVolumeTermSummary, UpdateCompanionSyncPrefsRequest, UpdateRunShareRequest,
     },
     models::profile::ProfileVisibility,
     r2::{self, R2Client, R2Error},
@@ -145,6 +146,11 @@ pub fn protected_router() -> Router<AppState> {
             "/training-history/:account_id",
             get(training_history::history),
         )
+        .route(
+            "/training-derived/:account_id",
+            get(training_history::derived),
+        )
+        .route("/economy/:account_id", get(get_economy))
         .route("/play-rewards/:account_id", get(rewards::history))
         .route("/runs/:account_id", get(list_runs))
         .route(
@@ -218,6 +224,10 @@ async fn get_public_run_share(
         redact_trainer: run.redact_trainer,
         rank_score: run.rank_score,
         luck_score: run.luck_score,
+        historical_log_score: run.historical_log_score,
+        historical_log_score_runs: run.historical_log_score_runs,
+        current_log_score: run.current_log_score,
+        log_score_locked_at: run.log_score_locked_at,
         final_stats: run.final_stats,
         deck: run.deck,
         parents: run.parents,
@@ -854,13 +864,14 @@ async fn update_sync_prefs(
 ) -> Result<Json<CompanionSyncPrefs>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    let saved = sqlx::query_as::<_, CompanionSyncPrefs>(
+    let saved = match sqlx::query_as::<_, CompanionSyncPrefs>(
         r#"
         INSERT INTO companion_sync_prefs (
             account_id, sync_support_roster, sync_cm_results, sync_achievements,
             sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-            sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+            sync_loh_results, sync_events, sync_trainees, sync_economy,
+            allow_anon_aggregates, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
         ON CONFLICT (account_id) DO UPDATE SET
             sync_support_roster = EXCLUDED.sync_support_roster,
             sync_cm_results = EXCLUDED.sync_cm_results,
@@ -872,11 +883,13 @@ async fn update_sync_prefs(
             sync_loh_results = EXCLUDED.sync_loh_results,
             sync_events = EXCLUDED.sync_events,
             sync_trainees = EXCLUDED.sync_trainees,
+            sync_economy = EXCLUDED.sync_economy,
             allow_anon_aggregates = EXCLUDED.allow_anon_aggregates,
             updated_at = NOW()
         RETURNING account_id, sync_support_roster, sync_cm_results, sync_achievements,
                   sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-                  sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+                  sync_loh_results, sync_events, sync_trainees, sync_economy,
+                  allow_anon_aggregates, updated_at
         "#,
     )
     .bind(&account_id)
@@ -890,9 +903,55 @@ async fn update_sync_prefs(
     .bind(body.sync_loh_results)
     .bind(body.sync_events)
     .bind(body.sync_trainees)
+    .bind(body.sync_economy)
     .bind(body.allow_anon_aggregates)
     .fetch_one(&state.db)
-    .await?;
+    .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query_as::<_, CompanionSyncPrefs>(
+                r#"
+                INSERT INTO companion_sync_prefs (
+                    account_id, sync_support_roster, sync_cm_results, sync_achievements,
+                    sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
+                    sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+                ON CONFLICT (account_id) DO UPDATE SET
+                    sync_support_roster = EXCLUDED.sync_support_roster,
+                    sync_cm_results = EXCLUDED.sync_cm_results,
+                    sync_achievements = EXCLUDED.sync_achievements,
+                    sync_gacha_pulls = EXCLUDED.sync_gacha_pulls,
+                    sync_training_runs = EXCLUDED.sync_training_runs,
+                    sync_replays = EXCLUDED.sync_replays,
+                    sync_profile_live = EXCLUDED.sync_profile_live,
+                    sync_loh_results = EXCLUDED.sync_loh_results,
+                    sync_events = EXCLUDED.sync_events,
+                    sync_trainees = EXCLUDED.sync_trainees,
+                    allow_anon_aggregates = EXCLUDED.allow_anon_aggregates,
+                    updated_at = NOW()
+                RETURNING account_id, sync_support_roster, sync_cm_results, sync_achievements,
+                          sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
+                          sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+                "#,
+            )
+            .bind(&account_id)
+            .bind(body.sync_support_roster)
+            .bind(body.sync_cm_results)
+            .bind(body.sync_achievements)
+            .bind(body.sync_gacha_pulls)
+            .bind(body.sync_training_runs)
+            .bind(body.sync_replays)
+            .bind(body.sync_profile_live)
+            .bind(body.sync_loh_results)
+            .bind(body.sync_events)
+            .bind(body.sync_trainees)
+            .bind(body.allow_anon_aggregates)
+            .fetch_one(&state.db)
+            .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     Ok(Json(saved))
 }
@@ -965,25 +1024,70 @@ async fn get_gacha_pulls(
         free_pulls: i64,
     }
 
-    let summary_row = sqlx::query_as::<_, SummaryRow>(
-        r#"
-        SELECT
-            COUNT(*)::bigint AS total_pulls,
-            COUNT(*) FILTER (WHERE rarity >= 3)::bigint AS ssr_or_3star_pulls,
-            COUNT(*) FILTER (WHERE rarity = 2)::bigint AS sr_or_2star_pulls,
-            COUNT(*) FILTER (WHERE is_pickup)::bigint AS pickup_pulls,
-            COUNT(*) FILTER (WHERE is_free)::bigint AS free_pulls
-        FROM trainer_gacha_pulls
-        WHERE account_id = $1
-          AND ($2::int IS NULL OR banner_id = $2)
-        "#,
-    )
-    .bind(&account_id)
-    .bind(query.banner_id)
-    .fetch_one(&state.db)
-    .await?;
+    let summary_fut = async {
+        let fast = sqlx::query_as::<_, SummaryRow>(
+            r#"
+            SELECT
+                COALESCE(SUM(total_pulls), 0)::bigint AS total_pulls,
+                COALESCE(SUM(rarity_3_pulls), 0)::bigint AS ssr_or_3star_pulls,
+                COALESCE(SUM(rarity_2_pulls), 0)::bigint AS sr_or_2star_pulls,
+                COALESCE(SUM(pickup_pulls), 0)::bigint AS pickup_pulls,
+                COALESCE(SUM(free_pulls), 0)::bigint AS free_pulls
+            FROM trainer_gacha_banner_summary
+            WHERE account_id = $1
+              AND ($2::int IS NULL OR banner_id = $2)
+            "#,
+        )
+        .bind(&account_id)
+        .bind(query.banner_id)
+        .fetch_one(&state.db)
+        .await;
 
-    let pulls = sqlx::query_as::<_, GachaPullEntry>(
+        match fast {
+            Ok(row) if row.total_pulls > 0 => Ok::<SummaryRow, sqlx::Error>(row),
+            Ok(_) => {
+                sqlx::query_as::<_, SummaryRow>(
+                    r#"
+                    SELECT
+                        COUNT(*)::bigint AS total_pulls,
+                        COUNT(*) FILTER (WHERE rarity >= 3)::bigint AS ssr_or_3star_pulls,
+                        COUNT(*) FILTER (WHERE rarity = 2)::bigint AS sr_or_2star_pulls,
+                        COUNT(*) FILTER (WHERE is_pickup)::bigint AS pickup_pulls,
+                        COUNT(*) FILTER (WHERE is_free)::bigint AS free_pulls
+                    FROM trainer_gacha_pulls
+                    WHERE account_id = $1
+                      AND ($2::int IS NULL OR banner_id = $2)
+                    "#,
+                )
+                .bind(&account_id)
+                .bind(query.banner_id)
+                .fetch_one(&state.db)
+                .await
+            }
+            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => {
+                sqlx::query_as::<_, SummaryRow>(
+                    r#"
+                    SELECT
+                        COUNT(*)::bigint AS total_pulls,
+                        COUNT(*) FILTER (WHERE rarity >= 3)::bigint AS ssr_or_3star_pulls,
+                        COUNT(*) FILTER (WHERE rarity = 2)::bigint AS sr_or_2star_pulls,
+                        COUNT(*) FILTER (WHERE is_pickup)::bigint AS pickup_pulls,
+                        COUNT(*) FILTER (WHERE is_free)::bigint AS free_pulls
+                    FROM trainer_gacha_pulls
+                    WHERE account_id = $1
+                      AND ($2::int IS NULL OR banner_id = $2)
+                    "#,
+                )
+                .bind(&account_id)
+                .bind(query.banner_id)
+                .fetch_one(&state.db)
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    let pulls_fut = sqlx::query_as::<_, GachaPullEntry>(
         r#"
         SELECT account_id, pull_uid, banner_id, gacha_type, rarity, item_id,
                is_pickup, is_free, pity_count, pulled_at, created_at
@@ -998,8 +1102,9 @@ async fn get_gacha_pulls(
     .bind(query.banner_id)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
-    .await?;
+    .fetch_all(&state.db);
+
+    let (summary_row, pulls) = tokio::try_join!(summary_fut, pulls_fut)?;
 
     Ok(Json(GachaListResponse {
         account_id,
@@ -1023,11 +1128,20 @@ async fn get_analytics(
 
     let rows = sqlx::query_as::<_, AnalyticsRollupRow>(
         r#"
-        SELECT account_id, scenario_id, run_mode, run_count, best_rank_score,
-               rank_score_sum, total_sparks_3star, luck_score_sum,
-               luck_score_count, last_run_at, updated_at
+        SELECT account_id,
+               scenario_id,
+               run_mode,
+               COALESCE(SUM(run_count), 0)::bigint AS run_count,
+               COALESCE(MAX(best_rank_score), 0)::bigint AS best_rank_score,
+               COALESCE(SUM(rank_score_sum), 0)::bigint AS rank_score_sum,
+               COALESCE(SUM(total_sparks_3star), 0)::bigint AS total_sparks_3star,
+               COALESCE(SUM(luck_score_sum), 0)::double precision AS luck_score_sum,
+               COALESCE(SUM(luck_score_count), 0)::bigint AS luck_score_count,
+               MAX(last_run_at) AS last_run_at,
+               MAX(updated_at) AS updated_at
         FROM trainer_run_analytics_rollup
         WHERE account_id = $1
+        GROUP BY account_id, scenario_id, run_mode
         ORDER BY scenario_id ASC, run_mode ASC
         "#,
     )
@@ -1064,6 +1178,70 @@ async fn get_analytics(
         account_id,
         manual,
         independent,
+    }))
+}
+
+async fn get_economy(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<EconomyQuery>,
+    auth_user: AuthenticatedUser,
+) -> Result<Json<EconomyResponse>, AppError> {
+    require_owner(&state, &auth_user, &account_id).await?;
+    let region = normalize_region(query.region.as_deref())?;
+    let days = query.days.unwrap_or(90).clamp(1, 365);
+
+    let balances_fut = sqlx::query_as::<_, EconomyBalancesRow>(
+        r#"
+        SELECT account_id, region, carats_free, carats_paid, monies,
+               support_points, friend_points, club_points,
+               tp, max_tp, tp_max_recovery_time,
+               rp, max_rp, rp_max_recovery_time,
+               fans, items_json, observed_at, updated_at
+        FROM trainer_economy_balances
+        WHERE account_id = $1 AND region = $2
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&region)
+    .fetch_optional(&state.db);
+
+    let daily_fut = sqlx::query_as::<_, EconomyDailyRow>(
+        r#"
+        SELECT day,
+               carats_free_in, carats_free_out,
+               carats_paid_in, carats_paid_out,
+               monies_in, monies_out,
+               support_points_in, support_points_out,
+               friend_points_in, friend_points_out,
+               club_points_in, club_points_out,
+               tp_used, tp_recovered, tp_resets, tp_resets_carats, tp_resets_item,
+               rp_used, rp_recovered, rp_resets, rp_resets_carats, rp_resets_item,
+               fans_gained, items_in_json, items_out_json, carat_deltas_json, updated_at
+        FROM trainer_economy_daily
+        WHERE account_id = $1 AND region = $2
+        ORDER BY day DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(&account_id)
+    .bind(&region)
+    .bind(days)
+    .fetch_all(&state.db);
+
+    let (balances, daily) = match tokio::try_join!(balances_fut, daily_fut) {
+        Ok((b, d)) => (b, d),
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42P01") => {
+            (None, Vec::new())
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    Ok(Json(EconomyResponse {
+        account_id,
+        region,
+        balances,
+        daily,
     }))
 }
 
@@ -1301,6 +1479,9 @@ async fn delete_run(
 
     if let Some(r2) = state.r2.as_deref() {
         if run.r2_archived_key.is_none() {
+            if let Some(log_key) = run.r2_log_key.as_deref() {
+                let _ = r2.delete_object(&r2.config.runs_bucket, log_key).await;
+            }
             if let Some(prefix) = run.r2_prefix.as_deref() {
                 let normalized = format!("{}/", prefix.trim_end_matches('/'));
                 let _ = r2.delete_prefix(&r2.config.runs_bucket, &normalized).await;
@@ -1569,12 +1750,7 @@ async fn export_companion_data(
 
     let training_runs = sqlx::query_as::<_, TrainingRunRow>(
         r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
-               run_mode, status, has_turn_log, turn_count, last_turn,
-               r2_key, r2_prefix, r2_turns_prefix, r2_archived_key, r2_size_bytes,
-               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
-               share_id, visibility, share_scope, redact_trainer,
-               started_at, completed_at, created_at, updated_at
+        SELECT *
         FROM training_runs
         WHERE account_id = $1
         ORDER BY created_at DESC
@@ -1600,11 +1776,20 @@ async fn export_companion_data(
 
     let analytics_rollup = sqlx::query_as::<_, AnalyticsRollupRow>(
         r#"
-        SELECT account_id, scenario_id, run_mode, run_count, best_rank_score,
-               rank_score_sum, total_sparks_3star, luck_score_sum,
-               luck_score_count, last_run_at, updated_at
+        SELECT account_id,
+               scenario_id,
+               run_mode,
+               COALESCE(SUM(run_count), 0)::bigint AS run_count,
+               COALESCE(MAX(best_rank_score), 0)::bigint AS best_rank_score,
+               COALESCE(SUM(rank_score_sum), 0)::bigint AS rank_score_sum,
+               COALESCE(SUM(total_sparks_3star), 0)::bigint AS total_sparks_3star,
+               COALESCE(SUM(luck_score_sum), 0)::double precision AS luck_score_sum,
+               COALESCE(SUM(luck_score_count), 0)::bigint AS luck_score_count,
+               MAX(last_run_at) AS last_run_at,
+               MAX(updated_at) AS updated_at
         FROM trainer_run_analytics_rollup
         WHERE account_id = $1
+        GROUP BY account_id, scenario_id, run_mode
         ORDER BY scenario_id, run_mode
         "#,
     )
@@ -1670,7 +1855,7 @@ async fn export_companion_data(
         .iter()
         .filter_map(|r| {
             if r.r2_archived_key.is_none() {
-                r.r2_key.clone()
+                r.r2_log_key.clone().or_else(|| r.r2_key.clone())
             } else {
                 None
             }
@@ -1757,6 +1942,29 @@ async fn delete_companion_data(
     ] {
         let res = sqlx::query(sql).bind(&account_id).execute(&mut *tx).await?;
         deleted_postgres_rows += res.rows_affected();
+    }
+
+    for optional_table in [
+        "trainer_award_summary",
+        "trainer_gacha_banner_summary",
+        "trainer_cm_event_summary",
+        "trainer_run_region_rollup",
+        "training_run_derived",
+        "trainer_economy_balances",
+        "trainer_economy_daily",
+        "trainer_economy_captures",
+        "companion_award_rankings",
+        "companion_public_best_runs",
+    ] {
+        let exists = sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+            .bind(optional_table)
+            .fetch_one(&mut *tx)
+            .await?;
+        if exists {
+            let sql = format!("DELETE FROM {optional_table} WHERE account_id = $1");
+            let res = sqlx::query(&sql).bind(&account_id).execute(&mut *tx).await?;
+            deleted_postgres_rows += res.rows_affected();
+        }
     }
 
     if let Ok(pepper) = attestation_pepper() {
@@ -1886,18 +2094,37 @@ async fn fetch_sync_prefs_or_default(
     db: &sqlx::PgPool,
     account_id: &str,
 ) -> Result<CompanionSyncPrefs, AppError> {
-    let row = sqlx::query_as::<_, CompanionSyncPrefs>(
+    let row = match sqlx::query_as::<_, CompanionSyncPrefs>(
         r#"
         SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
                sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
-               sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+               sync_loh_results, sync_events, sync_trainees, sync_economy,
+               allow_anon_aggregates, updated_at
         FROM companion_sync_prefs
         WHERE account_id = $1
         "#,
     )
     .bind(account_id)
     .fetch_optional(db)
-    .await?;
+    .await
+    {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query_as::<_, CompanionSyncPrefs>(
+                r#"
+                SELECT account_id, sync_support_roster, sync_cm_results, sync_achievements,
+                       sync_gacha_pulls, sync_training_runs, sync_replays, sync_profile_live,
+                       sync_loh_results, sync_events, sync_trainees, allow_anon_aggregates, updated_at
+                FROM companion_sync_prefs
+                WHERE account_id = $1
+                "#,
+            )
+            .bind(account_id)
+            .fetch_optional(db)
+            .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     Ok(row.unwrap_or_else(|| CompanionSyncPrefs::default_for(account_id)))
 }
@@ -2009,12 +2236,7 @@ async fn fetch_owned_run(
 ) -> Result<TrainingRunRow, AppError> {
     sqlx::query_as::<_, TrainingRunRow>(
         r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
-               run_mode, status, has_turn_log, turn_count, last_turn,
-               r2_key, r2_prefix, r2_turns_prefix, r2_archived_key, r2_size_bytes,
-               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
-               share_id, visibility, share_scope, redact_trainer,
-               started_at, completed_at, created_at, updated_at
+        SELECT *
         FROM training_runs
         WHERE account_id = $1 AND run_id = $2
         "#,
@@ -2051,6 +2273,19 @@ async fn fetch_run_turn_log_from_r2(
     r2: &R2Client,
     run: &TrainingRunRow,
 ) -> Result<Option<serde_json::Value>, AppError> {
+    if let Some(log_key) = run.r2_log_key.as_deref() {
+        if let Some(gz) = r2
+            .get_object(&r2.config.runs_bucket, log_key)
+            .await
+            .map_err(map_r2_err)?
+        {
+            let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+            let parsed: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+            return Ok(Some(parsed));
+        }
+    }
+
     if let Some(archive_key) = run.r2_archived_key.as_deref() {
         if let Some(gz) = r2
             .get_object(&r2.config.runs_bucket, archive_key)
@@ -2081,19 +2316,29 @@ async fn fetch_run_turn_log_from_r2(
             .collect();
         keys.sort();
         if !keys.is_empty() {
-            let mut turns = Vec::with_capacity(keys.len());
-            for key in keys {
-                if let Some(gz) = r2
-                    .get_object(&r2.config.runs_bucket, &key)
-                    .await
-                    .map_err(map_r2_err)?
-                {
+            let bucket = r2.config.runs_bucket.as_str();
+            let mut indexed: Vec<(usize, serde_json::Value)> = stream::iter(
+                keys.into_iter().enumerate().map(|(idx, key)| async move {
+                    let gz = r2.get_object(bucket, &key).await.map_err(map_r2_err)?;
+                    let Some(gz) = gz else {
+                        return Ok::<Option<(usize, serde_json::Value)>, AppError>(None);
+                    };
                     let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
                     let parsed: serde_json::Value = serde_json::from_slice(&raw)
                         .map_err(|e| AppError::DatabaseError(format!("Corrupt turn JSON: {e}")))?;
-                    turns.push(parsed);
-                }
-            }
+                    Ok(Some((idx, parsed)))
+                }),
+            )
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+            indexed.sort_by_key(|(idx, _)| *idx);
+            let turns: Vec<serde_json::Value> = indexed.into_iter().map(|(_, v)| v).collect();
             return Ok(Some(serde_json::json!({
                 "v": 2,
                 "run_id": run.run_id,
@@ -2291,10 +2536,15 @@ mod tests {
             r2_key: Some(format!("{prefix}/run.json.gz")),
             r2_prefix: Some(prefix.clone()),
             r2_turns_prefix: (run_mode == "manual").then(|| format!("{prefix}/turns/")),
+            r2_log_key: None,
             r2_archived_key: None,
             r2_size_bytes: Some(2048),
             rank_score: Some(25_000),
             luck_score: Some(1.25),
+            historical_log_score: None,
+            historical_log_score_runs: None,
+            current_log_score: None,
+            log_score_locked_at: None,
             final_stats: serde_json::json!({"speed": 1200}),
             deck: serde_json::json!([1001, 1002]),
             parents: serde_json::json!([]),

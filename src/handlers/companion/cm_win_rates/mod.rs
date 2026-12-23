@@ -64,17 +64,10 @@ pub(super) async fn outcomes(
     cm_id: Option<i32>,
     viewer: Uuid,
 ) -> Result<Vec<CmWinRate>, sqlx::Error> {
-    sqlx::query_as(
+    let fast = sqlx::query_as(
         "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won, w.runners,
                 w.user_id=$3 AND w.round_no < 3 AND w.dealt_team_wins IS NULL AND (
-                    w.replay_input IS NOT NULL OR w.replay_id IS NOT NULL OR EXISTS (
-                        SELECT 1 FROM trainer_cm_results t
-                        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.team_json->'races')='array'
-                             THEN t.team_json->'races' ELSE '[]' END) AS entries(race)
-                        WHERE t.account_id=w.account_id AND t.cm_id=w.cm_id AND t.round_no=w.round_no
-                          AND race->>'race_num'=w.race_num::text
-                          AND (race#>'{runners,0,speed}' IS NOT NULL OR race#>'{race_horse_data_array,0,speed}' IS NOT NULL)
-                    )
+                    w.replay_input IS NOT NULL OR w.replay_id IS NOT NULL OR w.has_mood_draw_source
                 ) AS can_draw_moods,
                 CASE WHEN w.user_id=$3 THEN w.replay_id END AS replay_id,
                 w.replay_input IS NOT NULL AND (w.user_id=$3 OR w.replay_id IS NOT NULL) AS replay_available
@@ -90,7 +83,41 @@ pub(super) async fn outcomes(
     .bind(cm_id)
     .bind(viewer)
     .fetch_all(db)
-    .await
+    .await;
+
+    match fast {
+        Ok(rows) => Ok(rows),
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query_as(
+                "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won, w.runners,
+                        w.user_id=$3 AND w.round_no < 3 AND w.dealt_team_wins IS NULL AND (
+                            w.replay_input IS NOT NULL OR w.replay_id IS NOT NULL OR EXISTS (
+                                SELECT 1 FROM trainer_cm_results t
+                                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.team_json->'races')='array'
+                                     THEN t.team_json->'races' ELSE '[]' END) AS entries(race)
+                                WHERE t.account_id=w.account_id AND t.cm_id=w.cm_id AND t.round_no=w.round_no
+                                  AND race->>'race_num'=w.race_num::text
+                                  AND (race#>'{runners,0,speed}' IS NOT NULL OR race#>'{race_horse_data_array,0,speed}' IS NOT NULL)
+                            )
+                        ) AS can_draw_moods,
+                        CASE WHEN w.user_id=$3 THEN w.replay_id END AS replay_id,
+                        w.replay_input IS NOT NULL AND (w.user_id=$3 OR w.replay_id IS NOT NULL) AS replay_available
+                 FROM trainer_cm_win_rates w
+                 JOIN linked_accounts l ON l.account_id=w.account_id AND l.user_id=w.user_id
+                 LEFT JOIN race_replays r ON r.replay_id=w.replay_id AND r.account_id=w.account_id
+                 WHERE w.account_id=$1 AND ($2::int IS NULL OR w.cm_id=$2)
+                   AND l.verification_status='verified'
+                   AND (w.replay_id IS NULL OR w.user_id=$3 OR (r.visibility='public' AND NOT r.redact_trainer))
+                 ORDER BY w.cm_id DESC, w.round_no, w.race_num",
+            )
+            .bind(account)
+            .bind(cm_id)
+            .bind(viewer)
+            .fetch_all(db)
+            .await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn busy(seconds: u64) -> Response {
@@ -258,10 +285,12 @@ async fn calculate(state: &AppState, mut lobby: stored::Lobby) -> Result<Respons
         replay_id: lobby.replay_id,
     };
 
-    let inserted = sqlx::query(
+    let has_mood_draw_source =
+        upload.recorded_seed.is_some() || lobby.replay_id.is_some() || recorded.is_some();
+    let inserted = match sqlx::query(
         "INSERT INTO trainer_cm_win_rates
-             (user_id,account_id,cm_id,round_no,race_num,won,team_wins,runs,replay_id,runners,replay_input,dealt_team_wins)
-         SELECT user_id,account_id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12
+             (user_id,account_id,cm_id,round_no,race_num,won,team_wins,runs,replay_id,runners,replay_input,dealt_team_wins,has_mood_draw_source)
+         SELECT user_id,account_id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
          FROM linked_accounts
          WHERE user_id = $1 AND account_id = $2 AND verification_status = 'verified'
            AND ($9::uuid IS NOT NULL OR EXISTS (
@@ -281,10 +310,44 @@ async fn calculate(state: &AppState, mut lobby: stored::Lobby) -> Result<Respons
     .bind(result.runs)
     .bind(lobby.replay_id)
     .bind(&result.runners)
-    .bind(upload.recorded_seed.map(|_|sqlx::types::Json(&upload)))
+    .bind(upload.recorded_seed.map(|_| sqlx::types::Json(&upload)))
     .bind(result.dealt_team_wins)
+    .bind(has_mood_draw_source)
     .execute(&state.db)
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            sqlx::query(
+                "INSERT INTO trainer_cm_win_rates
+                     (user_id,account_id,cm_id,round_no,race_num,won,team_wins,runs,replay_id,runners,replay_input,dealt_team_wins)
+                 SELECT user_id,account_id,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12
+                 FROM linked_accounts
+                 WHERE user_id = $1 AND account_id = $2 AND verification_status = 'verified'
+                   AND ($9::uuid IS NOT NULL OR EXISTS (
+                       SELECT 1 FROM trainer_cm_results t
+                       WHERE t.account_id = $2 AND t.cm_id = $3 AND t.round_no = $4
+                       FOR KEY SHARE
+                   ))
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(user_id)
+            .bind(account)
+            .bind(result.cm_id)
+            .bind(result.round_no)
+            .bind(result.race_num)
+            .bind(result.won)
+            .bind(result.team_wins)
+            .bind(result.runs)
+            .bind(lobby.replay_id)
+            .bind(&result.runners)
+            .bind(upload.recorded_seed.map(|_| sqlx::types::Json(&upload)))
+            .bind(result.dealt_team_wins)
+            .execute(&state.db)
+            .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     if inserted.rows_affected() == 0 {
         require_owner(state, &AuthenticatedUser { user_id }, account).await?;

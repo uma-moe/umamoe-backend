@@ -4,7 +4,7 @@ use super::require_owner;
 use crate::{
     errors::AppError,
     models::{companion::TrainingRunRow, region::Region},
-    AppState,
+    name_search, AppState,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -44,6 +44,18 @@ pub(super) struct LogSummary {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     final_skill_ids: Option<Vec<i32>>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    historical_log_score: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    historical_log_score_runs: Option<i32>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_log_score: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_score_locked_at: Option<chrono::DateTime<chrono::Utc>>,
     completed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -66,11 +78,19 @@ pub(super) const FULL_REPLAY: &str = r#"
 "#;
 
 // Keep the browser and the best-per-trainer board on the same deck formats and filters.
+pub(super) const INDEXED_LOG_FILTERS: &str = r#"
+    ($2::text IS NULL OR r.region = $2)
+    AND ($3::int IS NULL OR r.scenario_id = $3)
+    AND ($4::int IS NULL OR r.card_id = $4)
+    AND ($5::text IS NULL OR t.name ~* $5)
+    AND ($8::int IS NULL OR r.deck_card_ids @> ARRAY[$8::int])
+"#;
+
 pub(super) const LOG_FILTERS: &str = r#"
     ($2::text IS NULL OR r.region = $2)
     AND ($3::int IS NULL OR r.scenario_id = $3)
     AND ($4::int IS NULL OR r.card_id = $4)
-    AND ($5::text IS NULL OR strpos(lower(t.name), lower($5)) > 0)
+    AND ($5::text IS NULL OR t.name ~* $5)
     AND ($8::int IS NULL OR r.deck @> jsonb_build_array($8::int)
         OR r.deck @> jsonb_build_array(jsonb_build_object('card_id', $8::int))
         OR r.deck @> jsonb_build_array(jsonb_build_object('support_card_id', $8::int))
@@ -229,49 +249,74 @@ async fn list(
     query: LogFilter,
     owner: Option<&str>,
 ) -> Result<Json<Vec<LogSummary>>, AppError> {
+    let trainer_regex = query
+        .trainer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(name_search::name_contains_regex);
     // Resolve veteran builds only for the selected page of eligible logs.
     let order = "CASE WHEN $6 THEN r.rank_score END DESC NULLS LAST, r.completed_at DESC NULLS LAST, r.run_id";
-    let sql = format!(
-        r#"
-        WITH page AS (
-            SELECT r.*, t.name, {VETERAN_VISIBLE} AS show_build
-            FROM training_runs r
-            LEFT JOIN trainer t ON t.account_id = r.account_id
-            LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
-            LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-            WHERE r.status = 'completed'
-              AND (($1 IS NOT NULL AND r.account_id = $1 AND r.has_turn_log
-                    AND r.turn_count > 0 AND r.run_mode = 'manual')
-                   OR ($1 IS NULL AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}))
-              AND {LOG_FILTERS}
+    let build_sql = |filters: &str, score_cols: &str| {
+        format!(
+            r#"
+            WITH page AS (
+                SELECT r.*, t.name, {VETERAN_VISIBLE} AS show_build
+                FROM training_runs r
+                LEFT JOIN trainer t ON t.account_id = r.account_id
+                LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+                LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+                WHERE r.status = 'completed'
+                  AND (($1 IS NOT NULL AND r.account_id = $1 AND r.has_turn_log
+                        AND r.turn_count > 0 AND r.run_mode = 'manual')
+                       OR ($1 IS NULL AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}))
+                  AND {filters}
+                ORDER BY {order}
+                LIMIT 26 OFFSET $7
+            )
+            SELECT CASE WHEN $1::text IS NULL THEN r.share_id ELSE r.run_id::text END AS reference,
+                   r.name, r.card_id, r.scenario_id, r.region, r.rank_score, r.turn_count, r.completed_at,
+                   r.final_stats, r.deck, {score_cols}build.*
+            FROM page r
+            {BUILD_JOIN} ON r.show_build
             ORDER BY {order}
-            LIMIT 26 OFFSET $7
+        "#
         )
-        SELECT CASE WHEN $1::text IS NULL THEN r.share_id ELSE r.run_id::text END AS reference,
-               r.name, r.card_id, r.scenario_id, r.region, r.rank_score, r.turn_count, r.completed_at,
-               r.final_stats, r.deck, build.*
-        FROM page r
-        {BUILD_JOIN} ON r.show_build
-        ORDER BY {order}
-    "#
+    };
+
+    let indexed_sql = build_sql(
+        INDEXED_LOG_FILTERS,
+        "r.historical_log_score, r.historical_log_score_runs, r.current_log_score, r.log_score_locked_at, ",
     );
-    let rows = sqlx::query_as::<_, WithBuild<LogSummary>>(&sql)
+    let rows = match sqlx::query_as::<_, WithBuild<LogSummary>>(&indexed_sql)
         .bind(owner)
         .bind(query.region)
         .bind(query.scenario)
         .bind(query.card)
-        .bind(
-            query
-                .trainer
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        )
+        .bind(trainer_regex.as_deref())
         .bind(query.best)
         .bind(i64::from(query.offset))
         .bind(query.support)
         .fetch_all(db)
-        .await?;
+        .await
+    {
+        Ok(rows) => rows,
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            let legacy_sql = build_sql(LOG_FILTERS, "");
+            sqlx::query_as::<_, WithBuild<LogSummary>>(&legacy_sql)
+                .bind(owner)
+                .bind(query.region)
+                .bind(query.scenario)
+                .bind(query.card)
+                .bind(trainer_regex.as_deref())
+                .bind(query.best)
+                .bind(i64::from(query.offset))
+                .bind(query.support)
+                .fetch_all(db)
+                .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
     let logs = rows
         .into_iter()
         .map(|mut row| {

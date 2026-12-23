@@ -55,7 +55,7 @@ pub(super) async fn benchmarks(
         "manual"
     };
     let key = format!("training-benchmarks-v1:{region}:{mode}");
-    let mut rows: Vec<Benchmark> = snapshot(&state.db, &key).await?;
+    let mut rows: Vec<Benchmark> = snapshot(&state, &key).await?;
     rows.retain(|row| row.trainers >= MIN_TRAINERS);
     Ok(Json(rows))
 }

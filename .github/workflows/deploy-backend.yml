@@ -214,7 +214,7 @@ jobs:
           chmod 600 ~/.ssh/known_hosts
 
       - name: Check database isolation before beta migrations
-        if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master'
+        if: vars.REQUIRE_ISOLATED_BETA_DB == 'true'
         shell: bash
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}

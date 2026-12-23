@@ -94,8 +94,16 @@ pub(super) struct Comparison {
     community: Community,
 }
 
+fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(db_err)
+            if matches!(db_err.code().as_deref(), Some("42P01") | Some("42703"))
+    )
+}
+
 impl Kind {
-    fn source(self) -> &'static str {
+    fn raw_source(self) -> &'static str {
         match self {
             Self::Pulls => {
                 r#"
@@ -120,7 +128,72 @@ impl Kind {
         }
     }
 
+    async fn personal_from_rollups(
+        self,
+        db: &PgPool,
+        account: &str,
+    ) -> Result<Option<Vec<Sample>>, AppError> {
+        let rows = match self {
+            Self::Pulls => {
+                sqlx::query_as::<_, Sample>(
+                    r#"
+                    SELECT banner_id AS group_id,
+                           gacha_type AS metric,
+                           '' AS mode,
+                           '' AS region,
+                           (rarity_3_pulls + rarity_2_pulls + rarity_1_pulls)::bigint AS attempts,
+                           rarity_3_pulls::bigint AS hits,
+                           rarity_2_pulls::bigint AS second_hits,
+                           1::bigint AS trainers
+                    FROM trainer_gacha_banner_summary
+                    WHERE account_id = $1
+                      AND gacha_type IN ('character', 'support')
+                      AND (rarity_3_pulls + rarity_2_pulls + rarity_1_pulls) > 0
+                    ORDER BY banner_id DESC, gacha_type
+                    "#,
+                )
+                .bind(account)
+                .fetch_all(db)
+                .await
+            }
+            Self::Training => {
+                sqlx::query_as::<_, Sample>(
+                    r#"
+                    SELECT group_id, metric, mode, region, attempts, hits,
+                           NULL::bigint AS second_hits, 1::bigint AS trainers
+                    FROM (
+                        SELECT scenario_id AS group_id, 'blue'::text AS metric, run_mode AS mode, region,
+                               blue_recorded_count AS attempts, blue_3star_count AS hits
+                        FROM trainer_run_region_rollup
+                        WHERE account_id = $1 AND blue_recorded_count > 0
+                        UNION ALL
+                        SELECT scenario_id AS group_id, 'pink'::text AS metric, run_mode AS mode, region,
+                               pink_recorded_count AS attempts, pink_3star_count AS hits
+                        FROM trainer_run_region_rollup
+                        WHERE account_id = $1 AND pink_recorded_count > 0
+                    ) rolled
+                    ORDER BY group_id DESC, metric, mode, region
+                    "#,
+                )
+                .bind(account)
+                .fetch_all(db)
+                .await
+            }
+        };
+
+        match rows {
+            Ok(list) if !list.is_empty() => Ok(Some(list)),
+            Ok(_) => Ok(None),
+            Err(err) if is_missing_relation_or_column(&err) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     async fn personal(self, db: &PgPool, account: &str) -> Result<Vec<Sample>, AppError> {
+        if let Some(rolled) = self.personal_from_rollups(db, account).await? {
+            return Ok(rolled);
+        }
+
         let sql = format!(
             r#"
             SELECT group_id, metric, mode, region, COUNT(*) AS attempts,
@@ -131,7 +204,7 @@ impl Kind {
             GROUP BY group_id, metric, mode, region
             ORDER BY group_id DESC, metric, mode, region
         "#,
-            self.source()
+            self.raw_source()
         );
 
         Ok(sqlx::query_as(&sql).bind(account).fetch_all(db).await?)
@@ -157,7 +230,7 @@ pub(super) async fn get_luck(
         Kind::Pulls => "pulls-v1",
         Kind::Training => "training-v1",
     };
-    let mut community: Community = snapshot(&state.db, key).await?;
+    let mut community: Community = snapshot(&state, key).await?;
     community.match_personal_groups(&personal);
 
     Ok(Json(Comparison {

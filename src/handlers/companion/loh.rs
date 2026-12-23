@@ -27,27 +27,51 @@ pub(in crate::handlers) async fn account_results(
     account_id: &str,
     limit: Option<i64>,
 ) -> Result<Vec<LohResultEntry>, sqlx::Error> {
-    let sql = format!(
+    let fast = sqlx::query_as::<_, LohResultEntry>(
         r#"
-        SELECT page.*, team.wins, team.losses
-        FROM (
-            SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
-                   league_score, ranking, perfect_league_score, is_finalist,
-                   hero_gauge, hero_skill_id, honor_chara_id, team_name,
-                   own_team_json, final_info_json, updated_at
-            FROM trainer_loh_results
-            WHERE account_id = $1
-            ORDER BY heroes_id DESC
-            LIMIT $2
-        ) page
-        {TEAM_RECORD}
-        ORDER BY page.heroes_id DESC
-        "#
-    );
+        SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
+               league_score, ranking, perfect_league_score,
+               team_wins AS wins, team_losses AS losses,
+               is_finalist, hero_gauge, hero_skill_id, honor_chara_id, team_name,
+               own_team_json, final_info_json, updated_at
+        FROM trainer_loh_results
+        WHERE account_id = $1
+        ORDER BY heroes_id DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(account_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await;
 
-    sqlx::query_as(&sql)
-        .bind(account_id)
-        .bind(limit)
-        .fetch_all(db)
-        .await
+    match fast {
+        Ok(rows) => Ok(rows),
+        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+            let sql = format!(
+                r#"
+                SELECT page.*, team.wins, team.losses
+                FROM (
+                    SELECT account_id, heroes_id, region, stage, stage_step, league_rank,
+                           league_score, ranking, perfect_league_score, is_finalist,
+                           hero_gauge, hero_skill_id, honor_chara_id, team_name,
+                           own_team_json, final_info_json, updated_at
+                    FROM trainer_loh_results
+                    WHERE account_id = $1
+                    ORDER BY heroes_id DESC
+                    LIMIT $2
+                ) page
+                {TEAM_RECORD}
+                ORDER BY page.heroes_id DESC
+                "#
+            );
+
+            sqlx::query_as(&sql)
+                .bind(account_id)
+                .bind(limit)
+                .fetch_all(db)
+                .await
+        }
+        Err(err) => Err(err),
+    }
 }

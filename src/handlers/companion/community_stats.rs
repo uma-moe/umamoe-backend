@@ -1,39 +1,97 @@
 use super::RecordsViewer;
-use crate::{errors::AppError, models::region::Region, AppState};
+use crate::{cache, errors::AppError, models::region::Region, AppState};
 use axum::{extract::State, Json as ResponseJson};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sqlx::{types::Json, PgPool};
+use sqlx::types::Json;
+use std::time::Duration;
 
-// Never rebuild a missing snapshot in an HTTP request.
-pub(super) async fn snapshot<T: DeserializeOwned + Send + Unpin + 'static>(
-    db: &PgPool,
+const L1_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+const L2_SNAPSHOT_TTL_SECS: u64 = 120;
+const DEFAULT_MAX_AGE_HOURS: i64 = 6;
+const DAILY_LOG_SCORES_MAX_AGE_HOURS: i64 = 48;
+
+fn l1_key(name: &str) -> String {
+    format!("community_snapshot:{name}")
+}
+
+// Never rebuild a missing snapshot in an HTTP request; read through L1 DashMap -> L2 Redis -> Postgres
+// with stale tolerance so momentary statistics worker restarts never trigger 503s.
+pub(super) async fn snapshot_optional_with_max_age<
+    T: DeserializeOwned + Serialize + Send + Unpin + 'static,
+>(
+    state: &AppState,
     name: &str,
-) -> Result<T, AppError> {
+    max_age_hours: i64,
+) -> Result<Option<T>, AppError> {
+    let mem_key = l1_key(name);
+    if let Some(cached) = cache::get::<T>(&mem_key) {
+        return Ok(Some(cached));
+    }
+
+    if let Some(redis) = &state.redis_store {
+        let redis_key = redis.key("community_snapshot", name);
+        if let Ok(Some(raw)) = redis.get_string(&redis_key).await {
+            if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+                let _ = cache::set(&mem_key, &parsed, L1_SNAPSHOT_TTL);
+                return Ok(Some(parsed));
+            }
+        }
+    }
+
     let result = sqlx::query_scalar::<_, Json<T>>(
         "SELECT payload FROM community_stat_snapshots
-         WHERE name = $1 AND refreshed_at >= now() - interval '15 minutes'",
+         WHERE name = $1 AND refreshed_at >= now() - make_interval(hours => $2)",
     )
     .bind(name)
-    .fetch_optional(db)
+    .bind(max_age_hours as i32)
+    .fetch_optional(&state.db)
     .await;
 
     match result {
-        Ok(Some(Json(payload))) => return Ok(payload),
-        Ok(None) => {}
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {}
-        Err(error) => return Err(error.into()),
+        Ok(Some(Json(payload))) => {
+            let _ = cache::set(&mem_key, &payload, L1_SNAPSHOT_TTL);
+            if let Some(redis) = &state.redis_store {
+                if let Ok(serialized) = serde_json::to_string(&payload) {
+                    let redis_key = redis.key("community_snapshot", name);
+                    let _ = redis
+                        .set_string_ex(&redis_key, &serialized, L2_SNAPSHOT_TTL_SECS)
+                        .await;
+                }
+            }
+            Ok(Some(payload))
+        }
+        Ok(None) => Ok(None),
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => Ok(None),
+        Err(error) => Err(error.into()),
     }
+}
 
-    Err(AppError::ServiceUnavailable(
-        "Community statistics are temporarily unavailable.".into(),
-    ))
+pub(super) async fn snapshot_optional<T: DeserializeOwned + Serialize + Send + Unpin + 'static>(
+    state: &AppState,
+    name: &str,
+) -> Result<Option<T>, AppError> {
+    snapshot_optional_with_max_age(state, name, DEFAULT_MAX_AGE_HOURS).await
+}
+
+pub(super) async fn snapshot<T: DeserializeOwned + Serialize + Send + Unpin + 'static>(
+    state: &AppState,
+    name: &str,
+) -> Result<T, AppError> {
+    snapshot_optional(state, name).await?.ok_or_else(|| {
+        AppError::ServiceUnavailable("Community statistics are temporarily unavailable.".into())
+    })
 }
 
 pub(super) async fn log_scores(
     _: RecordsViewer,
     State(state): State<AppState>,
 ) -> Result<ResponseJson<serde_json::Value>, AppError> {
-    snapshot(&state.db, "log-scores-v1").await.map(ResponseJson)
+    snapshot_optional_with_max_age(&state, "log-scores-v1", DAILY_LOG_SCORES_MAX_AGE_HOURS)
+        .await?
+        .map(ResponseJson)
+        .ok_or_else(|| {
+            AppError::ServiceUnavailable("Community statistics are temporarily unavailable.".into())
+        })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,5 +114,5 @@ pub(super) async fn cm_scores(
     _: RecordsViewer,
     State(state): State<AppState>,
 ) -> Result<ResponseJson<CmScores>, AppError> {
-    snapshot(&state.db, "cm-scores-v1").await.map(ResponseJson)
+    snapshot(&state, "cm-scores-v1").await.map(ResponseJson)
 }

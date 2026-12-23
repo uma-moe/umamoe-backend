@@ -3,12 +3,14 @@ use axum::{
     Json,
 };
 use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serialize};
+use std::time::Duration;
 
 use super::training_logs;
-
-use crate::{errors::AppError, models::region::Region, AppState};
+use crate::{cache, errors::AppError, models::region::Region, name_search, AppState};
 
 const PAGE_SIZE: i64 = 50;
+const RANKINGS_L1_TTL: Duration = Duration::from_secs(30);
+const RANKINGS_L2_TTL_SECS: u64 = 45;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,6 +20,18 @@ enum Board {
     Titles,
     Trophies,
     Completionists,
+}
+
+impl Board {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Runs => "runs",
+            Self::Awards => "awards",
+            Self::Titles => "titles",
+            Self::Trophies => "trophies",
+            Self::Completionists => "completionists",
+        }
+    }
 }
 
 fn default_region() -> Option<Region> {
@@ -50,7 +64,7 @@ pub(super) struct RankingsQuery {
     offset: u32,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub(super) struct Standing {
     position: i64,
     total: i64,
@@ -80,48 +94,219 @@ pub(super) struct Standing {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     deck: Option<serde_json::Value>,
-    #[sqlx(skip)]
+    #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     final_skill_ids: Option<Vec<i32>>,
-    #[sqlx(skip)]
+    #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     talent_level: Option<i32>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    historical_log_score: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    historical_log_score_runs: Option<i32>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_log_score: Option<i16>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_score_locked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-async fn best_runs(db: &sqlx::PgPool, query: RankingsQuery) -> Result<Vec<Standing>, AppError> {
+fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(db_err)
+            if matches!(db_err.code().as_deref(), Some("42P01") | Some("42703"))
+    )
+}
+
+async fn get_cached_page(state: &AppState, cache_key: &str) -> Option<Vec<Standing>> {
+    if let Some(hit) = cache::get::<Vec<Standing>>(cache_key) {
+        return Some(hit);
+    }
+    if let Some(redis) = &state.redis_store {
+        let rkey = redis.key("rankings", cache_key);
+        if let Ok(Some(raw)) = redis.get_string(&rkey).await {
+            if let Ok(parsed) = serde_json::from_str::<Vec<Standing>>(&raw) {
+                let _ = cache::set(cache_key, &parsed, RANKINGS_L1_TTL);
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+async fn put_cached_page(state: &AppState, cache_key: &str, rows: &[Standing]) {
+    let _ = cache::set(cache_key, &rows, RANKINGS_L1_TTL);
+    if let Some(redis) = &state.redis_store {
+        if let Ok(serialized) = serde_json::to_string(rows) {
+            let rkey = redis.key("rankings", cache_key);
+            let _ = redis
+                .set_string_ex(&rkey, &serialized, RANKINGS_L2_TTL_SECS)
+                .await;
+        }
+    }
+}
+
+async fn precomputed_runs(
+    state: &AppState,
+    query: &RankingsQuery,
+    mode: &str,
+) -> Result<Option<Vec<Standing>>, AppError> {
+    if query.card.is_some()
+        || query.support.is_some()
+        || query
+            .trainer
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(None);
+    }
+
+    let scope_region = match query.region {
+        Some(Region::Global) => "global",
+        Some(Region::Jp) => "jp",
+        None => "all",
+    };
+    let scope_scenario = query.scenario.unwrap_or(0);
+    let cache_key = (query.offset == 0).then(|| {
+        format!(
+            "runs:{scope_region}:{mode}:{scope_scenario}:{}",
+            u8::from(query.newest)
+        )
+    });
+    if let Some(key) = cache_key.as_deref() {
+        if let Some(cached) = get_cached_page(state, key).await {
+            return Ok(Some(cached));
+        }
+    }
+
+    let order = if query.newest {
+        "CASE WHEN claimed THEN completed_at END DESC NULLS LAST, score DESC, account_id"
+    } else {
+        "score DESC, account_id"
+    };
     let sql = format!(
-        include_str!("rankings/runs.sql"),
-        identified_trainer = training_logs::IDENTIFIED_TRAINER,
-        discoverable_run = training_logs::DISCOVERABLE_RUN,
-        filters = training_logs::LOG_FILTERS,
-        full_replay = training_logs::FULL_REPLAY,
-        build_join = training_logs::BUILD_JOIN,
-        veteran_visible = training_logs::VETERAN_VISIBLE,
-        page_size = PAGE_SIZE,
+        r#"
+        SELECT position, total, score, card_id, scenario_id,
+               NULL::bigint AS titles, NULL::bigint AS trophies, NULL::int[] AS completionist_trainee_ids,
+               CASE WHEN claimed THEN account_id END AS account_id,
+               CASE WHEN claimed THEN trainer_name END AS name,
+               CASE WHEN claimed THEN share_id END AS share_id,
+               (claimed AND full_log) AS full_log,
+               CASE WHEN claimed THEN region END AS region,
+               CASE WHEN claimed THEN turn_count END AS turn_count,
+               CASE WHEN claimed THEN completed_at END AS completed_at,
+               CASE WHEN claimed THEN final_stats END AS final_stats,
+               CASE WHEN claimed THEN deck END AS deck,
+               CASE WHEN claimed THEN final_skill_ids END AS final_skill_ids,
+               CASE WHEN claimed THEN talent_level::int END AS talent_level,
+               historical_log_score,
+               historical_log_score_runs,
+               current_log_score,
+               log_score_locked_at
+        FROM companion_public_best_runs
+        WHERE scope_region = $1
+          AND run_mode = $2
+          AND scope_scenario_id = $3
+        ORDER BY {order}
+        LIMIT {PAGE_SIZE} OFFSET $4
+        "#
     );
-    let trainer = query
-        .trainer
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+
+    match sqlx::query_as::<_, Standing>(&sql)
+        .bind(scope_region)
+        .bind(mode)
+        .bind(scope_scenario)
+        .bind(i64::from(query.offset))
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(rows) if !rows.is_empty() => {
+            if let Some(key) = cache_key.as_deref() {
+                put_cached_page(state, key, &rows).await;
+            }
+            Ok(Some(rows))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if is_missing_relation_or_column(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn best_runs(state: &AppState, query: RankingsQuery) -> Result<Vec<Standing>, AppError> {
     let mode = if query.independent {
         "independent"
     } else {
         "manual"
     };
-    let rows = sqlx::query_as::<_, training_logs::WithBuild<Standing>>(&sql)
-        // The shared veteran lookup reserves $1 for a verified owner. Rankings are always public.
+    if let Some(rows) = precomputed_runs(state, &query, mode).await? {
+        return Ok(rows);
+    }
+
+    let trainer_regex = query
+        .trainer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(name_search::name_contains_regex);
+
+    let indexed_sql = format!(
+        include_str!("rankings/runs.sql"),
+        identified_trainer = training_logs::IDENTIFIED_TRAINER,
+        discoverable_run = training_logs::DISCOVERABLE_RUN,
+        filters = training_logs::INDEXED_LOG_FILTERS,
+        score_cols = "r.historical_log_score, r.historical_log_score_runs, r.current_log_score, r.log_score_locked_at, ",
+        full_replay = training_logs::FULL_REPLAY,
+        build_join = training_logs::BUILD_JOIN,
+        veteran_visible = training_logs::VETERAN_VISIBLE,
+        page_size = PAGE_SIZE,
+    );
+
+    let rows = match sqlx::query_as::<_, training_logs::WithBuild<Standing>>(&indexed_sql)
         .bind(None::<&str>)
         .bind(query.region)
         .bind(query.scenario)
         .bind(query.card)
-        .bind(trainer)
+        .bind(trainer_regex.as_deref())
         .bind(query.newest)
         .bind(i64::from(query.offset))
         .bind(query.support)
         .bind(mode)
-        .fetch_all(db)
-        .await?;
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if is_missing_relation_or_column(&err) => {
+            let legacy_sql = format!(
+                include_str!("rankings/runs.sql"),
+                identified_trainer = training_logs::IDENTIFIED_TRAINER,
+                discoverable_run = training_logs::DISCOVERABLE_RUN,
+                filters = training_logs::LOG_FILTERS,
+                score_cols = "",
+                full_replay = training_logs::FULL_REPLAY,
+                build_join = training_logs::BUILD_JOIN,
+                veteran_visible = training_logs::VETERAN_VISIBLE,
+                page_size = PAGE_SIZE,
+            );
+            sqlx::query_as::<_, training_logs::WithBuild<Standing>>(&legacy_sql)
+                .bind(None::<&str>)
+                .bind(query.region)
+                .bind(query.scenario)
+                .bind(query.card)
+                .bind(trainer_regex.as_deref())
+                .bind(query.newest)
+                .bind(i64::from(query.offset))
+                .bind(query.support)
+                .bind(mode)
+                .fetch_all(&state.db)
+                .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     Ok(rows
         .into_iter()
@@ -166,13 +351,68 @@ const COMPLETIONIST_PAGE: &str = r#"
     )
 "#;
 
+async fn precomputed_awards(
+    state: &AppState,
+    board: Board,
+    offset: u32,
+) -> Result<Option<Vec<Standing>>, AppError> {
+    let board_key = board.as_str();
+    let cache_key = (offset == 0).then(|| format!("awards:{board_key}"));
+    if let Some(key) = cache_key.as_deref() {
+        if let Some(cached) = get_cached_page(state, key).await {
+            return Ok(Some(cached));
+        }
+    }
+
+    let sql = format!(
+        r#"
+        SELECT position, total, score, titles, trophies,
+               NULL::int AS card_id, NULL::int AS scenario_id,
+               CASE WHEN claimed THEN account_id END AS account_id,
+               CASE WHEN claimed THEN trainer_name END AS name,
+               NULL::text AS share_id,
+               CASE WHEN claimed THEN completionist_trainee_ids END AS completionist_trainee_ids,
+               FALSE AS full_log
+        FROM companion_award_rankings
+        WHERE board = $1
+        ORDER BY score DESC, account_id
+        LIMIT {PAGE_SIZE} OFFSET $2
+        "#
+    );
+
+    match sqlx::query_as::<_, Standing>(&sql)
+        .bind(board_key)
+        .bind(i64::from(offset))
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(rows) if !rows.is_empty() => {
+            if let Some(key) = cache_key.as_deref() {
+                put_cached_page(state, key, &rows).await;
+            }
+            Ok(Some(rows))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if is_missing_relation_or_column(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub(super) async fn rankings(
     _: super::RecordsViewer,
     State(state): State<AppState>,
     Query(query): Query<RankingsQuery>,
 ) -> Result<Json<Vec<Standing>>, AppError> {
+    if matches!(query.board, Board::Runs) {
+        return Ok(Json(best_runs(&state, query).await?));
+    }
+
+    if let Some(rows) = precomputed_awards(&state, query.board, query.offset).await? {
+        return Ok(Json(rows));
+    }
+
     let (source, page, kind) = match query.board {
-        Board::Runs => return Ok(Json(best_runs(&state.db, query).await?)),
+        Board::Runs => unreachable!(),
         Board::Completionists => (COMPLETIONISTS, COMPLETIONIST_PAGE, None),
         Board::Awards => (AWARDS, "ranked", None),
         Board::Titles => (AWARDS, "ranked", Some("title")),

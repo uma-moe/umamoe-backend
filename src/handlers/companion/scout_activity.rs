@@ -18,5 +18,5 @@ pub(super) async fn activity(
     State(state): State<AppState>,
     RecordsViewer(_): RecordsViewer,
 ) -> Result<Json<Vec<ScoutActivity>>, AppError> {
-    snapshot(&state.db, "activity-v1").await.map(Json)
+    snapshot(&state, "activity-v1").await.map(Json)
 }
