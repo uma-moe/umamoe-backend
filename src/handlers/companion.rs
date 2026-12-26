@@ -2719,6 +2719,8 @@ mod tests {
             visibility: "unlisted".to_string(),
             share_scope: "summary_only".to_string(),
             redact_trainer,
+            bot_verification: None,
+            bot_checked_at: None,
             started_at: Some(now),
             completed_at: Some(now),
             created_at: now,
