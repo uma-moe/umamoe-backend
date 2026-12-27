@@ -214,6 +214,23 @@ pub struct TrainingRunRow {
     pub completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub signed: bool,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub log_verdict: Option<String>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub received_at: Option<DateTime<Utc>>,
+    /// `verified`, `unchecked` or `unverified`. Missing for runs from before the check existed.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    /// When an unverified run is removed.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -371,6 +388,8 @@ pub struct PublicRunShareResponse {
     pub sparks: serde_json::Value,
     pub summary_metrics: serde_json::Value,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
     pub cdn_url: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_owner: bool,
