@@ -411,7 +411,10 @@ pub(super) async fn process_batch_with_simulator(
     }
 
     if deferred > 0 {
-        tracing::warn!(deferred, "Replay overviews or verifications deferred for retry");
+        tracing::warn!(
+            deferred,
+            "Replay overviews or verifications deferred for retry"
+        );
     }
 
     Ok(count)
@@ -452,9 +455,7 @@ async fn backfill_cm_slots(db: &PgPool) -> Result<usize, sqlx::Error> {
         };
         let round_no = match (row.round_no, cm_id) {
             (Some(r), _) if (1..=3).contains(&r) => None,
-            (_, Some(id)) => {
-                super::cm_win_rates::resolve_cm_round_no(id, row.recorded_at).await
-            }
+            (_, Some(id)) => super::cm_win_rates::resolve_cm_round_no(id, row.recorded_at).await,
             _ => None,
         };
         if (row.cm_id.is_none() && cm_id.is_some())
@@ -493,20 +494,15 @@ pub(crate) async fn run(state: AppState) {
                 0
             }
         };
-        let delay = match process_batch_with_simulator(
-            &state.db,
-            &storage,
-            simulator.as_deref(),
-        )
-        .await
-        {
-            Ok(count) if count == BATCH_SIZE as usize || backfilled > 0 => 1,
-            Ok(_) => 30,
-            Err(error) => {
-                tracing::warn!("Replay overview/verifier database update failed: {error}");
-                60
-            }
-        };
+        let delay =
+            match process_batch_with_simulator(&state.db, &storage, simulator.as_deref()).await {
+                Ok(count) if count == BATCH_SIZE as usize || backfilled > 0 => 1,
+                Ok(_) => 30,
+                Err(error) => {
+                    tracing::warn!("Replay overview/verifier database update failed: {error}");
+                    60
+                }
+            };
         tokio::time::sleep(Duration::from_secs(delay)).await;
     }
 }

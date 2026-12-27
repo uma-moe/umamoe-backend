@@ -121,7 +121,8 @@ pub(super) async fn get(
         .await?
         .ok_or_else(|| AppError::NotFound("Shared replay not found".into()))?;
     let is_owner = entry.viewer_is_owner;
-    let replay = entry.row;
+    let mut replay = entry.row;
+    super::verified_runs::describe_race(&mut replay);
 
     let payload = if query.include_payload.unwrap_or(false) {
         if let Some(source) = replay.r2_key.as_deref() {
@@ -194,6 +195,8 @@ pub(super) async fn get(
         cm_id: replay.cm_id,
         visibility: replay.visibility,
         redact_trainer: replay.redact_trainer,
+        verification: replay.verification,
+        verification_reason: replay.verification_reason,
         summary: replay.summary,
         recorded_at: replay.recorded_at,
         cdn_url: String::new(),
