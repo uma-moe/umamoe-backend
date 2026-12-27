@@ -1,10 +1,15 @@
 //! Links a trainer account to the signed-in user without a code in the profile comment.
 //!
-//! At the end of a career the companion names the fans it earned while the game still waits for the
-//! player to confirm it. Bots read the public fan total then and after the confirmation. If it grew
-//! by the named number, the sender plays on that account: before the confirmation nobody else can
-//! look the number up. The first reading takes every public page into account, so a number that one
-//! of them already shows proves nothing.
+//! There are two ways. The quick one is a login: the companion reports it, and the public profile
+//! has to show a login at the same moment. Someone who watches the profile closely enough could do
+//! the same, so such a link gives way to every other proof and never opens the uploads of an
+//! earlier owner.
+//!
+//! The strong one is a career. At its end the companion names the fans it earned while the game
+//! still waits for the player to confirm it. Bots read the public fan total then and after the
+//! confirmation. If it grew by the named number, the sender plays on that account: before the
+//! confirmation nobody else can look the number up. The first reading takes every public page into
+//! account, so a number that one of them already shows proves nothing.
 
 use std::time::Duration;
 
@@ -15,6 +20,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -46,6 +52,23 @@ const MOST_PROOFS_OF_ACCOUNT: i64 = 30;
 /// Numbers one user may name in a day for any account, because each one costs profile lookups.
 const MOST_PROOFS_PER_DAY: i64 = 20;
 
+/// How far the public login time may be from the moment the companion reported the login.
+const LOGIN_SECONDS_BEFORE: i32 = 30;
+const LOGIN_SECONDS_AFTER: i32 = 5;
+/// Reported logins that did not match before only a career or the comment helps.
+const MOST_LOGIN_MISSES_OF_USER: i64 = 3;
+const MOST_LOGIN_MISSES_OF_ACCOUNT: i64 = 6;
+const MOST_LOGINS_PER_DAY: i64 = 10;
+
+#[cfg(not(test))]
+const LOGIN_LOOKUPS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(5),
+    Duration::from_secs(20),
+];
+#[cfg(test)]
+const LOGIN_LOOKUPS: [Duration; 3] = [Duration::from_millis(5); 3];
+
 #[cfg(not(test))]
 const AFTER_LOOKUPS: [Duration; 4] = [
     Duration::from_secs(8),
@@ -62,6 +85,7 @@ const KEPT_DAYS: i32 = 60;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/trainer-proofs", get(list).post(name_fans))
+        .route("/trainer-proofs/login", post(log_in))
         .route("/trainer-proofs/answer", post(answer))
         .route("/trainer-proofs/:proof_id/finish", post(finish))
 }
@@ -69,7 +93,7 @@ pub fn router() -> Router<AppState> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TrainerState {
-    /// The next finished career decides.
+    /// The next login or finished career decides.
     Watching,
     /// Proven, and the player has not answered yet.
     Proven,
@@ -84,7 +108,8 @@ struct History {
     verified_by_user: bool,
     verified_by_other: bool,
     declined: bool,
-    proven: bool,
+    proven_by_career: bool,
+    proven_by_login: bool,
     misses: i64,
     proofs_of_user: i64,
     proofs_of_account: i64,
@@ -98,7 +123,7 @@ impl History {
             TrainerState::Taken
         } else if self.declined {
             TrainerState::Declined
-        } else if self.proven {
+        } else if self.proven_by_career || self.proven_by_login {
             TrainerState::Proven
         } else if self.misses >= MOST_MISSES
             || self.proofs_of_user >= MOST_PROOFS_OF_USER
@@ -118,16 +143,33 @@ async fn history(
 ) -> Result<History, sqlx::Error> {
     sqlx::query_as(
         r#"
+        WITH matching_logins AS (
+            SELECT user_id
+            FROM trainer_logins
+            WHERE account_id = $2 AND linked IS NULL
+              AND reported_at > NOW() - make_interval(days => $4)
+              AND public_login_at BETWEEN reported_at - make_interval(secs => $5)
+                                      AND reported_at + make_interval(secs => $6)
+        )
         SELECT
             EXISTS (SELECT 1 FROM linked_accounts
                     WHERE account_id = $2 AND user_id = $1
                       AND verification_status = 'verified') AS verified_by_user,
             EXISTS (SELECT 1 FROM linked_accounts
                     WHERE account_id = $2 AND user_id <> $1
-                      AND verification_status = 'verified') AS verified_by_other,
-            COALESCE(BOOL_OR(linked = FALSE) FILTER (WHERE user_id = $1), FALSE) AS declined,
+                      AND verification_status = 'verified'
+                      AND verification_method <> 'login') AS verified_by_other,
+            COALESCE(BOOL_OR(linked = FALSE) FILTER (WHERE user_id = $1), FALSE)
+                OR EXISTS (SELECT 1 FROM trainer_logins
+                           WHERE account_id = $2 AND user_id = $1
+                             AND linked = FALSE) AS declined,
             COALESCE(BOOL_OR(linked IS NULL AND ABS(fans_after - fans_before - career_fans) <= $3)
-                FILTER (WHERE user_id = $1), FALSE) AS proven,
+                FILTER (WHERE user_id = $1), FALSE) AS proven_by_career,
+            EXISTS (SELECT 1 FROM matching_logins WHERE user_id = $1)
+                AND NOT EXISTS (SELECT 1 FROM matching_logins WHERE user_id <> $1)
+                AND NOT EXISTS (SELECT 1 FROM linked_accounts
+                                WHERE account_id = $2 AND user_id <> $1
+                                  AND verification_status = 'verified') AS proven_by_login,
             COUNT(*) FILTER (WHERE user_id = $1 AND recent AND linked IS NULL
                 AND ABS(fans_after - fans_before - career_fans) > $3) AS misses,
             COUNT(*) FILTER (WHERE user_id = $1 AND recent AND linked IS NULL) AS proofs_of_user,
@@ -143,8 +185,130 @@ async fn history(
     .bind(account_id)
     .bind(FAN_TOLERANCE)
     .bind(COUNTED_DAYS)
+    .bind(LOGIN_SECONDS_BEFORE)
+    .bind(LOGIN_SECONDS_AFTER)
     .fetch_one(db)
     .await
+}
+
+#[derive(Debug, Deserialize)]
+struct LoggedIn {
+    account_id: String,
+}
+
+/// POST /trainer-proofs/login: the companion saw this trainer log in just now.
+async fn log_in(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(login): Json<LoggedIn>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let reported_at = Utc::now();
+    let user_id = companion_user(&state, &headers).await?;
+    let account_id = trainer_id(&login.account_id)?;
+
+    let mut transaction = state.db.begin().await?;
+    lock_account(&mut transaction, account_id).await?;
+    let trainer = history(&mut transaction, user_id, account_id)
+        .await?
+        .state();
+    let answer = Json(json!({ "state": trainer }));
+    if !matches!(trainer, TrainerState::Watching | TrainerState::Paused)
+        || !can_prove_by_login(&mut transaction, user_id, account_id).await?
+    {
+        return Ok(answer);
+    }
+    sqlx::query(
+        "DELETE FROM trainer_logins WHERE account_id = $1 AND linked IS NULL \
+         AND reported_at < NOW() - make_interval(days => $2)",
+    )
+    .bind(account_id)
+    .bind(KEPT_DAYS)
+    .execute(&mut *transaction)
+    .await?;
+    let login_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO trainer_logins (user_id, account_id, reported_at) \
+         VALUES ($1, $2, $3) RETURNING login_id",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .bind(reported_at)
+    .fetch_one(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+
+    let (db, account_id) = (state.db.clone(), account_id.to_owned());
+    tokio::spawn(async move {
+        if let Err(error) = read_login(&db, &account_id, login_id, reported_at).await {
+            tracing::warn!(%error, %login_id, "could not read the login time of a trainer");
+        }
+    });
+    Ok(answer)
+}
+
+/// Limits blind guesses, and keeps what an earlier owner uploaded behind a stronger proof.
+async fn can_prove_by_login(
+    db: &mut PgConnection,
+    user_id: Uuid,
+    account_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        WITH misses AS (
+            SELECT user_id
+            FROM trainer_logins
+            WHERE account_id = $2 AND linked IS NULL
+              AND reported_at > NOW() - make_interval(days => $3)
+              AND public_login_at NOT BETWEEN reported_at - make_interval(secs => $4)
+                                          AND reported_at + make_interval(secs => $5)
+        )
+        SELECT (SELECT COUNT(*) FROM misses) < $6
+           AND (SELECT COUNT(*) FROM misses WHERE user_id = $1) < $7
+           AND (SELECT COUNT(*) FROM trainer_logins
+                WHERE user_id = $1 AND reported_at > NOW() - INTERVAL '1 day') < $8
+           AND NOT EXISTS (SELECT 1 FROM trainer_support_roster WHERE account_id = $2)
+           AND NOT EXISTS (SELECT 1 FROM trainer_gacha_pulls WHERE account_id = $2)
+           AND NOT EXISTS (SELECT 1 FROM training_runs WHERE account_id = $2)
+           AND NOT EXISTS (SELECT 1 FROM race_replays WHERE account_id = $2)
+        "#,
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .bind(COUNTED_DAYS)
+    .bind(LOGIN_SECONDS_BEFORE)
+    .bind(LOGIN_SECONDS_AFTER)
+    .bind(MOST_LOGIN_MISSES_OF_ACCOUNT)
+    .bind(MOST_LOGIN_MISSES_OF_USER)
+    .bind(MOST_LOGINS_PER_DAY)
+    .fetch_one(db)
+    .await
+}
+
+/// The profile can take a moment to show a login. An older time only counts as a miss in the end.
+async fn read_login(
+    db: &PgPool,
+    account_id: &str,
+    login_id: Uuid,
+    reported_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let mut seen = None;
+    for wait in LOGIN_LOOKUPS {
+        tokio::time::sleep(wait).await;
+        let Some(login_at) = fan_readings::last_login(db, account_id).await? else {
+            continue;
+        };
+        seen = Some(login_at);
+        let seconds = (reported_at - login_at).num_seconds();
+        tracing::info!(%login_id, seconds, "public login time compared with the reported login");
+        if seconds <= i64::from(LOGIN_SECONDS_BEFORE) {
+            break;
+        }
+    }
+    sqlx::query("UPDATE trainer_logins SET public_login_at = $2 WHERE login_id = $1")
+        .bind(login_id)
+        .bind(seen)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,9 +477,13 @@ async fn list(
         r#"
         SELECT proofs.account_id, trainer.name
         FROM (
-            SELECT account_id, MAX(created_at) AS latest
-            FROM trainer_link_proofs
-            WHERE user_id = $1
+            SELECT account_id, MAX(seen_at) AS latest
+            FROM (
+                SELECT account_id, created_at AS seen_at
+                FROM trainer_link_proofs WHERE user_id = $1
+                UNION ALL
+                SELECT account_id, reported_at FROM trainer_logins WHERE user_id = $1
+            ) seen
             GROUP BY account_id
         ) proofs
         LEFT JOIN trainer ON trainer.account_id = proofs.account_id
@@ -358,9 +526,8 @@ async fn answer(
     let account_id = trainer_id(&answer.account_id)?;
     let mut transaction = state.db.begin().await?;
     lock_account(&mut transaction, account_id).await?;
-    let trainer = history(&mut transaction, user.user_id, account_id)
-        .await?
-        .state();
+    let history = history(&mut transaction, user.user_id, account_id).await?;
+    let trainer = history.state();
     match trainer {
         TrainerState::Proven => {}
         TrainerState::Linked => return Ok(Json(json!({ "state": trainer })).into_response()),
@@ -383,30 +550,39 @@ async fn answer(
             r#"
             INSERT INTO linked_accounts
                 (user_id, account_id, verification_status, verification_method, verified_at)
-            VALUES ($1, $2, 'verified', 'career', NOW())
+            VALUES ($1, $2, 'verified', $3, NOW())
             ON CONFLICT (user_id, account_id) DO UPDATE SET
                 verification_token = NULL,
                 verification_status = 'verified',
-                verification_method = 'career',
+                verification_method = EXCLUDED.verification_method,
                 verified_at = NOW(),
                 updated_at = NOW()
             "#,
         )
         .bind(user.user_id)
         .bind(account_id)
+        .bind(if history.proven_by_career {
+            "career"
+        } else {
+            "login"
+        })
         .execute(&mut *transaction)
         .await?;
     }
     // An unlinked trainer needs a new proof and a new answer.
-    sqlx::query(
+    for statement in [
         "UPDATE trainer_link_proofs SET linked = $3 \
          WHERE user_id = $1 AND account_id = $2 AND linked IS NULL",
-    )
-    .bind(user.user_id)
-    .bind(account_id)
-    .bind(answer.link)
-    .execute(&mut *transaction)
-    .await?;
+        "UPDATE trainer_logins SET linked = $3 \
+         WHERE user_id = $1 AND account_id = $2 AND linked IS NULL",
+    ] {
+        sqlx::query(statement)
+            .bind(user.user_id)
+            .bind(account_id)
+            .bind(answer.link)
+            .execute(&mut *transaction)
+            .await?;
+    }
     transaction.commit().await?;
 
     tracing::info!(user_id = %user.user_id, account_id, link = answer.link, "trainer proof answered");
@@ -500,7 +676,12 @@ mod tests {
             sqlx::raw_sql(
                 "CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY, task_type TEXT, task_data JSONB, \
                      priority INTEGER, status TEXT, created_at TIMESTAMPTZ); \
-                 CREATE TABLE cygames (account_id TEXT PRIMARY KEY, profile BIGINT, club BIGINT); \
+                 CREATE TABLE cygames (account_id TEXT PRIMARY KEY, profile BIGINT, club BIGINT, \
+                     login_at TIMESTAMPTZ); \
+                 CREATE TABLE trainer_support_roster (account_id TEXT); \
+                 CREATE TABLE trainer_gacha_pulls (account_id TEXT); \
+                 CREATE TABLE training_runs (account_id TEXT); \
+                 CREATE TABLE race_replays (account_id TEXT); \
                  CREATE TABLE trainer (account_id VARCHAR(255) PRIMARY KEY, name TEXT); \
                  INSERT INTO trainer VALUES ('123456789012', 'Lars');",
             )
@@ -540,7 +721,7 @@ mod tests {
         /// What the public pages of a trainer show. Without a club there is only the profile.
         async fn shows(&self, trainer: &str, profile: i64, club: Option<i64>) {
             sqlx::query(
-                "INSERT INTO cygames VALUES ($1, $2, $3) \
+                "INSERT INTO cygames (account_id, profile, club) VALUES ($1, $2, $3) \
                  ON CONFLICT (account_id) DO UPDATE SET profile = $2, club = $3",
             )
             .bind(trainer)
@@ -557,6 +738,7 @@ mod tests {
                 sqlx::query(
                     "UPDATE fan_readings SET read_at = clock_timestamp(), \
                          fans = CASE WHEN circle_id IS NULL THEN profile ELSE club END, \
+                         last_login_at = login_at, \
                          member_of = CASE WHEN circle_id IS NULL AND club IS NOT NULL THEN 77 END \
                      FROM cygames \
                      WHERE cygames.account_id = fan_readings.account_id AND read_at IS NULL",
@@ -566,6 +748,37 @@ mod tests {
                 .unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+        }
+
+        /// The companion reports a login that Cygames shows this many seconds earlier.
+        async fn login(&self, player: &Player, trainer: &str, seconds: i32) -> Value {
+            sqlx::query(
+                "INSERT INTO cygames (account_id, profile, login_at) \
+                 VALUES ($1, $2, NOW() - make_interval(secs => $3)) \
+                 ON CONFLICT (account_id) DO UPDATE SET login_at = EXCLUDED.login_at",
+            )
+            .bind(trainer)
+            .bind(TOTAL)
+            .bind(seconds)
+            .execute(&self.schema.db)
+            .await
+            .unwrap();
+            let body = json!({ "account_id": trainer });
+            let reply = self.companion(player, "/login", body).await;
+            self.bots_work(20).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            reply.body["state"].clone()
+        }
+
+        async fn state(&self, player: &Player) -> Value {
+            self.trainers(player).await[0]["state"].clone()
+        }
+
+        async fn logins(&self) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM trainer_logins")
+                .fetch_one(&self.schema.db)
+                .await
+                .unwrap()
         }
 
         async fn finish(&self, player: &Player, proof: &Value) -> Reply {
@@ -637,13 +850,166 @@ mod tests {
         proof["proof_id"].as_str().unwrap().parse().unwrap()
     }
 
-    fn career_link(player: &Player, trainer: &str) -> (Uuid, String, String, String) {
+    fn link(player: &Player, trainer: &str, method: &str) -> (Uuid, String, String, String) {
         (
             player.user_id,
             trainer.into(),
             "verified".into(),
-            "career".into(),
+            method.into(),
         )
+    }
+
+    fn career_link(player: &Player, trainer: &str) -> (Uuid, String, String, String) {
+        link(player, trainer, "career")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_login_links_the_trainer_after_the_player_agrees() {
+        let site = Site::open().await;
+        let player = site.player("player").await;
+        assert_eq!(site.login(&player, TRAINER, 4).await, "watching");
+        let waiting = json!([{ "account_id": TRAINER, "trainer_name": "Lars", "state": "proven" }]);
+        assert_eq!(site.trainers(&player).await, waiting);
+        assert!(site.links().await.is_empty());
+
+        let answer = site.answer(&player, TRAINER, true).await;
+        assert_eq!(answer.body["state"], "linked");
+        assert_eq!(site.links().await, [link(&player, TRAINER, "login")]);
+        assert_eq!(site.trainers(&player).await, json!([]));
+        assert_eq!(site.login(&player, TRAINER, 1).await, "linked");
+        assert_eq!(site.logins().await, 1);
+
+        let app = auth_app(site.schema.db.clone());
+        let path = format!("/api/auth/link/{TRAINER}");
+        send(app, "DELETE", &path, session_of(player.user_id), None).await;
+        assert_eq!(site.state(&player).await, "watching");
+        site.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_login_at_another_moment_proves_nothing_and_three_of_them_end_it() {
+        let site = Site::open().await;
+        let player = site.player("player").await;
+        for seconds in [40, 3_600, -20] {
+            assert_eq!(site.login(&player, TRAINER, seconds).await, "watching");
+            assert_eq!(site.state(&player).await, "watching");
+        }
+        site.login(&player, TRAINER, 1).await;
+        assert_eq!(site.state(&player).await, "watching");
+        assert_eq!(site.logins().await, 3);
+
+        // Another user still can, until too many tried. A career always can.
+        for name in ["second", "third"] {
+            let guesser = site.player(name).await;
+            site.login(&guesser, TRAINER, 40).await;
+            site.login(&guesser, TRAINER, 40).await;
+        }
+        assert_eq!(site.logins().await, 6);
+        let last = site.player("last").await;
+        site.login(&last, TRAINER, 1).await;
+        assert_eq!(site.trainers(&last).await, json!([]));
+        site.career(&player, TRAINER, FANS, FANS).await;
+        assert_eq!(site.state(&player).await, "proven");
+        site.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_user_reports_only_a_few_logins_a_day() {
+        let site = Site::open().await;
+        let player = site.player("player").await;
+        for trainer in 0..=MOST_LOGINS_PER_DAY {
+            site.login(&player, &format!("{}", 1_000 + trainer), 1)
+                .await;
+        }
+        assert_eq!(site.logins().await, MOST_LOGINS_PER_DAY);
+        site.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn two_users_with_the_same_login_need_a_career() {
+        let site = Site::open().await;
+        let (owner, watcher) = (site.player("owner").await, site.player("watcher").await);
+        site.login(&watcher, TRAINER, 5).await;
+        site.login(&owner, TRAINER, 1).await;
+        for player in [&owner, &watcher] {
+            assert_eq!(site.state(player).await, "watching");
+            let answer = site.answer(player, TRAINER, true).await;
+            assert_eq!(answer.status, StatusCode::CONFLICT);
+        }
+        site.career(&owner, TRAINER, FANS, FANS).await;
+        site.answer(&owner, TRAINER, true).await;
+        assert_eq!(site.links().await, [career_link(&owner, TRAINER)]);
+        site.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_login_gives_way_to_a_career_and_to_the_comment() {
+        for by_comment in [false, true] {
+            let site = Site::open().await;
+            let (owner, watcher) = (site.player("owner").await, site.player("watcher").await);
+            site.login(&watcher, TRAINER, 5).await;
+            site.answer(&watcher, TRAINER, true).await;
+            assert_eq!(site.links().await, [link(&watcher, TRAINER, "login")]);
+
+            // The owner is not told that the trainer is taken, but a login is not enough anymore.
+            site.login(&owner, TRAINER, 1).await;
+            assert_eq!(site.state(&owner).await, "watching");
+            let method = if by_comment {
+                let started = site.link_with_comment(&owner, TRAINER).await;
+                assert_eq!(started, StatusCode::OK);
+                "comment"
+            } else {
+                site.career(&owner, TRAINER, FANS, FANS).await;
+                site.answer(&owner, TRAINER, true).await;
+                "career"
+            };
+            assert_eq!(site.links().await, [link(&owner, TRAINER, method)]);
+            assert_eq!(site.login(&watcher, TRAINER, 1).await, "taken");
+            assert_eq!(site.state(&watcher).await, "taken");
+            site.close().await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_login_does_not_open_earlier_uploads() {
+        for table in [
+            "trainer_support_roster",
+            "trainer_gacha_pulls",
+            "training_runs",
+            "race_replays",
+        ] {
+            let site = Site::open().await;
+            let player = site.player("player").await;
+            sqlx::query(&format!("INSERT INTO {table} (account_id) VALUES ($1)"))
+                .bind(TRAINER)
+                .execute(&site.schema.db)
+                .await
+                .unwrap();
+            site.login(&player, TRAINER, 1).await;
+            assert_eq!(site.logins().await, 0, "{table}");
+            site.career(&player, TRAINER, FANS, FANS).await;
+            assert_eq!(site.state(&player).await, "proven");
+            site.close().await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_no_after_a_login_is_final() {
+        let site = Site::open().await;
+        let player = site.player("player").await;
+        site.login(&player, TRAINER, 1).await;
+        site.answer(&player, TRAINER, false).await;
+        assert_eq!(site.trainers(&player).await, json!([]));
+        assert_eq!(site.login(&player, TRAINER, 1).await, "declined");
+        assert_eq!(site.name(&player, TRAINER, FANS).await["state"], "declined");
+        site.close().await;
     }
 
     #[tokio::test]

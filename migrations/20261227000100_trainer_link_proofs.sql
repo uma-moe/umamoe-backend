@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS fan_readings (
     fans BIGINT,
     careers BIGINT,
     member_of BIGINT,
+    last_login_at TIMESTAMPTZ,
     requested_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     read_at TIMESTAMPTZ
 );
@@ -36,25 +37,44 @@ CREATE INDEX IF NOT EXISTS idx_trainer_link_proofs_account
 CREATE INDEX IF NOT EXISTS idx_trainer_link_proofs_user
     ON trainer_link_proofs (user_id, created_at DESC);
 
+-- The public profile shows when a trainer logged in last. Reporting a login at that moment shows
+-- that it happened on this account, or that someone watches the profile very closely.
+CREATE TABLE IF NOT EXISTS trainer_logins (
+    login_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    account_id VARCHAR(255) NOT NULL,
+    reported_at TIMESTAMPTZ NOT NULL,
+    public_login_at TIMESTAMPTZ,
+    linked BOOLEAN
+);
+
+CREATE INDEX IF NOT EXISTS idx_trainer_logins_account
+    ON trainer_logins (account_id, reported_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_trainer_logins_user
+    ON trainer_logins (user_id, reported_at DESC);
+
 ALTER TABLE linked_accounts
     ADD COLUMN IF NOT EXISTS verification_method VARCHAR(16) NOT NULL DEFAULT 'comment'
-        CHECK (verification_method IN ('comment', 'career'));
+        CHECK (verification_method IN ('comment', 'career', 'login'));
 
--- The profile comment is the stronger proof, so its owner takes the account back.
-CREATE OR REPLACE FUNCTION comment_proof_replaces_career_links() RETURNS TRIGGER
+-- A stronger proof takes the trainer back: the profile comment beats a career, and both beat a
+-- login.
+CREATE OR REPLACE FUNCTION stronger_proof_replaces_links() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
     DELETE FROM linked_accounts
     WHERE account_id = NEW.account_id
       AND user_id <> NEW.user_id
-      AND verification_method = 'career';
+      AND (verification_method = 'login'
+           OR (verification_method = 'career' AND NEW.verification_method = 'comment'));
     RETURN NULL;
 END;
 $$;
 
-DROP TRIGGER IF EXISTS trg_comment_proof_replaces_career_links ON linked_accounts;
-CREATE TRIGGER trg_comment_proof_replaces_career_links
+DROP TRIGGER IF EXISTS trg_stronger_proof_replaces_links ON linked_accounts;
+CREATE TRIGGER trg_stronger_proof_replaces_links
     AFTER INSERT OR UPDATE OF verification_status ON linked_accounts
     FOR EACH ROW
-    WHEN (NEW.verification_status = 'verified' AND NEW.verification_method = 'comment')
-    EXECUTE FUNCTION comment_proof_replaces_career_links();
+    WHEN (NEW.verification_status = 'verified' AND NEW.verification_method <> 'login')
+    EXECUTE FUNCTION stronger_proof_replaces_links();

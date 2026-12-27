@@ -1,7 +1,8 @@
-//! Public fan totals, read from Cygames by our own bots.
+//! Public fan totals and login times, read from Cygames by our own bots.
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,6 +18,7 @@ pub struct FanReading {
     pub fans: i64,
     /// The club named by the profile.
     pub member_of: Option<i64>,
+    pub last_login_at: Option<DateTime<Utc>>,
 }
 
 /// Asks the bots for the total on the profile, or on the page of this club.
@@ -68,6 +70,15 @@ pub async fn public_total(db: &PgPool, account_id: &str) -> Result<Option<i64>, 
     Ok(club.map(|club| club.fans.max(profile.fans)))
 }
 
+/// When the trainer logged in last, as anyone can see it on the profile.
+pub async fn last_login(
+    db: &PgPool,
+    account_id: &str,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    let profile = read(db, account_id, None).await?;
+    Ok(profile.and_then(|profile| profile.last_login_at))
+}
+
 async fn read(
     db: &PgPool,
     account_id: &str,
@@ -77,7 +88,7 @@ async fn read(
     for _ in 0..POLLS {
         tokio::time::sleep(POLL).await;
         let reading = sqlx::query_as(
-            "SELECT fans, member_of FROM fan_readings \
+            "SELECT fans, member_of, last_login_at FROM fan_readings \
              WHERE reading_id = $1 AND read_at IS NOT NULL",
         )
         .bind(reading_id)
