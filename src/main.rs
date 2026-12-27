@@ -383,6 +383,7 @@ async fn main() -> anyhow::Result<()> {
         r2,
     };
 
+    companion::load_run_policy()?;
     let db_background_jobs_disabled = skip_migrations
         || env_flag("DISABLE_DB_BACKGROUND_JOBS")
         || env_flag("DISABLE_DB_MAINTENANCE_TASKS");
@@ -391,6 +392,7 @@ async fn main() -> anyhow::Result<()> {
     if companion_workers_enabled {
         tokio::spawn(companion::process_cm_uploads(state.clone()));
         tokio::spawn(companion::process_replay_overviews(state.clone()));
+        tokio::spawn(companion::check_runs(state.clone()));
     }
     if user_writes_disabled || db_background_jobs_disabled {
         warn!(

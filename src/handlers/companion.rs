@@ -19,6 +19,7 @@ mod scout_activity;
 mod trainer_proofs;
 mod training_history;
 mod training_logs;
+mod verified_runs;
 
 pub(crate) use access::has_records_access;
 pub(super) use access::RecordsViewer;
@@ -41,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use uuid::Uuid;
+pub(crate) use verified_runs::{load_policy as load_run_policy, run as check_runs};
 
 use crate::models::region::RegionParam;
 use crate::{
@@ -288,6 +290,7 @@ async fn get_public_run_share(
         sparks: run.sparks,
         summary_metrics: run.summary_metrics,
         completed_at: run.completed_at,
+        verification: run.verification,
         cdn_url: String::new(),
         is_owner,
         turn_log,
@@ -1533,7 +1536,15 @@ async fn delete_run(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
+    remove_run(&state, &run).await?;
 
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "run_id": run_id }),
+    ))
+}
+
+/// Deletes a run with its logs and its shared copy.
+async fn remove_run(state: &AppState, run: &TrainingRunRow) -> Result<(), AppError> {
     sqlx::query(
         "WITH removed AS (
             DELETE FROM training_runs WHERE account_id = $1 AND run_id = $2
@@ -1542,8 +1553,8 @@ async fn delete_run(
         DELETE FROM trainer_play_rewards p USING removed r
         WHERE p.account_id = $1 AND p.region = r.region AND p.trained_chara_id = r.trained_chara_id",
     )
-        .bind(&account_id)
-        .bind(run_id)
+        .bind(&run.account_id)
+        .bind(run.run_id)
         .execute(&state.db)
         .await?;
 
@@ -1569,9 +1580,7 @@ async fn delete_run(
         }
     }
 
-    Ok(Json(
-        serde_json::json!({ "deleted": true, "run_id": run_id }),
-    ))
+    Ok(())
 }
 
 async fn list_replays(
@@ -2683,7 +2692,7 @@ fn map_r2_err(err: R2Error) -> AppError {
 mod tests {
     use super::*;
 
-    fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
+    pub(super) fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
         let now = Utc::now();
         let prefix =
             format!("u/123456789012/runs/{run_mode}/2026-12/00000000-0000-0000-0000-000000000000");
@@ -2725,6 +2734,11 @@ mod tests {
             completed_at: Some(now),
             created_at: now,
             updated_at: now,
+            signed: false,
+            fan_check: None,
+            received_at: None,
+            verification: None,
+            kept_until: None,
         }
     }
 
