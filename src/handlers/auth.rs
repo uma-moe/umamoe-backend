@@ -713,9 +713,10 @@ async fn link_account(
         return Err(AppError::BadRequest("account_id is required".into()));
     }
 
-    // Check if another user already has this account verified
+    // Check if another user already has this account verified. A link made by a finished career
+    // gives way once the profile comment is verified.
     let existing = sqlx::query_scalar::<_, Uuid>(
-        "SELECT user_id FROM linked_accounts WHERE account_id = $1 AND verification_status = 'verified' AND user_id != $2",
+        "SELECT user_id FROM linked_accounts WHERE account_id = $1 AND verification_status = 'verified' AND verification_method = 'comment' AND user_id != $2",
     )
     .bind(&account_id)
     .bind(user.user_id)
@@ -739,6 +740,7 @@ async fn link_account(
         DO UPDATE SET
             verification_token = $3,
             verification_status = 'pending',
+            verification_method = 'comment',
             verified_at = NULL,
             updated_at = NOW()
         "#,

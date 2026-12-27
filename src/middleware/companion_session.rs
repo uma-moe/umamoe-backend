@@ -108,7 +108,23 @@ pub fn is_path_allowed_for_companion_session(method: &str, path: &str, scopes: &
         return scopes.iter().any(|s| s == SCOPE_PREFS);
     }
 
+    if method.eq_ignore_ascii_case("POST") && is_trainer_proof_path(clean) {
+        return scopes.iter().any(|s| s == SCOPE_INGEST);
+    }
+
     false
+}
+
+/// Naming a career's fans and reporting its end. Answering the question needs the player's login.
+fn is_trainer_proof_path(path: &str) -> bool {
+    path.strip_prefix("/api/v4/companion/trainer-proofs")
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('/')
+                    .and_then(|rest| rest.strip_suffix("/finish"))
+                    .is_some_and(|proof_id| Uuid::parse_str(proof_id).is_ok())
+        })
 }
 
 pub async fn resolve_companion_session(
@@ -305,6 +321,32 @@ mod tests {
             "/api/v4/companion/prefs/123?foo=bar",
             &full_scopes
         ));
+        let finish = format!("/api/v4/companion/trainer-proofs/{}/finish", Uuid::nil());
+        for path in ["/api/v4/companion/trainer-proofs", finish.as_str()] {
+            assert!(is_path_allowed_for_companion_session(
+                "POST",
+                path,
+                &full_scopes
+            ));
+            assert!(!is_path_allowed_for_companion_session(
+                "GET",
+                path,
+                &full_scopes
+            ));
+            assert!(!is_path_allowed_for_companion_session(
+                "POST",
+                path,
+                &prefs_only
+            ));
+        }
+        for path in ["/answer", "-other", "/a/b/finish", "/finish"] {
+            let path = format!("/api/v4/companion/trainer-proofs{path}");
+            assert!(!is_path_allowed_for_companion_session(
+                "POST",
+                &path,
+                &full_scopes
+            ));
+        }
 
         // Denied routes & methods
         assert!(!is_path_allowed_for_companion_session(

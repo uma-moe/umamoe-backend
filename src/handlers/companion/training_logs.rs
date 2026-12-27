@@ -166,6 +166,7 @@ impl WithBuild<TrainingRunRow> {
             }
         }
 
+        super::verified_runs::describe(&mut self.run);
         self.run
     }
 }
