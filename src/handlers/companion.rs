@@ -3,6 +3,7 @@ mod benchmarks;
 mod cm_win_rates;
 mod community_stats;
 mod competition_logs;
+mod installations;
 mod loh;
 mod luck;
 mod population;
@@ -26,7 +27,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header::USER_AGENT, request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -117,6 +118,7 @@ pub fn protected_router() -> Router<AppState> {
                 .delete(revoke_all_companion_sessions),
         )
         .route("/sessions/:session_id", delete(revoke_companion_session))
+        .route("/installations", post(installations::register))
         .route(
             "/prefs/:account_id",
             get(get_sync_prefs).put(update_sync_prefs),

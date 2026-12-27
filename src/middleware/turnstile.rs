@@ -22,7 +22,11 @@ use std::{
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::{redis_store::RedisStore, AppState};
+use crate::{
+    middleware::{companion_installation, companion_session},
+    redis_store::RedisStore,
+    AppState,
+};
 
 const TURNSTILE_VERIFY_URL: &str = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const BROWSER_PROOF_COOKIE: &str = "uma_browser_proof";
@@ -969,6 +973,10 @@ pub async fn verify_internal_credential(
     let payload = payload.map(|Json(payload)| payload).unwrap_or_default();
     let context = internal_verification_context(&headers, &payload, client_ip);
     let should_record_usage = payload.record_usage.unwrap_or(true);
+
+    if companion_installation::is_signed(&headers) {
+        return verify_installation(&state, &headers, context).await;
+    }
 
     if let Some(raw_token) = crate::middleware::companion_session::extract_companion_token(&headers)
     {
@@ -2134,6 +2142,78 @@ fn is_browser_context_host(host: &str) -> bool {
         let allowed = strip_www_prefix(allowed);
         host == allowed || host.ends_with(&format!(".{}", allowed))
     })
+}
+
+async fn verify_installation(
+    state: &AppState,
+    headers: &HeaderMap,
+    context: InternalVerificationContext,
+) -> Response {
+    let refuse = |status, context, error| {
+        warn!(
+            error,
+            "Internal credential verifier rejected a companion installation"
+        );
+        internal_verification_error(status, "companion_session", context, error)
+    };
+    let now = chrono::Utc::now().timestamp();
+    let key = match companion_installation::signer(headers, &context.method, &context.path, now) {
+        Ok(key) => key,
+        Err(error) => return refuse(StatusCode::FORBIDDEN, context, error.code()),
+    };
+    let session = match companion_session::resolve_installation_cached(&state.db, &key).await {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return refuse(
+                StatusCode::UNAUTHORIZED,
+                context,
+                "invalid_companion_installation",
+            )
+        }
+        Err(error) => {
+            error!("Companion installation lookup failed: {error}");
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                context,
+                "companion_session_lookup_failed",
+            );
+        }
+    };
+    if !companion_session::is_path_allowed_for_companion_session(
+        &context.method,
+        &context.path,
+        &session.scopes,
+    ) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            context,
+            "companion_session_scope_denied",
+        );
+    }
+
+    companion_session::record_companion_session_used(
+        state.db.clone(),
+        session.session_id,
+        state.user_writes_disabled,
+    );
+    let response = InternalCredentialVerificationResponse {
+        valid: true,
+        credential: "companion_session",
+        message: "valid_companion_installation",
+        usage_recorded: false,
+        user_id: Some(session.user_id),
+        context,
+        api_key: None,
+        browser_proof: None,
+        companion_session: Some(InternalCompanionSessionVerification {
+            session_id: session.session_id,
+            user_id: session.user_id,
+            device_name: session.device_name,
+            scopes: session.scopes,
+        }),
+        error: None,
+    };
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 fn internal_verification_error(

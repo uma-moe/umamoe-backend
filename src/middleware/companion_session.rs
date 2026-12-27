@@ -12,6 +12,8 @@ pub const COMPANION_TOKEN_PREFIX: &str = "uma_cmp_";
 pub const COMPANION_TOKEN_HEADER: &str = "X-Companion-Token";
 pub const SCOPE_INGEST: &str = "companion:ingest";
 pub const SCOPE_PREFS: &str = "companion:prefs";
+/// Where a companion exchanges its token for a key of its own.
+pub const INSTALLATIONS_PATH: &str = "/api/v4/companion/installations";
 pub const DEFAULT_SCOPES: &[&str] = &[SCOPE_INGEST, SCOPE_PREFS];
 pub const MAX_ACTIVE_COMPANION_SESSIONS_PER_USER: i64 = 20;
 
@@ -94,11 +96,15 @@ pub fn extract_companion_token(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
-/// Companion tokens are strictly scoped to `/ingest/*` and read-only `GET/HEAD /api/v4/companion/prefs/*`.
+/// Companion tokens are strictly scoped to `/ingest/*`, registering a key and read-only `GET/HEAD /api/v4/companion/prefs/*`.
 pub fn is_path_allowed_for_companion_session(method: &str, path: &str, scopes: &[String]) -> bool {
     let clean = path.split('?').next().unwrap_or(path);
 
     if clean == "/ingest" || clean.starts_with("/ingest/") {
+        return scopes.iter().any(|s| s == SCOPE_INGEST);
+    }
+
+    if clean == INSTALLATIONS_PATH && method.eq_ignore_ascii_case("POST") {
         return scopes.iter().any(|s| s == SCOPE_INGEST);
     }
 
@@ -163,6 +169,47 @@ pub async fn resolve_companion_session_cached(
     }
 
     Ok(record)
+}
+
+/// The session of an installation. Shares the cache, so revoking it takes effect like for a token.
+pub async fn resolve_installation_cached(
+    db: &PgPool,
+    public_key: &[u8; 32],
+) -> Result<Option<CompanionSessionRecord>, sqlx::Error> {
+    let cache = session_cache();
+    let cache_key = format!("key:{}", hex::encode(public_key));
+    if let Some(entry) = cache.get(&cache_key) {
+        let (record, expires_at) = entry.value();
+        if Instant::now() < *expires_at {
+            return Ok(record.clone());
+        }
+    }
+
+    let row = sqlx::query(
+        "SELECT session_id, user_id, device_name, token_prefix, scopes \
+         FROM companion_sessions WHERE public_key = $1 AND revoked_at IS NULL",
+    )
+    .bind(public_key.as_slice())
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let record = CompanionSessionRecord {
+        session_id: row.try_get("session_id")?,
+        user_id: row.try_get("user_id")?,
+        device_name: row.try_get("device_name")?,
+        token_prefix: row.try_get("token_prefix")?,
+        scopes: row.try_get("scopes")?,
+    };
+
+    if cache.len() < SESSION_CACHE_MAX_ENTRIES {
+        cache.insert(
+            cache_key,
+            (Some(record.clone()), Instant::now() + SESSION_CACHE_TTL),
+        );
+    }
+    Ok(Some(record))
 }
 
 pub fn forget_cached_companion_session(session_id: Uuid) {

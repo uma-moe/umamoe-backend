@@ -41,6 +41,7 @@ redis = { version = "0.32", default-features = false, features = ["tokio-comp"] 
 
 # Cryptography (email hashing)
 hmac = "0.12"
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
 hex = "0.4"
 
 # Environment
