@@ -305,6 +305,20 @@ pub struct RaceReplayRow {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sim_status: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub signed: bool,
+    /// `None` for races from before the check existed.
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub race_findings: Option<Vec<String>>,
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub race_confirmed: bool,
+    /// `verified`, `unchecked` or `unverified`. Missing for races from before the check existed.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
     pub summary: serde_json::Value,
     #[serde(skip)]
     #[sqlx(default)]
@@ -407,6 +421,8 @@ pub struct PublicReplayShareResponse {
     pub cm_id: Option<i32>,
     pub visibility: String,
     pub redact_trainer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
     pub summary: serde_json::Value,
     pub recorded_at: DateTime<Utc>,
     pub cdn_url: String,

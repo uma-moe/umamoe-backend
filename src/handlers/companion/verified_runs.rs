@@ -1,4 +1,4 @@
-//! Says which runs are verified, and removes the ones that never will be.
+//! Says which runs and races are verified, and removes runs that never will be.
 //!
 //! Ingest checks a run while it is played and stores a verdict. Only signed uploads can be
 //! verified, so old companion versions are phased out from a time we set.
@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{fetch_owned_run, remove_run, AppState, TrainingRunRow};
+use super::{fetch_owned_run, remove_run, AppState, RaceReplayRow, TrainingRunRow};
 use crate::errors::AppError;
 
 const FROM_VARIABLE: &str = "COMPANION_VERIFIED_RUNS_FROM";
@@ -75,6 +75,26 @@ fn describe_with(run: &mut TrainingRunRow, policy: Policy) {
     let is_removed =
         state == "unverified" && policy.from.is_some_and(|from| run.created_at >= from);
     run.kept_until = is_removed.then(|| received_at + TimeDelta::days(KEPT_DAYS));
+}
+
+/// A race counts if our engine gets exactly the same one from its seed, or if someone else in the
+/// room uploaded the same one. Ingest notes what speaks against it.
+pub(super) fn describe_race(race: &mut RaceReplayRow) {
+    describe_race_with(race, POLICY.get().copied().unwrap_or_default());
+}
+
+fn describe_race_with(race: &mut RaceReplayRow, policy: Policy) {
+    let is_phased_out = policy.from.is_some_and(|from| race.created_at >= from);
+    let is_clean = race.race_findings.as_ref().is_some_and(Vec::is_empty);
+    let is_proven = race.race_confirmed || race.sim_status.as_deref() == Some("verified");
+    let state = match race.signed {
+        false if !is_phased_out => return,
+        false => "unverified",
+        true if is_clean && is_proven => "verified",
+        // Our engine can also be wrong about a race, so a mismatch alone proves nothing.
+        true => "unchecked",
+    };
+    race.verification = Some(state.to_owned());
 }
 
 pub(crate) async fn run(state: AppState) {
@@ -291,6 +311,55 @@ mod tests {
             describe_with(&mut run, Policy::default());
             assert_eq!(run.kept_until, None, "nothing is removed without a start");
         }
+    }
+
+    #[test]
+    fn a_race_needs_our_engine_or_a_second_player() {
+        let start = Utc::now();
+        let policy = Policy { from: Some(start) };
+        let race = |is_signed, sim: &str, is_confirmed, findings: Option<&[&str]>| {
+            let mut race: RaceReplayRow = serde_json::from_value(serde_json::json!({
+                "replay_id": Uuid::nil(), "account_id": "1", "race_kind": "cm", "summary": {},
+                "race_id": null, "cm_id": 22, "r2_key": null, "r2_size_bytes": null,
+                "share_id": null, "visibility": "private", "redact_trainer": false,
+                "recorded_at": start, "created_at": start, "updated_at": start,
+            }))
+            .unwrap();
+            race.signed = is_signed;
+            race.sim_status = Some(sim.to_owned());
+            race.race_confirmed = is_confirmed;
+            race.race_findings =
+                findings.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            race
+        };
+        let none: Option<&[&str]> = Some(&[]);
+        for (mut race, expected) in [
+            (race(true, "verified", false, none), "verified"),
+            (race(true, "mismatch", true, none), "verified"),
+            (race(true, "pending", false, none), "unchecked"),
+            (race(true, "mismatch", false, none), "unchecked"),
+            (race(true, "verified", false, None), "unchecked"),
+            (
+                race(true, "verified", false, Some(&["not_in_race"])),
+                "unchecked",
+            ),
+            (
+                race(true, "verified", false, Some(&["room_differs"])),
+                "unchecked",
+            ),
+            (
+                race(true, "verified", true, Some(&["runner_differs"])),
+                "unchecked",
+            ),
+            (race(false, "verified", true, none), "unverified"),
+        ] {
+            describe_race_with(&mut race, policy);
+            assert_eq!(race.verification.as_deref(), Some(expected));
+        }
+
+        let mut old = race(false, "verified", true, None);
+        describe_race_with(&mut old, Policy::default());
+        assert_eq!(old.verification, None);
     }
 
     #[test]

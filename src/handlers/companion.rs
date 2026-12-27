@@ -1596,7 +1596,7 @@ async fn list_replays(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
                round_no, race_num, room_id, course_id, random_seed,
-               r2_key, r2_size_bytes, sim_status,
+               r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
                CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
                           OR jsonb_typeof(summary) <> 'object' THEN summary
                     ELSE summary || jsonb_build_object('overview', owner_overview)
@@ -1653,6 +1653,7 @@ async fn list_replays(
         .map(|mut replay| {
             replay.share_id =
                 (replay.visibility != "private").then(|| replay.replay_id.to_string());
+            verified_runs::describe_race(&mut replay);
             replay
         })
         .collect();
@@ -1669,6 +1670,7 @@ async fn get_replay_detail(
     require_owner(&state, &auth_user, &account_id).await?;
     let (mut replay, setup_json) =
         fetch_owned_replay_with_setup(&state.db, &account_id, replay_id).await?;
+    verified_runs::describe_race(&mut replay);
 
     let payload = if query.include_payload.unwrap_or(false) {
         let mut from_r2 = None;
@@ -2406,7 +2408,8 @@ async fn fetch_owned_replay_with_setup(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
                round_no, race_num, room_id, course_id, random_seed,
-               r2_key, r2_size_bytes, sim_status, summary, share_id, visibility,
+               r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
+               summary, share_id, visibility,
                redact_trainer, recorded_at, created_at, updated_at, setup_json
         FROM race_replays
         WHERE account_id = $1 AND replay_id = $2
