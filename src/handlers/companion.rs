@@ -16,6 +16,7 @@ mod replay_shares;
 mod rewards;
 mod run_privacy;
 mod scout_activity;
+mod trainer_proofs;
 mod training_history;
 mod training_logs;
 
@@ -174,6 +175,7 @@ pub fn protected_router() -> Router<AppState> {
             "/automation/attestation/:account_id",
             get(get_automation_attestation).post(record_automation_attestation),
         )
+        .merge(trainer_proofs::router())
         .route("/export/:account_id", get(export_companion_data))
         .route("/data/:account_id", delete(delete_companion_data))
 }

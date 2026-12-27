@@ -20,6 +20,7 @@ mod database;
 mod database_maintenance;
 mod errors;
 mod extended_factors;
+mod fan_readings;
 mod handlers;
 mod middleware;
 mod models;
