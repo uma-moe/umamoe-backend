@@ -46,6 +46,28 @@ const MOST_PROOFS_OF_ACCOUNT: i64 = 30;
 const MOST_PROOFS_PER_DAY: i64 = 20;
 /// Trainers one user may have that no career has locked yet.
 const MOST_TRUSTED: i64 = 5;
+/// Everything a linked trainer opens to its owner. Unlinking keeps these rows, so a login alone must
+/// not open them. A new table with data of a trainer belongs in here.
+const OWNER_TABLES: [&str; 18] = [
+    "career_plans",
+    "race_replays",
+    "race_schedules",
+    "trainer_achievements",
+    "trainer_cm_chara_stats",
+    "trainer_cm_results",
+    "trainer_economy_balances",
+    "trainer_economy_daily",
+    "trainer_event_records",
+    "trainer_gacha_pulls",
+    "trainer_inventory_sync",
+    "trainer_loh_results",
+    "trainer_play_rewards",
+    "trainer_support_roster",
+    "trainer_trainees",
+    "training_runs",
+    "user_privacy_settings",
+    "veteran_characters",
+];
 
 #[cfg(not(test))]
 const AFTER_LOOKUPS: [Duration; 4] = [
@@ -197,7 +219,11 @@ async fn can_be_trusted(
     user_id: Uuid,
     account_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    let is_unused: String = OWNER_TABLES
+        .iter()
+        .map(|table| format!(" AND NOT EXISTS (SELECT 1 FROM {table} WHERE account_id = $2)"))
+        .collect();
+    sqlx::query_scalar(&format!(
         r#"
         SELECT (SELECT COUNT(*) FROM linked_accounts
                 WHERE user_id = $1 AND verification_status = 'verified'
@@ -209,12 +235,9 @@ async fn can_be_trusted(
                            WHERE account_id = $2 AND user_id = $1
                              AND verification_status = 'pending'
                              AND updated_at > NOW() - INTERVAL '1 hour')
-           AND NOT EXISTS (SELECT 1 FROM trainer_support_roster WHERE account_id = $2)
-           AND NOT EXISTS (SELECT 1 FROM trainer_gacha_pulls WHERE account_id = $2)
-           AND NOT EXISTS (SELECT 1 FROM training_runs WHERE account_id = $2)
-           AND NOT EXISTS (SELECT 1 FROM race_replays WHERE account_id = $2)
+           {is_unused}
         "#,
-    )
+    ))
     .bind(user_id)
     .bind(account_id)
     .bind(MOST_TRUSTED)
@@ -591,16 +614,20 @@ mod tests {
                 "CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY, task_type TEXT, task_data JSONB, \
                      priority INTEGER, status TEXT, created_at TIMESTAMPTZ); \
                  CREATE TABLE cygames (account_id TEXT PRIMARY KEY, profile BIGINT, club BIGINT); \
-                 CREATE TABLE trainer_support_roster (account_id TEXT); \
-                 CREATE TABLE trainer_gacha_pulls (account_id TEXT); \
-                 CREATE TABLE training_runs (account_id TEXT); \
-                 CREATE TABLE race_replays (account_id TEXT); \
                  CREATE TABLE trainer (account_id VARCHAR(255) PRIMARY KEY, name TEXT); \
                  INSERT INTO trainer VALUES ('123456789012', 'Lars');",
             )
             .execute(&schema.db)
             .await
             .unwrap();
+            for table in OWNER_TABLES {
+                sqlx::raw_sql(&format!(
+                    "DROP TABLE IF EXISTS {table} CASCADE; CREATE TABLE {table} (account_id TEXT)"
+                ))
+                .execute(&schema.db)
+                .await
+                .unwrap();
+            }
             let app = Router::new()
                 .nest(
                     "/api/v4/companion",
@@ -814,12 +841,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
     async fn a_login_never_opens_what_someone_else_uploaded_but_a_career_does() {
-        for table in [
-            "trainer_support_roster",
-            "trainer_gacha_pulls",
-            "training_runs",
-            "race_replays",
-        ] {
+        for table in OWNER_TABLES {
             let site = Site::open().await;
             let player = site.player("player").await;
             site.uploaded_before(table).await;
