@@ -52,7 +52,9 @@ fn first<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 }
 
 fn number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
 fn signed_seed(value: &Value) -> Option<i32> {
@@ -216,8 +218,8 @@ pub(in crate::handlers::companion) fn extract_setup_and_meta(
     )
     .and_then(signed_seed);
     let room_id = find_in(&sources, &["room_id", "roomId"]).and_then(positive_i64);
-    let cm_id = find_in(&sources, &["cm_id", "cmId", "champions_id", "championsId"])
-        .and_then(positive_i32);
+    let cm_id =
+        find_in(&sources, &["cm_id", "cmId", "champions_id", "championsId"]).and_then(positive_i32);
     let round_no = find_in(&sources, &["round_no", "roundNo"])
         .and_then(positive_i32)
         .filter(|&r| (1..=3).contains(&r))
@@ -406,10 +408,14 @@ fn has_runners_array(obj: &Value) -> bool {
 }
 
 pub(in crate::handlers::companion) fn has_playable_setup(setup: &Value) -> bool {
-    let source = setup.get("capture").filter(|v| v.is_object()).unwrap_or(setup);
+    let source = setup
+        .get("capture")
+        .filter(|v| v.is_object())
+        .unwrap_or(setup);
     let data = first(source, &["data", "race"]).unwrap_or(source);
     if let (Some(starts), Some(results)) = (
-        data.get("race_start_params_array").and_then(Value::as_array),
+        data.get("race_start_params_array")
+            .and_then(Value::as_array),
         data.get("race_result_array").and_then(Value::as_array),
     ) {
         let count = starts.len().min(results.len());
@@ -546,7 +552,8 @@ pub(in crate::handlers::companion) async fn verify_recording(
     let data = first(source, &["data", "race"]).unwrap_or(source);
 
     if let (Some(starts), Some(results)) = (
-        data.get("race_start_params_array").and_then(Value::as_array),
+        data.get("race_start_params_array")
+            .and_then(Value::as_array),
         data.get("race_result_array").and_then(Value::as_array),
     ) {
         let count = starts.len().min(results.len());
@@ -627,13 +634,9 @@ pub(in crate::handlers::companion) async fn verify_recording(
     } else {
         resolve_round_course_id(payload).await
     };
-    let Some(req) = prepare_single_sim_request(
-        payload,
-        course_hint,
-        None,
-        true,
-        "uma.moe/replay-verify",
-    ) else {
+    let Some(req) =
+        prepare_single_sim_request(payload, course_hint, None, true, "uma.moe/replay-verify")
+    else {
         return VerifyOutcome::Unverifiable {
             reason: "missing_course_or_seed".into(),
         };
@@ -781,7 +784,9 @@ pub(in crate::handlers::companion) async fn reconstruct_payload(
         .pointer("/replay/data")
         .and_then(non_empty_str)
         .ok_or_else(|| AppError::ServiceUnavailable("Simulator returned an empty replay".into()))?;
-    let resolved_course = req["capture"]["courseId"].as_u64().and_then(|v| u32::try_from(v).ok());
+    let resolved_course = req["capture"]["courseId"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
     inject_single_scenario(&mut reconstructed, b64, resolved_course);
     Ok(reconstructed)
 }

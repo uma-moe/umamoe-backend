@@ -121,6 +121,7 @@ pub async fn resolve_companion_session(
         SELECT session_id, user_id, device_name, token_prefix, scopes
         FROM companion_sessions
         WHERE token_hash = $1 AND revoked_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM companion_bans ban WHERE ban.user_id = companion_sessions.user_id)
         "#,
     )
     .bind(&token_hash)
@@ -163,6 +164,78 @@ pub async fn resolve_companion_session_cached(
     }
 
     Ok(record)
+}
+
+/// What is known about the key of an installation.
+#[derive(Debug, Clone)]
+pub enum InstallationState {
+    Active(CompanionSessionRecord),
+    Unknown,
+    /// The player removed it on the companion page.
+    Removed,
+    Banned,
+}
+
+impl InstallationState {
+    /// What Umapyon and the companion page act on.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Active(_) => "",
+            Self::Unknown => "invalid_companion_installation",
+            Self::Removed => "companion_installation_revoked",
+            Self::Banned => "companion_banned",
+        }
+    }
+}
+
+/// Shares the cache with tokens, so removing an installation takes effect like for a token.
+pub async fn resolve_installation_cached(
+    db: &PgPool,
+    public_key: &[u8; 32],
+) -> Result<InstallationState, sqlx::Error> {
+    let cache = session_cache();
+    let cache_key = format!("key:{}", hex::encode(public_key));
+    if let Some(entry) = cache.get(&cache_key) {
+        if let (Some(record), expires_at) = entry.value() {
+            if Instant::now() < *expires_at {
+                return Ok(InstallationState::Active(record.clone()));
+            }
+        }
+    }
+
+    let row = sqlx::query(
+        "SELECT session_id, user_id, device_name, token_prefix, scopes, \
+                revoked_at IS NOT NULL AS removed, \
+                EXISTS (SELECT 1 FROM companion_bans ban WHERE ban.user_id = session.user_id) AS banned \
+         FROM companion_sessions session WHERE public_key = $1",
+    )
+    .bind(public_key.as_slice())
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(InstallationState::Unknown);
+    };
+    if row.try_get("banned")? {
+        return Ok(InstallationState::Banned);
+    }
+    if row.try_get("removed")? {
+        return Ok(InstallationState::Removed);
+    }
+    let record = CompanionSessionRecord {
+        session_id: row.try_get("session_id")?,
+        user_id: row.try_get("user_id")?,
+        device_name: row.try_get("device_name")?,
+        token_prefix: row.try_get("token_prefix")?,
+        scopes: row.try_get("scopes")?,
+    };
+
+    if cache.len() < SESSION_CACHE_MAX_ENTRIES {
+        cache.insert(
+            cache_key,
+            (Some(record.clone()), Instant::now() + SESSION_CACHE_TTL),
+        );
+    }
+    Ok(InstallationState::Active(record))
 }
 
 pub fn forget_cached_companion_session(session_id: Uuid) {

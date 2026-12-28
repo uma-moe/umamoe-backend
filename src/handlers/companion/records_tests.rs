@@ -1,3 +1,4 @@
+mod bot_verification;
 mod profile_records;
 mod run_sharing;
 mod sharing_defaults;

@@ -121,8 +121,14 @@ pub(in crate::handlers::companion) async fn resolve_course_id(
             let Some(cells) = row.as_array() else {
                 continue;
             };
-            let id = cells.first().and_then(number).and_then(|v| u32::try_from(v).ok());
-            let course = cells.get(1).and_then(number).and_then(|v| u32::try_from(v).ok());
+            let id = cells
+                .first()
+                .and_then(number)
+                .and_then(|v| u32::try_from(v).ok());
+            let course = cells
+                .get(1)
+                .and_then(number)
+                .and_then(|v| u32::try_from(v).ok());
             if let (Some(id), Some(course)) = (id, course) {
                 if id == race_instance_id && course > 0 {
                     if let Ok(mut guard) = cache.write() {
@@ -298,7 +304,10 @@ fn pick_round_no(windows: &[CmRoundWindow], recorded_at: DateTime<Utc>) -> Optio
     const GRACE_SECS: i64 = 3 * 3600;
     if let Some(near) = windows
         .iter()
-        .filter(|w| ts >= w.start_date.saturating_sub(GRACE_SECS) && ts <= w.end_date.saturating_add(GRACE_SECS))
+        .filter(|w| {
+            ts >= w.start_date.saturating_sub(GRACE_SECS)
+                && ts <= w.end_date.saturating_add(GRACE_SECS)
+        })
         .min_by_key(|w| {
             let mid = w.start_date / 2 + w.end_date / 2;
             ts.abs_diff(mid)
@@ -476,7 +485,9 @@ async fn resolve_replay_race_num(
     }
 
     let pos = round_replays.iter().position(|&id| id == replay_id)?;
-    let preferred = i16::try_from(pos + 1).ok().filter(|&n| (1..=40).contains(&n));
+    let preferred = i16::try_from(pos + 1)
+        .ok()
+        .filter(|&n| (1..=40).contains(&n));
     if let Some(n) = preferred {
         if !used.contains(&n) {
             return Some(n);
@@ -808,7 +819,10 @@ pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db(
     .await
     .ok()
     .flatten();
-    if let Some(name) = trainer_name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+    if let Some(name) = trainer_name
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+    {
         let mut matched: HashSet<usize> = entrants
             .iter()
             .enumerate()
@@ -821,8 +835,8 @@ pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db(
             })
             .collect();
         if matched.is_empty() {
-            if let Some(users) = find_in(&sources, &["room_user_array", "roomUserArray"])
-                .and_then(Value::as_array)
+            if let Some(users) =
+                find_in(&sources, &["room_user_array", "roomUserArray"]).and_then(Value::as_array)
             {
                 let matching_teams: HashSet<u64> = users
                     .iter()
@@ -1232,9 +1246,7 @@ impl Lobby {
         if let Some(raw_runners) = extract_raw_runners(&sources) {
             let entrants: Vec<Value> = raw_runners.iter().filter_map(normalized_runner).collect();
             if entrants.len() == RUNNERS {
-                let has_direct_owner = entrants
-                    .iter()
-                    .any(|e| roster_member(e, &self.account_id))
+                let has_direct_owner = entrants.iter().any(|e| roster_member(e, &self.account_id))
                     || find_in(&sources, &["own_gates"])
                         .and_then(Value::as_array)
                         .is_some_and(|gates| gates.len() == 3)
@@ -1261,9 +1273,13 @@ impl Lobby {
                             gates_from_recorded_race(&entrants, race, &self.account_id);
                     }
                     if hints.own_gates.is_none() {
-                        hints.own_gates =
-                            resolve_owner_gates_from_db(db, &self.account_id, payload, &self.source)
-                                .await;
+                        hints.own_gates = resolve_owner_gates_from_db(
+                            db,
+                            &self.account_id,
+                            payload,
+                            &self.source,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1321,8 +1337,8 @@ impl Lobby {
         for wrapper in source {
             let mut entrant = normalized_runner(wrapper)?;
             let frame = number(&entrant["frame_order"])?;
-            let in_room_team = room_own_team.is_some()
-                && entrant.get("team_id").and_then(number) == room_own_team;
+            let in_room_team =
+                room_own_team.is_some() && entrant.get("team_id").and_then(number) == room_own_team;
             if roster_member(&entrant, &self.account_id) || in_room_team {
                 own.push(frame);
             }
@@ -1380,8 +1396,8 @@ impl Lobby {
         };
         let own = if !own.is_empty() {
             json!(own)
-        } else if let Some(gates) = lookup(&["own_gates"])
-            .filter(|v| v.as_array().is_some_and(|items| items.len() == 3))
+        } else if let Some(gates) =
+            lookup(&["own_gates"]).filter(|v| v.as_array().is_some_and(|items| items.len() == 3))
         {
             gates.clone()
         } else {
@@ -1636,7 +1652,9 @@ mod tests {
         let mut upload = lobby
             .upload_with_hints(&payload, &hints)
             .expect("scrubbed CM payload should parse with hints");
-        let prepared = upload.prepare().expect("prepared CM upload should be valid");
+        let prepared = upload
+            .prepare()
+            .expect("prepared CM upload should be valid");
         assert!(upload.won());
         assert_eq!(upload.lineup.course, 10606);
         assert_eq!(upload.lineup.instance, Some(600027));

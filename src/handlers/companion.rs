@@ -3,10 +3,12 @@ mod benchmarks;
 mod cm_win_rates;
 mod community_stats;
 mod competition_logs;
+mod installations;
 mod loh;
 mod luck;
 mod population;
 mod profile_records;
+mod race_rooms;
 mod rankings;
 #[cfg(test)]
 mod records_tests;
@@ -16,8 +18,10 @@ mod replay_shares;
 mod rewards;
 mod run_privacy;
 mod scout_activity;
+mod trainer_proofs;
 mod training_history;
 mod training_logs;
+mod verified_runs;
 
 pub(crate) use access::has_records_access;
 pub(super) use access::RecordsViewer;
@@ -26,7 +30,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header::USER_AGENT, request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -39,7 +43,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::OnceLock;
+pub(crate) use trainer_proofs::note_removed as note_removed_trainer;
 use uuid::Uuid;
+pub(crate) use verified_runs::{load_policy as load_run_policy, run as check_runs};
 
 use crate::models::region::RegionParam;
 use crate::{
@@ -117,6 +123,7 @@ pub fn protected_router() -> Router<AppState> {
                 .delete(revoke_all_companion_sessions),
         )
         .route("/sessions/:session_id", delete(revoke_companion_session))
+        .route("/installations", post(installations::register))
         .route(
             "/prefs/:account_id",
             get(get_sync_prefs).put(update_sync_prefs),
@@ -174,6 +181,7 @@ pub fn protected_router() -> Router<AppState> {
             "/automation/attestation/:account_id",
             get(get_automation_attestation).post(record_automation_attestation),
         )
+        .merge(trainer_proofs::router())
         .route("/export/:account_id", get(export_companion_data))
         .route("/data/:account_id", delete(delete_companion_data))
 }
@@ -286,6 +294,8 @@ async fn get_public_run_share(
         sparks: run.sparks,
         summary_metrics: run.summary_metrics,
         completed_at: run.completed_at,
+        verification: run.verification,
+        verification_reason: run.verification_reason,
         cdn_url: String::new(),
         is_owner,
         turn_log,
@@ -1531,7 +1541,15 @@ async fn delete_run(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
+    remove_run(&state, &run).await?;
 
+    Ok(Json(
+        serde_json::json!({ "deleted": true, "run_id": run_id }),
+    ))
+}
+
+/// Deletes a run with its logs and its shared copy.
+async fn remove_run(state: &AppState, run: &TrainingRunRow) -> Result<(), AppError> {
     sqlx::query(
         "WITH removed AS (
             DELETE FROM training_runs WHERE account_id = $1 AND run_id = $2
@@ -1540,8 +1558,8 @@ async fn delete_run(
         DELETE FROM trainer_play_rewards p USING removed r
         WHERE p.account_id = $1 AND p.region = r.region AND p.trained_chara_id = r.trained_chara_id",
     )
-        .bind(&account_id)
-        .bind(run_id)
+        .bind(&run.account_id)
+        .bind(run.run_id)
         .execute(&state.db)
         .await?;
 
@@ -1567,9 +1585,7 @@ async fn delete_run(
         }
     }
 
-    Ok(Json(
-        serde_json::json!({ "deleted": true, "run_id": run_id }),
-    ))
+    Ok(())
 }
 
 async fn list_replays(
@@ -1587,7 +1603,7 @@ async fn list_replays(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
                round_no, race_num, room_id, course_id, random_seed,
-               r2_key, r2_size_bytes, sim_status,
+               r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
                CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
                           OR jsonb_typeof(summary) <> 'object' THEN summary
                     ELSE summary || jsonb_build_object('overview', owner_overview)
@@ -1644,6 +1660,7 @@ async fn list_replays(
         .map(|mut replay| {
             replay.share_id =
                 (replay.visibility != "private").then(|| replay.replay_id.to_string());
+            verified_runs::describe_race(&mut replay);
             replay
         })
         .collect();
@@ -1660,6 +1677,7 @@ async fn get_replay_detail(
     require_owner(&state, &auth_user, &account_id).await?;
     let (mut replay, setup_json) =
         fetch_owned_replay_with_setup(&state.db, &account_id, replay_id).await?;
+    verified_runs::describe_race(&mut replay);
 
     let payload = if query.include_payload.unwrap_or(false) {
         let mut from_r2 = None;
@@ -2397,7 +2415,8 @@ async fn fetch_owned_replay_with_setup(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
                round_no, race_num, room_id, course_id, random_seed,
-               r2_key, r2_size_bytes, sim_status, summary, share_id, visibility,
+               r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
+               summary, share_id, visibility,
                redact_trainer, recorded_at, created_at, updated_at, setup_json
         FROM race_replays
         WHERE account_id = $1 AND replay_id = $2
@@ -2681,7 +2700,7 @@ fn map_r2_err(err: R2Error) -> AppError {
 mod tests {
     use super::*;
 
-    fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
+    pub(super) fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
         let now = Utc::now();
         let prefix =
             format!("u/123456789012/runs/{run_mode}/2026-12/00000000-0000-0000-0000-000000000000");
@@ -2719,10 +2738,18 @@ mod tests {
             visibility: "unlisted".to_string(),
             share_scope: "summary_only".to_string(),
             redact_trainer,
+            bot_verification: None,
             started_at: Some(now),
             completed_at: Some(now),
             created_at: now,
             updated_at: now,
+            signed: false,
+            log_verdict: None,
+            log_findings: None,
+            received_at: None,
+            verification: None,
+            verification_reason: None,
+            kept_until: None,
         }
     }
 

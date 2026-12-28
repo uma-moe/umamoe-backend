@@ -210,10 +210,39 @@ pub struct TrainingRunRow {
     pub visibility: String,
     pub share_scope: String,
     pub redact_trainer: bool,
+    /// What our bots saw on the official server: `verified`, `mismatch` or `unseen`.
+    /// It only goes into `verification`.
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub bot_verification: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub signed: bool,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub log_verdict: Option<String>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub log_findings: Option<Vec<String>>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub received_at: Option<DateTime<Utc>>,
+    /// `verified` or `unverified`. Missing for runs from before the check existed.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    /// Why a run is not verified.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_reason: Option<String>,
+    /// When an unverified run is removed.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -288,6 +317,24 @@ pub struct RaceReplayRow {
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sim_status: Option<String>,
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub signed: bool,
+    /// `None` for races from before the check existed.
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub race_findings: Option<Vec<String>>,
+    #[sqlx(default)]
+    #[serde(skip)]
+    pub race_confirmed: bool,
+    /// `verified` or `unverified`. Missing for races from before the check existed.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    /// Why a race is not verified.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_reason: Option<String>,
     pub summary: serde_json::Value,
     #[serde(skip)]
     #[sqlx(default)]
@@ -371,6 +418,10 @@ pub struct PublicRunShareResponse {
     pub sparks: serde_json::Value,
     pub summary_metrics: serde_json::Value,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_reason: Option<String>,
     pub cdn_url: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_owner: bool,
@@ -388,6 +439,10 @@ pub struct PublicReplayShareResponse {
     pub cm_id: Option<i32>,
     pub visibility: String,
     pub redact_trainer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_reason: Option<String>,
     pub summary: serde_json::Value,
     pub recorded_at: DateTime<Utc>,
     pub cdn_url: String,
