@@ -211,13 +211,10 @@ pub struct TrainingRunRow {
     pub share_scope: String,
     pub redact_trainer: bool,
     /// What our bots saw on the official server: `verified`, `mismatch` or `unseen`.
-    /// Independent of `visibility`, and only sent to the run's owner.
+    /// It only goes into `verification`.
     #[sqlx(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub bot_verification: Option<String>,
-    #[sqlx(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bot_checked_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

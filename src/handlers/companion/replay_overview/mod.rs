@@ -1,6 +1,9 @@
 mod extract;
 
-use super::replay_setup::{self, VerifyOutcome};
+use super::{
+    race_rooms,
+    replay_setup::{self, VerifyOutcome},
+};
 use crate::{handlers::simulator::Simulator, r2::R2Client, AppState};
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
@@ -387,6 +390,12 @@ pub(super) async fn process_batch_with_simulator(
             }
             Err(err) => return Err(err),
         };
+
+        if next_status.is_some() && rows_affected == 1 {
+            if let Err(err) = race_rooms::settle(db, replay.replay_id).await {
+                tracing::warn!(replay_id = %replay.replay_id, "Could not compare a room: {err}");
+            }
+        }
 
         if drop_r2_after_commit && rows_affected == 1 {
             if let Err(err) = storage

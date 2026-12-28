@@ -292,7 +292,7 @@ async fn repeated_mismatches_flag_the_uploader_once_per_run() -> anyhow::Result<
 
 #[tokio::test]
 #[ignore = "uses a disposable schema in a local PostgreSQL database"]
-async fn owners_see_the_real_status_of_their_runs() -> anyhow::Result<()> {
+async fn a_run_from_before_the_check_is_verified_by_the_bots() -> anyhow::Result<()> {
     let schema = fixture().await?;
     let db = &schema.db;
     let owner = insert_user(db, "Trainer").await?;
@@ -303,17 +303,15 @@ async fn owners_see_the_real_status_of_their_runs() -> anyhow::Result<()> {
     .bind(owner)
     .execute(db)
     .await?;
-    let run = Run {
-        speed: 1,
-        ..honest_run()
-    };
+    let run = honest_run();
     upload(db, &run).await?;
 
     let app = protected_router().with_state(state_with(db.clone()));
     let list = send(app.clone(), "GET", "/runs/42", session_of(owner), None).await;
-    assert_eq!(list.body[0]["bot_verification"], "mismatch");
+    assert_eq!(list.body[0]["verification"], "verified");
+    assert_eq!(list.body[0]["bot_verification"], Value::Null);
     let path = format!("/runs/42/{}", run.id);
     let detail = send(app, "GET", &path, session_of(owner), None).await;
-    assert_eq!(detail.body["bot_verification"], "mismatch");
+    assert_eq!(detail.body["verification"], "verified");
     schema.drop().await
 }

@@ -55,6 +55,7 @@ pub(crate) fn load_policy() -> anyhow::Result<()> {
 const VERIFIED: &str = "verified";
 const UNVERIFIED: &str = "unverified";
 const OLD_VERSION: &str = "old_version";
+const OFFICIAL_DIFFERS: &str = "official_differs";
 
 /// The site shows one reason, so the ones that speak against a run come first.
 const FINDINGS: [&str; 10] = [
@@ -76,15 +77,25 @@ pub(super) fn describe(run: &mut TrainingRunRow) {
 }
 
 fn describe_with(run: &mut TrainingRunRow, policy: Policy) {
-    let Some(received_at) = run.received_at else {
+    // The bots read the finished Uma from the official server, so they can also speak for a run that
+    // Umapyon did not see completely.
+    let is_seen = run.bot_verification.as_deref() == Some("verified");
+    let is_other = run.bot_verification.as_deref() == Some("mismatch");
+    // Runs from before the check have no time, and only the bots can speak for them.
+    let Some(received_at) = run.received_at.or(is_seen.then_some(run.updated_at)) else {
         return;
     };
     let is_phased_out = policy.from.is_some_and(|from| received_at >= from);
     // Before the start, a missing signature is nothing to hold against a run.
-    if !run.signed && !is_phased_out {
+    if !run.signed && !is_phased_out && !is_seen {
         return;
     }
-    let reason = if !run.signed {
+    let is_failed = run.log_verdict.as_deref() == Some("failed");
+    let reason = if is_other {
+        Some(OFFICIAL_DIFFERS)
+    } else if is_seen && !is_failed {
+        None
+    } else if !run.signed {
         Some(OLD_VERSION)
     } else {
         match run.log_verdict.as_deref() {
@@ -114,7 +125,7 @@ fn describe_with(run: &mut TrainingRunRow, policy: Policy) {
     run.verification_reason = reason.map(str::to_owned);
 
     // An honest career with missing turns stays. Only what can never be verified is removed.
-    let is_removed = (!run.signed || run.log_verdict.as_deref() == Some("failed"))
+    let is_removed = ((!run.signed && !is_seen) || is_failed || is_other)
         && policy.from.is_some_and(|from| run.created_at >= from);
     run.kept_until = is_removed.then(|| received_at + TimeDelta::days(KEPT_DAYS));
 }
@@ -201,7 +212,8 @@ async fn unverified(db: &PgPool, from: DateTime<Utc>) -> Result<Vec<(String, Uui
         SELECT account_id, run_id
         FROM training_runs
         WHERE created_at >= $1
-          AND (NOT signed OR log_verdict = 'failed')
+          AND (NOT signed OR log_verdict = 'failed' OR bot_verification = 'mismatch')
+          AND (bot_verification <> 'verified' OR log_verdict = 'failed')
           AND COALESCE(received_at, updated_at) < NOW() - make_interval(days => $2)
         ORDER BY created_at
         LIMIT $3
@@ -225,6 +237,7 @@ mod tests {
             "CREATE TABLE training_runs ( \
                  run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(), \
                  name TEXT, account_id VARCHAR(255) NOT NULL DEFAULT '1', \
+                 bot_verification VARCHAR(16) NOT NULL DEFAULT 'unseen', \
                  status VARCHAR(16) NOT NULL, \
                  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
                  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
@@ -249,6 +262,10 @@ mod tests {
                  ('old version, given up', 'abandoned', FALSE, NULL), \
                  ('given up', 'abandoned', TRUE, NULL), \
                  ('before the start', 'completed', FALSE, NULL); \
+             INSERT INTO training_runs (name, status, signed, log_verdict, bot_verification) VALUES \
+                 ('old version, seen by a bot', 'completed', FALSE, NULL, 'verified'), \
+                 ('failed, seen by a bot', 'completed', TRUE, 'failed', 'verified'), \
+                 ('other Uma on the server', 'completed', TRUE, 'passed', 'mismatch'); \
              UPDATE training_runs SET received_at = received_at - INTERVAL '31 days', \
                  created_at = created_at - INTERVAL '31 days', \
                  updated_at = updated_at - INTERVAL '31 days'; \
@@ -274,7 +291,16 @@ mod tests {
         .fetch_all(&schema.db)
         .await
         .unwrap();
-        assert_eq!(names, ["failed", "old version", "old version, given up"]);
+        assert_eq!(
+            names,
+            [
+                "failed",
+                "failed, seen by a bot",
+                "old version",
+                "old version, given up",
+                "other Uma on the server"
+            ]
+        );
         schema.drop().await.unwrap();
     }
 
@@ -399,6 +425,58 @@ mod tests {
             run.kept_until = None;
             describe_with(&mut run, Policy::default());
             assert_eq!(run.kept_until, None, "nothing is removed without a start");
+        }
+    }
+
+    #[test]
+    fn the_bots_speak_for_the_finished_uma() {
+        let start = Utc::now();
+        let policy = Policy { from: Some(start) };
+        for (after, is_signed, verdict, bot, expected, reason, is_removed) in [
+            // A run of an old version, or one that Umapyon saw only in part.
+            (0, false, None, "verified", Some(VERIFIED), None, false),
+            (1, false, None, "verified", Some(VERIFIED), None, false),
+            (
+                1,
+                true,
+                Some("incomplete"),
+                "verified",
+                Some(VERIFIED),
+                None,
+                false,
+            ),
+            // A real Uma does not make up for turns that cannot be right.
+            (
+                1,
+                true,
+                Some("failed"),
+                "verified",
+                Some(UNVERIFIED),
+                Some("turns_missing"),
+                true,
+            ),
+            (
+                1,
+                true,
+                Some("passed"),
+                "mismatch",
+                Some(UNVERIFIED),
+                Some(OFFICIAL_DIFFERS),
+                true,
+            ),
+            // Old versions could name the wrong Uma, so that is not held against them.
+            (0, false, None, "mismatch", None, None, false),
+        ] {
+            let mut run = super::super::tests::sample_run("manual", false);
+            run.created_at = start + TimeDelta::days(after) - TimeDelta::hours(1);
+            run.received_at = Some(run.created_at);
+            run.signed = is_signed;
+            run.log_verdict = verdict.map(str::to_owned);
+            run.bot_verification = Some(bot.to_owned());
+            describe_with(&mut run, policy);
+            assert_eq!(run.verification.as_deref(), expected, "{verdict:?} {bot}");
+            assert_eq!(run.verification_reason.as_deref(), reason);
+            assert_eq!(run.kept_until.is_some(), is_removed);
         }
     }
 

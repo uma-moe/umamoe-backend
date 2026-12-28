@@ -50,9 +50,10 @@ ALTER TABLE linked_accounts
         CHECK (verification_method IN ('comment', 'career', 'login'));
 
 -- A login is trusted, a career or the profile comment locks the trainer. A stronger proof takes the
--- trainer back: the comment beats a career, and both beat a login.
+-- trainer back: the comment beats a career, and both beat a login. The bots verify comments with
+-- their own role, so this works with the rights of the owner.
 CREATE OR REPLACE FUNCTION stronger_proof_replaces_links() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
 BEGIN
     DELETE FROM linked_accounts
     WHERE account_id = NEW.account_id

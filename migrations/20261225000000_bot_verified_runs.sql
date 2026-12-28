@@ -89,8 +89,10 @@ EXCEPTION WHEN insufficient_privilege THEN
 END
 $$;
 
--- Runs on every upload, whichever service writes it.
-CREATE FUNCTION set_run_bot_verification() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Runs on every upload, whichever service writes it. It works with the rights of the owner, so an
+-- upload does not depend on what the role of that service may read or write.
+CREATE FUNCTION set_run_bot_verification() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path FROM CURRENT AS $$
 BEGIN
     -- Bot tables only hold the current team, so sending the same run again keeps its result.
     -- Changing a compared value drops it, or a verified run could be swapped for a fake one.
@@ -135,7 +137,8 @@ RETURNS bigint LANGUAGE sql AS $$
     SELECT COUNT(*) FROM checked
 $$;
 
-CREATE FUNCTION count_run_mismatch() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION count_run_mismatch() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path FROM CURRENT AS $$
 BEGIN
     INSERT INTO companion_uploader_reviews AS review (account_id, mismatch_count)
     VALUES (NEW.account_id, 1)
