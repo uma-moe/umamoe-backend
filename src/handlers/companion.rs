@@ -38,7 +38,7 @@ pub(crate) use cm_win_rates::process_cm_uploads;
 use futures::stream::{self, StreamExt};
 pub(super) use loh::account_results as loh_account_results;
 pub(crate) use replay_overview::run as process_replay_overviews;
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -247,7 +247,17 @@ async fn get_public_run_share(
     let mut turn_log = None;
     if query.include_log.unwrap_or(false) && has_turn_log {
         if let Some(r2) = state.r2.as_deref() {
-            turn_log = read_shared_run_log(r2, &run, is_owner).await?;
+            turn_log = if !is_owner && run.redact_trainer {
+                let mut log = read_shared_run_log(r2, &run, is_owner).await?;
+                if let Some(log) = &mut log {
+                    run_privacy::redact_trainer(log);
+                }
+                raw_log(log)?
+            } else if let Some(log) = fetch_merged_log(r2, &run).await? {
+                Some(log)
+            } else {
+                raw_log(read_shared_run_log(r2, &run, is_owner).await?)?
+            };
         }
     }
 
@@ -260,10 +270,6 @@ async fn get_public_run_share(
             &mut run.sparks,
         ] {
             run_privacy::redact_trainer(payload);
-        }
-
-        if let Some(log) = &mut turn_log {
-            run_privacy::redact_trainer(log);
         }
     }
 
@@ -1463,7 +1469,10 @@ async fn get_run_detail(
             .r2
             .as_deref()
             .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
-        fetch_run_turn_log_from_r2(r2, &run).await?
+        match fetch_merged_log(r2, &run).await? {
+            Some(log) => Some(log),
+            None => raw_log(fetch_run_turn_log_from_r2(r2, &run).await?)?,
+        }
     } else {
         None
     };
@@ -2462,6 +2471,34 @@ async fn fetch_owned_replay(
     Ok(fetch_owned_replay_with_setup(db, account_id, replay_id)
         .await?
         .0)
+}
+
+/// The log of a finished career is one file. It is passed on as it is, because taking it apart costs
+/// far more time than everything else here.
+async fn fetch_merged_log(
+    r2: &R2Client,
+    run: &TrainingRunRow,
+) -> Result<Option<Box<RawValue>>, AppError> {
+    let Some(log_key) = run.r2_log_key.as_deref() else {
+        return Ok(None);
+    };
+    let Some(gz) = r2
+        .get_object(&r2.config.runs_bucket, log_key)
+        .await
+        .map_err(map_r2_err)?
+    else {
+        return Ok(None);
+    };
+    let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+    let log = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+    Ok(Some(log))
+}
+
+fn raw_log(log: Option<serde_json::Value>) -> Result<Option<Box<RawValue>>, AppError> {
+    log.map(|log| serde_json::value::to_raw_value(&log))
+        .transpose()
+        .map_err(|e| AppError::DatabaseError(format!("Could not write a turn log: {e}")))
 }
 
 async fn fetch_run_turn_log_from_r2(

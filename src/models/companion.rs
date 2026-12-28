@@ -266,7 +266,7 @@ pub struct TrainingRunDetailResponse {
     #[serde(flatten)]
     pub run: TrainingRunRow,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_log: Option<serde_json::Value>,
+    pub turn_log: Option<Box<serde_json::value::RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_cdn_url: Option<String>,
 }
@@ -426,7 +426,7 @@ pub struct PublicRunShareResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_log: Option<serde_json::Value>,
+    pub turn_log: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Debug, Serialize)]

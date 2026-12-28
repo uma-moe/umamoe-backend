@@ -93,7 +93,20 @@ async fn records_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
             ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now(),
             ADD COLUMN turn_count int NOT NULL DEFAULT 72,
             ADD COLUMN final_stats jsonb NOT NULL DEFAULT '{"speed":1200}',
-            ADD COLUMN deck jsonb NOT NULL DEFAULT '[]';
+            ADD COLUMN deck jsonb NOT NULL DEFAULT '[]',
+            ADD COLUMN deck_card_ids int[] NOT NULL DEFAULT '{}',
+            ADD COLUMN historical_log_score smallint, ADD COLUMN historical_log_score_runs int,
+            ADD COLUMN current_log_score smallint, ADD COLUMN log_score_locked_at timestamptz;
+        -- Ingest reads the cards out of the deck the same way.
+        CREATE FUNCTION pg_temp.read_deck() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            NEW.deck_card_ids := ARRAY(
+                SELECT COALESCE(card->>'card_id', card->>'support_card_id', card->>'id', card#>>'{}')::int
+                FROM jsonb_array_elements(NEW.deck) card
+                WHERE jsonb_typeof(card) IN ('number', 'object'));
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER read_deck BEFORE INSERT OR UPDATE ON training_runs
+            FOR EACH ROW EXECUTE FUNCTION pg_temp.read_deck();
         INSERT INTO training_runs (account_id,rank_score,card_id,scenario_id,share_id,redact_trainer,has_turn_log,share_scope,visibility,status,region,run_mode,completed_at)
           SELECT account_id,100+account_id::int,101101,1,'ind'||account_id,false,false,'summary_only','public','completed','global','independent',now() FROM trainer;
         UPDATE training_runs SET deck = '[30028,30001]' WHERE share_id = 'share1';
