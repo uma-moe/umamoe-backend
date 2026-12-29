@@ -112,3 +112,109 @@ pub struct GainsRankingsResponse {
     pub total_pages: i64,
     pub sort_by: String,
 }
+
+/// One entry of an uma rating leaderboard
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct UmaRanking {
+    pub viewer_id: i64,
+    pub trainer_name: Option<String>,
+    pub circle_id: Option<i64>,
+    pub circle_name: Option<String>,
+    /// Rank on the board; equal ratings share a rank
+    pub rank: i32,
+    /// Outfit (card) of the rated uma
+    pub card_id: i32,
+    pub rank_score: i32,
+    /// Stats are null when the trainer hides their veterans or the archive cannot be read.
+    /// The uma's details are then unavailable as well.
+    pub speed: Option<i32>,
+    pub stamina: Option<i32>,
+    pub power: Option<i32>,
+    pub guts: Option<i32>,
+    pub wiz: Option<i32>,
+    /// Learned skills as skill_id * 10 + level, null together with the stats
+    pub skills: Option<Vec<i32>>,
+}
+
+/// Response for uma rating leaderboards
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct UmaRankingsResponse {
+    pub rankings: Vec<UmaRanking>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub total_pages: i64,
+    /// Outfit the board ranks, or null for the global board
+    pub card_id: Option<i32>,
+    /// When the leaderboards were last rebuilt
+    pub refreshed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// One archived uma with everything the archive keeps, under the field names of uploaded
+/// veterans so clients can treat both alike
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct ArchivedUma {
+    pub card_id: i32,
+    pub rank_score: i32,
+    pub trained_chara_id: i32,
+    pub scenario_id: i32,
+    pub create_time: Option<String>,
+    pub speed: i32,
+    pub stamina: i32,
+    pub power: i32,
+    pub guts: i32,
+    pub wiz: i32,
+    pub fans: i32,
+    pub rarity: i32,
+    pub talent_level: i32,
+    pub running_style: i32,
+    pub nickname_id: i32,
+    pub wins: i32,
+    pub proper_distance_short: i32,
+    pub proper_distance_mile: i32,
+    pub proper_distance_middle: i32,
+    pub proper_distance_long: i32,
+    pub proper_running_style_nige: i32,
+    pub proper_running_style_senko: i32,
+    pub proper_running_style_sashi: i32,
+    pub proper_running_style_oikomi: i32,
+    pub proper_ground_turf: i32,
+    pub proper_ground_dirt: i32,
+    pub skill_array: Vec<ArchivedSkill>,
+    pub support_card_list: Vec<ArchivedSupportCard>,
+    /// Every race she ran as program_id * 100 + placement
+    pub race_results: Vec<i32>,
+    pub win_saddle_id_array: Vec<i32>,
+    pub factor_info_array: Vec<ArchivedFactor>,
+    /// The two parents, at positions 10 and 20
+    pub succession_chara_array: Vec<ArchivedParent>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct ArchivedSkill {
+    pub skill_id: i32,
+    pub level: i32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct ArchivedSupportCard {
+    pub position: i32,
+    pub support_card_id: i32,
+    pub limit_break_count: i32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct ArchivedFactor {
+    pub factor_id: i32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+pub struct ArchivedParent {
+    pub position_id: i32,
+    pub card_id: i32,
+    pub rank: i32,
+    pub rarity: i32,
+    pub talent_level: i32,
+    pub factor_info_array: Vec<ArchivedFactor>,
+    pub win_saddle_id_array: Vec<i32>,
+}

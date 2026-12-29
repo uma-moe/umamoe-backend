@@ -12,8 +12,8 @@ use crate::{
     },
     models::{
         profile::{ProfileResponse, VeteranCharacter},
-        AlltimeRankingsResponse, GainsRankingsResponse, MonthlyRankingsResponse, SearchResponse,
-        UnifiedAccountRecord,
+        AlltimeRankingsResponse, ArchivedUma, GainsRankingsResponse, MonthlyRankingsResponse,
+        SearchResponse, UmaRankingsResponse, UnifiedAccountRecord,
     },
 };
 
@@ -860,6 +860,68 @@ pub fn scramble_gains_rankings_response(
     }
 }
 
+/// Scramble `GET /api/v4/rankings/umas` (`UmaRankingsResponse`).
+pub fn scramble_uma_rankings_response(
+    response: &mut UmaRankingsResponse,
+    seed_key: &str,
+    exact_query_id: Option<i64>,
+) {
+    let board = response.card_id.unwrap_or_default();
+    let mut scores = Vec::with_capacity(response.rankings.len());
+
+    for (idx, row) in response.rankings.iter_mut().enumerate() {
+        let mut rng = rng_for(
+            seed_key,
+            &format!("rank_umas:p{}:c{board}:r{idx}", response.page),
+        );
+
+        if exact_query_id != Some(row.viewer_id) {
+            row.viewer_id = synthetic_trainer_id(&mut rng, Some(row.viewer_id));
+        }
+        if let Some(cid) = row.circle_id {
+            row.circle_id = Some(synthetic_circle_id(&mut rng, Some(cid)));
+        }
+
+        // Ratings and stats stay close to the originals so they remain plausible.
+        let factor = rng.gen_range(0.93..=1.03);
+        let vary = |value: i32| (f64::from(value) * factor).round() as i32;
+        scores.push(vary(row.rank_score));
+        for stat in [
+            &mut row.speed,
+            &mut row.stamina,
+            &mut row.power,
+            &mut row.guts,
+            &mut row.wiz,
+        ] {
+            *stat = stat.map(vary);
+        }
+    }
+
+    scores.sort_unstable_by(|a, b| b.cmp(a));
+    for (row, score) in response.rankings.iter_mut().zip(scores) {
+        row.rank_score = score;
+    }
+}
+
+/// Scramble `GET /api/v4/rankings/umas/:viewer_id/:card_id` (`ArchivedUma`).
+pub fn scramble_archived_uma(uma: &mut ArchivedUma, seed_key: &str, viewer_id: i64) {
+    let mut rng = rng_for(seed_key, &format!("rank_uma:{viewer_id}:{}", uma.card_id));
+    uma.trained_chara_id = rng.gen_range(1..=9_999);
+    uma.fans = scramble_i32_fans(&mut rng, uma.fans);
+
+    let factor = rng.gen_range(0.93..=1.03);
+    for value in [
+        &mut uma.rank_score,
+        &mut uma.speed,
+        &mut uma.stamina,
+        &mut uma.power,
+        &mut uma.guts,
+        &mut uma.wiz,
+    ] {
+        *value = (f64::from(*value) * factor).round() as i32;
+    }
+}
+
 /// Scramble `GET /api/v4/user/profile/:account_id` (`ProfileResponse`).
 /// Keeps explicitly requested `trainer.account_id` and `trainer.name`; scrambles
 /// `circle.circle_id`, `circle_history`, `fan_history` IDs & fans, `veterans` IDs & fans,
@@ -1196,8 +1258,8 @@ mod tests {
                 BorrowStats, CircleHistoryEntry, CircleInfo, FanHistory, TeamStadiumMember,
                 TrainerInfo,
             },
-            Circle, CircleMemberFansMonthly, Inheritance, SupportCard, UserFanRankingAlltime,
-            UserFanRankingGains, UserFanRankingMonthly,
+            Circle, CircleMemberFansMonthly, Inheritance, SupportCard, UmaRanking,
+            UserFanRankingAlltime, UserFanRankingGains, UserFanRankingMonthly,
         },
     };
     use chrono::Utc;
@@ -1576,6 +1638,38 @@ mod tests {
         for row in &gains.rankings {
             assert!(row.gain_30d >= row.gain_7d && row.gain_7d >= row.gain_3d);
         }
+
+        let mut umas = UmaRankingsResponse {
+            rankings: (0..4)
+                .map(|i| UmaRanking {
+                    viewer_id: 500_000_000_000 + i,
+                    trainer_name: Some(format!("U {i}")),
+                    circle_id: None,
+                    circle_name: None,
+                    rank: (i + 1) as i32,
+                    card_id: 100101,
+                    rank_score: 21_000 - i as i32 * 50,
+                    speed: Some(1_600),
+                    stamina: Some(900),
+                    power: Some(1_100),
+                    guts: Some(500),
+                    wiz: None,
+                    skills: None,
+                })
+                .collect(),
+            total: 4,
+            page: 0,
+            limit: 100,
+            total_pages: 1,
+            card_id: Some(100101),
+            refreshed_at: None,
+        };
+        scramble_uma_rankings_response(&mut umas, "user:s1", Some(500_000_000_002));
+        for w in umas.rankings.windows(2) {
+            assert!(w[0].rank_score >= w[1].rank_score);
+        }
+        assert_ne!(umas.rankings[0].viewer_id, 500_000_000_000);
+        assert_eq!(umas.rankings[2].viewer_id, 500_000_000_002);
     }
 
     #[test]

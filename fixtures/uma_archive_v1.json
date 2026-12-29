@@ -1,0 +1,798 @@
+{
+  "directory_card_array": [
+    {
+      "card_id": 100101,
+      "directory_ranking": 1,
+      "trained_chara": {
+        "viewer_id": 111111111111,
+        "trained_chara_id": 42,
+        "card_id": 100101,
+        "name": null,
+        "rank_score": 18300,
+        "rank": 14,
+        "speed": 1200,
+        "stamina": 800,
+        "power": 1000,
+        "guts": 420,
+        "wiz": 1100,
+        "fans": 512345,
+        "proper_distance_short": 1,
+        "proper_distance_mile": 7,
+        "proper_distance_middle": 8,
+        "proper_distance_long": 7,
+        "proper_running_style_nige": 2,
+        "proper_running_style_senko": 7,
+        "proper_running_style_sashi": 6,
+        "proper_running_style_oikomi": 1,
+        "proper_ground_turf": 7,
+        "proper_ground_dirt": 1,
+        "rarity": 3,
+        "talent_level": 4,
+        "chara_grade": 1,
+        "running_style": 2,
+        "nickname_id": 85,
+        "wins": 2,
+        "scenario_id": 5,
+        "create_time": "2026-12-01 18:30:05",
+        "skill_array": [
+          {
+            "skill_id": 201352,
+            "level": 1
+          },
+          {
+            "skill_id": 100011,
+            "level": 5
+          },
+          {
+            "skill_id": 200332,
+            "level": 1
+          }
+        ],
+        "support_card_list": [
+          {
+            "position": 1,
+            "support_card_id": 30028,
+            "exp": 0,
+            "limit_break_count": 4
+          },
+          {
+            "position": 2,
+            "support_card_id": 30029,
+            "exp": 0,
+            "limit_break_count": 3
+          },
+          {
+            "position": 3,
+            "support_card_id": 30030,
+            "exp": 0,
+            "limit_break_count": 2
+          },
+          {
+            "position": 4,
+            "support_card_id": 30031,
+            "exp": 0,
+            "limit_break_count": 4
+          },
+          {
+            "position": 5,
+            "support_card_id": 30032,
+            "exp": 0,
+            "limit_break_count": 3
+          },
+          {
+            "position": 6,
+            "support_card_id": 30033,
+            "exp": 0,
+            "limit_break_count": 2
+          }
+        ],
+        "race_result_list": [
+          {
+            "turn": 24,
+            "program_id": 75,
+            "weather": 1,
+            "ground_condition": 1,
+            "running_style": 2,
+            "result_rank": 1
+          },
+          {
+            "turn": 31,
+            "program_id": 87,
+            "weather": 2,
+            "ground_condition": 1,
+            "running_style": 2,
+            "result_rank": 3
+          },
+          {
+            "turn": 34,
+            "program_id": 94,
+            "weather": 1,
+            "ground_condition": 1,
+            "running_style": 2,
+            "result_rank": 1
+          }
+        ],
+        "win_saddle_id_array": [
+          17,
+          10,
+          144
+        ],
+        "factor_info_array": [
+          {
+            "factor_id": 302,
+            "level": 0
+          },
+          {
+            "factor_id": 3203,
+            "level": 0
+          },
+          {
+            "factor_id": 10020103,
+            "level": 0
+          },
+          {
+            "factor_id": 2003302,
+            "level": 0
+          }
+        ],
+        "factor_extend_array": [
+          {
+            "position_id": 1,
+            "base_factor_id": 302,
+            "factor_id": 303,
+            "register_time": "2026-12-02 00:00:00"
+          }
+        ],
+        "succession_chara_array": [
+          {
+            "position_id": 10,
+            "card_id": 100501,
+            "rank": 13,
+            "rarity": 3,
+            "talent_level": 3,
+            "owner_viewer_id": 0,
+            "factor_info_array": [
+              {
+                "factor_id": 103,
+                "level": 0
+              },
+              {
+                "factor_id": 2102,
+                "level": 0
+              }
+            ],
+            "win_saddle_id_array": [
+              14,
+              11
+            ]
+          },
+          {
+            "position_id": 20,
+            "card_id": 101401,
+            "rank": 16,
+            "rarity": 5,
+            "talent_level": 5,
+            "owner_viewer_id": 987654321098,
+            "factor_info_array": [
+              {
+                "factor_id": 203,
+                "level": 0
+              },
+              {
+                "factor_id": 1103,
+                "level": 0
+              }
+            ],
+            "win_saddle_id_array": [
+              10
+            ]
+          },
+          {
+            "position_id": 11,
+            "card_id": 100101,
+            "rank": 9,
+            "rarity": 3,
+            "talent_level": 3,
+            "owner_viewer_id": 0,
+            "factor_info_array": [],
+            "win_saddle_id_array": []
+          }
+        ]
+      }
+    },
+    {
+      "card_id": 100201,
+      "directory_ranking": 1,
+      "trained_chara": {
+        "viewer_id": 111111111111,
+        "trained_chara_id": 314,
+        "card_id": 100201,
+        "name": null,
+        "rank_score": 21450,
+        "rank": 14,
+        "speed": 1601,
+        "stamina": 800,
+        "power": 1000,
+        "guts": 420,
+        "wiz": 1100,
+        "fans": 512345,
+        "proper_distance_short": 1,
+        "proper_distance_mile": 7,
+        "proper_distance_middle": 8,
+        "proper_distance_long": 7,
+        "proper_running_style_nige": 2,
+        "proper_running_style_senko": 7,
+        "proper_running_style_sashi": 6,
+        "proper_running_style_oikomi": 1,
+        "proper_ground_turf": 7,
+        "proper_ground_dirt": 1,
+        "rarity": 3,
+        "talent_level": 4,
+        "chara_grade": 1,
+        "running_style": 2,
+        "nickname_id": 85,
+        "wins": 2,
+        "scenario_id": 5,
+        "create_time": "2026-12-01 18:30:05",
+        "skill_array": [
+          {
+            "skill_id": 201352,
+            "level": 1
+          },
+          {
+            "skill_id": 100011,
+            "level": 5
+          },
+          {
+            "skill_id": 200332,
+            "level": 1
+          }
+        ],
+        "support_card_list": [
+          {
+            "position": 1,
+            "support_card_id": 30028,
+            "exp": 0,
+            "limit_break_count": 4
+          },
+          {
+            "position": 2,
+            "support_card_id": 30029,
+            "exp": 0,
+            "limit_break_count": 3
+          },
+          {
+            "position": 3,
+            "support_card_id": 30030,
+            "exp": 0,
+            "limit_break_count": 2
+          },
+          {
+            "position": 4,
+            "support_card_id": 30031,
+            "exp": 0,
+            "limit_break_count": 4
+          },
+          {
+            "position": 5,
+            "support_card_id": 30032,
+            "exp": 0,
+            "limit_break_count": 3
+          },
+          {
+            "position": 6,
+            "support_card_id": 30033,
+            "exp": 0,
+            "limit_break_count": 2
+          }
+        ],
+        "race_result_list": [
+          {
+            "turn": 24,
+            "program_id": 75,
+            "weather": 1,
+            "ground_condition": 1,
+            "running_style": 2,
+            "result_rank": 1
+          },
+          {
+            "turn": 31,
+            "program_id": 87,
+            "weather": 2,
+            "ground_condition": 1,
+            "running_style": 2,
+            "result_rank": 3
+          },
+          {
+            "turn": 34,
+            "program_id": 94,
+            "weather": 1,
+            "ground_condition": 1,
+            "running_style": 2,
+            "result_rank": 1
+          }
+        ],
+        "win_saddle_id_array": [
+          17,
+          10,
+          144
+        ],
+        "factor_info_array": [
+          {
+            "factor_id": 302,
+            "level": 0
+          },
+          {
+            "factor_id": 3203,
+            "level": 0
+          },
+          {
+            "factor_id": 10020103,
+            "level": 0
+          },
+          {
+            "factor_id": 2003302,
+            "level": 0
+          }
+        ],
+        "factor_extend_array": [],
+        "succession_chara_array": [
+          {
+            "position_id": 10,
+            "card_id": 100501,
+            "rank": 13,
+            "rarity": 3,
+            "talent_level": 3,
+            "owner_viewer_id": 0,
+            "factor_info_array": [
+              {
+                "factor_id": 103,
+                "level": 0
+              },
+              {
+                "factor_id": 2102,
+                "level": 0
+              }
+            ],
+            "win_saddle_id_array": [
+              14,
+              11
+            ]
+          },
+          {
+            "position_id": 20,
+            "card_id": 101401,
+            "rank": 16,
+            "rarity": 5,
+            "talent_level": 5,
+            "owner_viewer_id": 987654321098,
+            "factor_info_array": [
+              {
+                "factor_id": 203,
+                "level": 0
+              },
+              {
+                "factor_id": 1103,
+                "level": 0
+              }
+            ],
+            "win_saddle_id_array": [
+              10
+            ]
+          },
+          {
+            "position_id": 11,
+            "card_id": 100101,
+            "rank": 9,
+            "rarity": 3,
+            "talent_level": 3,
+            "owner_viewer_id": 0,
+            "factor_info_array": [],
+            "win_saddle_id_array": []
+          }
+        ]
+      }
+    },
+    {
+      "card_id": 100102,
+      "directory_ranking": 1,
+      "trained_chara": {
+        "viewer_id": 111111111111,
+        "trained_chara_id": 42,
+        "card_id": 100102,
+        "name": null,
+        "rank_score": 9000,
+        "rank": 14,
+        "speed": 1200,
+        "stamina": 800,
+        "power": 1000,
+        "guts": 420,
+        "wiz": 1100,
+        "fans": 512345,
+        "proper_distance_short": 1,
+        "proper_distance_mile": 7,
+        "proper_distance_middle": 8,
+        "proper_distance_long": 7,
+        "proper_running_style_nige": 2,
+        "proper_running_style_senko": 7,
+        "proper_running_style_sashi": 6,
+        "proper_running_style_oikomi": 1,
+        "proper_ground_turf": 7,
+        "proper_ground_dirt": 1,
+        "rarity": 3,
+        "talent_level": 4,
+        "chara_grade": 1,
+        "running_style": 2,
+        "nickname_id": 0,
+        "wins": 0,
+        "scenario_id": 5,
+        "create_time": null,
+        "skill_array": null,
+        "support_card_list": null,
+        "race_result_list": [],
+        "win_saddle_id_array": null,
+        "factor_info_array": [],
+        "factor_extend_array": null,
+        "succession_chara_array": null
+      }
+    }
+  ],
+  "card_ids": [
+    100201,
+    100101,
+    100102
+  ],
+  "rank_scores": [
+    21450,
+    18300,
+    9000
+  ],
+  "data_hex": "01658ebd4a43411085e7cceccede5c0da6086221d8e755ac839dadef6063636321622168e74fd0428ca9c5c656a3d142d02a841449f61952646e360981703ebeb31c96655fb856f3debfadb74aadd2b5161986220d29d2ce8afcdfee2444c439c7ccf53a31138010429665661bcdaa9a46f353e3f54fa722117a3cd5de998ec3bc3d60a812589cd7e476c467c4574427e23be227627571c20becddad20c6eedebe018161631e8e0ce7a8c9bf9bfd93c39b87912c1d0984263fdb9729afe6d58b73bdbad4e472a55c119f42ef83bbfbeef6acec361f74363e701c66c560ac496e4c00",
+  "umas": [
+    {
+      "card_id": 100201,
+      "rank_score": 21450,
+      "trained_chara_id": 314,
+      "scenario_id": 5,
+      "create_time": "2026-12-01 18:30:05",
+      "speed": 1601,
+      "stamina": 800,
+      "power": 1000,
+      "guts": 420,
+      "wiz": 1100,
+      "fans": 512345,
+      "rarity": 3,
+      "talent_level": 4,
+      "running_style": 2,
+      "nickname_id": 85,
+      "wins": 2,
+      "proper_distance_short": 1,
+      "proper_distance_mile": 7,
+      "proper_distance_middle": 8,
+      "proper_distance_long": 7,
+      "proper_running_style_nige": 2,
+      "proper_running_style_senko": 7,
+      "proper_running_style_sashi": 6,
+      "proper_running_style_oikomi": 1,
+      "proper_ground_turf": 7,
+      "proper_ground_dirt": 1,
+      "skill_array": [
+        {
+          "skill_id": 100011,
+          "level": 5
+        },
+        {
+          "skill_id": 200332,
+          "level": 1
+        },
+        {
+          "skill_id": 201352,
+          "level": 1
+        }
+      ],
+      "support_card_list": [
+        {
+          "position": 1,
+          "support_card_id": 30028,
+          "limit_break_count": 4
+        },
+        {
+          "position": 2,
+          "support_card_id": 30029,
+          "limit_break_count": 3
+        },
+        {
+          "position": 3,
+          "support_card_id": 30030,
+          "limit_break_count": 2
+        },
+        {
+          "position": 4,
+          "support_card_id": 30031,
+          "limit_break_count": 4
+        },
+        {
+          "position": 5,
+          "support_card_id": 30032,
+          "limit_break_count": 3
+        },
+        {
+          "position": 6,
+          "support_card_id": 30033,
+          "limit_break_count": 2
+        }
+      ],
+      "race_result_list": [
+        {
+          "turn": 24,
+          "program_id": 75,
+          "result_rank": 1
+        },
+        {
+          "turn": 31,
+          "program_id": 87,
+          "result_rank": 3
+        },
+        {
+          "turn": 34,
+          "program_id": 94,
+          "result_rank": 1
+        }
+      ],
+      "win_saddle_id_array": [
+        10,
+        17,
+        144
+      ],
+      "factor_info_array": [
+        {
+          "factor_id": 302
+        },
+        {
+          "factor_id": 3203
+        },
+        {
+          "factor_id": 2003302
+        },
+        {
+          "factor_id": 10020103
+        }
+      ],
+      "factor_extend_array": [],
+      "succession_chara_array": [
+        {
+          "position_id": 10,
+          "card_id": 100501,
+          "rank": 13,
+          "rarity": 3,
+          "talent_level": 3,
+          "owner_viewer_id": 0,
+          "factor_info_array": [
+            {
+              "factor_id": 103
+            },
+            {
+              "factor_id": 2102
+            }
+          ],
+          "win_saddle_id_array": [
+            11,
+            14
+          ]
+        },
+        {
+          "position_id": 20,
+          "card_id": 101401,
+          "rank": 16,
+          "rarity": 5,
+          "talent_level": 5,
+          "owner_viewer_id": 987654321098,
+          "factor_info_array": [
+            {
+              "factor_id": 203
+            },
+            {
+              "factor_id": 1103
+            }
+          ],
+          "win_saddle_id_array": [
+            10
+          ]
+        }
+      ]
+    },
+    {
+      "card_id": 100101,
+      "rank_score": 18300,
+      "trained_chara_id": 42,
+      "scenario_id": 5,
+      "create_time": "2026-12-01 18:30:05",
+      "speed": 1200,
+      "stamina": 800,
+      "power": 1000,
+      "guts": 420,
+      "wiz": 1100,
+      "fans": 512345,
+      "rarity": 3,
+      "talent_level": 4,
+      "running_style": 2,
+      "nickname_id": 85,
+      "wins": 2,
+      "proper_distance_short": 1,
+      "proper_distance_mile": 7,
+      "proper_distance_middle": 8,
+      "proper_distance_long": 7,
+      "proper_running_style_nige": 2,
+      "proper_running_style_senko": 7,
+      "proper_running_style_sashi": 6,
+      "proper_running_style_oikomi": 1,
+      "proper_ground_turf": 7,
+      "proper_ground_dirt": 1,
+      "skill_array": [
+        {
+          "skill_id": 100011,
+          "level": 5
+        },
+        {
+          "skill_id": 200332,
+          "level": 1
+        },
+        {
+          "skill_id": 201352,
+          "level": 1
+        }
+      ],
+      "support_card_list": [
+        {
+          "position": 1,
+          "support_card_id": 30028,
+          "limit_break_count": 4
+        },
+        {
+          "position": 2,
+          "support_card_id": 30029,
+          "limit_break_count": 3
+        },
+        {
+          "position": 3,
+          "support_card_id": 30030,
+          "limit_break_count": 2
+        },
+        {
+          "position": 4,
+          "support_card_id": 30031,
+          "limit_break_count": 4
+        },
+        {
+          "position": 5,
+          "support_card_id": 30032,
+          "limit_break_count": 3
+        },
+        {
+          "position": 6,
+          "support_card_id": 30033,
+          "limit_break_count": 2
+        }
+      ],
+      "race_result_list": [
+        {
+          "turn": 24,
+          "program_id": 75,
+          "result_rank": 1
+        },
+        {
+          "turn": 31,
+          "program_id": 87,
+          "result_rank": 3
+        },
+        {
+          "turn": 34,
+          "program_id": 94,
+          "result_rank": 1
+        }
+      ],
+      "win_saddle_id_array": [
+        10,
+        17,
+        144
+      ],
+      "factor_info_array": [
+        {
+          "factor_id": 302
+        },
+        {
+          "factor_id": 3203
+        },
+        {
+          "factor_id": 2003302
+        },
+        {
+          "factor_id": 10020103
+        }
+      ],
+      "factor_extend_array": [
+        {
+          "position_id": 1,
+          "base_factor_id": 302,
+          "factor_id": 303
+        }
+      ],
+      "succession_chara_array": [
+        {
+          "position_id": 10,
+          "card_id": 100501,
+          "rank": 13,
+          "rarity": 3,
+          "talent_level": 3,
+          "owner_viewer_id": 0,
+          "factor_info_array": [
+            {
+              "factor_id": 103
+            },
+            {
+              "factor_id": 2102
+            }
+          ],
+          "win_saddle_id_array": [
+            11,
+            14
+          ]
+        },
+        {
+          "position_id": 20,
+          "card_id": 101401,
+          "rank": 16,
+          "rarity": 5,
+          "talent_level": 5,
+          "owner_viewer_id": 987654321098,
+          "factor_info_array": [
+            {
+              "factor_id": 203
+            },
+            {
+              "factor_id": 1103
+            }
+          ],
+          "win_saddle_id_array": [
+            10
+          ]
+        }
+      ]
+    },
+    {
+      "card_id": 100102,
+      "rank_score": 9000,
+      "trained_chara_id": 42,
+      "scenario_id": 5,
+      "create_time": "",
+      "speed": 1200,
+      "stamina": 800,
+      "power": 1000,
+      "guts": 420,
+      "wiz": 1100,
+      "fans": 512345,
+      "rarity": 3,
+      "talent_level": 4,
+      "running_style": 2,
+      "nickname_id": 0,
+      "wins": 0,
+      "proper_distance_short": 1,
+      "proper_distance_mile": 7,
+      "proper_distance_middle": 8,
+      "proper_distance_long": 7,
+      "proper_running_style_nige": 2,
+      "proper_running_style_senko": 7,
+      "proper_running_style_sashi": 6,
+      "proper_running_style_oikomi": 1,
+      "proper_ground_turf": 7,
+      "proper_ground_dirt": 1,
+      "skill_array": [],
+      "support_card_list": [],
+      "race_result_list": [],
+      "win_saddle_id_array": [],
+      "factor_info_array": [],
+      "factor_extend_array": [],
+      "succession_chara_array": []
+    }
+  ]
+}
