@@ -68,6 +68,8 @@ pub struct GainsRankingsParams {
 pub struct UmaRankingsParams {
     /// Outfit (card) id. Without it, the global board with each trainer's best uma.
     pub card_id: Option<i32>,
+    /// Sort/rank by: rating, effective_sp, speed, stamina, power, guts, wit (default: rating)
+    pub sort_by: Option<String>,
     /// Page number (0-indexed)
     pub page: Option<i64>,
     /// Results per page (default 100, max 100)
@@ -535,9 +537,10 @@ pub async fn get_uma_rankings(
     let limit = params.limit.unwrap_or(100).clamp(1, 100);
     let (_, search_id, search_pattern) = parse_search_query(&params.query, "$1");
     let card_id = params.card_id.filter(|card_id| *card_id > 0);
+    let sort = UmaSort::from_param(params.sort_by.as_deref());
 
     let cache_key = format!(
-        "rank:umas:page:{}:{page}:{limit}:{}",
+        "rank:umas:page:{}:{sort:?}:{page}:{limit}:{}",
         card_id.unwrap_or_default(),
         normalized_query_cache_part(&params.query)
     );
@@ -548,7 +551,7 @@ pub async fn get_uma_rankings(
                 viewer_id: search_id,
                 name_pattern: search_pattern,
             };
-            let loaded = load_uma_rankings(&state.db, card_id, &search, page, limit).await?;
+            let loaded = load_uma_rankings(&state.db, card_id, sort, &search, page, limit).await?;
             let _ = crate::cache::set(
                 &cache_key,
                 &loaded,
@@ -614,6 +617,57 @@ const VISIBLE_ARCHIVE_CONDITION: &str = "NOT EXISTS ( \
      WHERE privacy.account_id = a.viewer_id::text \
        AND (privacy.profile_hidden OR 'veterans' = ANY(privacy.hidden_sections)))";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UmaSort {
+    Rating,
+    EffectiveSp,
+    Speed,
+    Stamina,
+    Power,
+    Guts,
+    Wit,
+}
+
+impl UmaSort {
+    fn from_param(sort_by: Option<&str>) -> Self {
+        match sort_by {
+            Some("effective_sp") => Self::EffectiveSp,
+            Some("speed") => Self::Speed,
+            Some("stamina") => Self::Stamina,
+            Some("power") => Self::Power,
+            Some("guts") => Self::Guts,
+            Some("wit") => Self::Wit,
+            _ => Self::Rating,
+        }
+    }
+
+    /// The global board of this sort, with each trainer's best uma by it. The workers build
+    /// them (`UMA_SORT_BOARDS` in umamoe-workers).
+    fn global_board(self) -> i32 {
+        match self {
+            Self::Rating => 0,
+            Self::EffectiveSp => -1,
+            Self::Speed => -2,
+            Self::Stamina => -3,
+            Self::Power => -4,
+            Self::Guts => -5,
+            Self::Wit => -6,
+        }
+    }
+
+    fn column(self) -> &'static str {
+        match self {
+            Self::Rating => "rank_score",
+            Self::EffectiveSp => "effective_sp",
+            Self::Speed => "speed",
+            Self::Stamina => "stamina",
+            Self::Power => "power",
+            Self::Guts => "guts",
+            Self::Wit => "wiz",
+        }
+    }
+}
+
 struct UmaRankingsSearch {
     viewer_id: Option<i64>,
     name_pattern: Option<String>,
@@ -628,6 +682,7 @@ struct UmaRankingRow {
     rank: i32,
     card_id: i32,
     rank_score: i32,
+    effective_sp: Option<i32>,
     archive_card_ids: Option<Vec<i32>>,
     archive_data: Option<Vec<u8>>,
 }
@@ -649,6 +704,7 @@ impl From<UmaRankingRow> for UmaRanking {
             rank: row.rank,
             card_id: row.card_id,
             rank_score: row.rank_score,
+            effective_sp: row.effective_sp.filter(|_| stats.is_some()),
             speed: stats.as_ref().map(|stats| stats.speed),
             stamina: stats.as_ref().map(|stats| stats.stamina),
             power: stats.as_ref().map(|stats| stats.power),
@@ -673,11 +729,12 @@ const NAMED_TRAINERS_CTE: &str = "WITH named AS ( \
 async fn load_uma_rankings(
     db: &sqlx::PgPool,
     card_id: Option<i32>,
+    sort: UmaSort,
     search: &UmaRankingsSearch,
     page: i64,
     limit: i64,
 ) -> Result<UmaRankingsResponse, AppError> {
-    let board_card_id = card_id.unwrap_or_default();
+    let board_card_id = card_id.unwrap_or_else(|| sort.global_board());
     let state: Option<(String, chrono::DateTime<chrono::Utc>)> =
         sqlx::query_as("SELECT active_table, refreshed_at FROM uma_rankings_state")
             .fetch_optional(db)
@@ -689,6 +746,19 @@ async fn load_uma_rankings(
         "uma_rankings_b"
     } else {
         "uma_rankings_a"
+    };
+    // An outfit board is stored by rating. It has at most 10,000 rows, so another sort ranks
+    // them here.
+    let table = if card_id.is_none() || sort == UmaSort::Rating {
+        table.to_string()
+    } else {
+        let column = sort.column();
+        format!(
+            "(SELECT viewer_id, board_card_id, card_id, rank_score, effective_sp, \
+             ROW_NUMBER() OVER (ORDER BY {column} DESC, position)::int AS position, \
+             RANK() OVER (ORDER BY {column} DESC)::int AS rank \
+             FROM {table} WHERE board_card_id = $1 AND {column} IS NOT NULL) sorted"
+        )
     };
 
     // Without a search, positions are gapless: a page is one index range and the board size
@@ -736,7 +806,7 @@ async fn load_uma_rankings(
 
     let page_sql = format!(
         "{select_page} SELECT p.viewer_id, t.name AS trainer_name, t.circle_id, \
-         COALESCE(c.name, t.circle_name) AS circle_name, p.rank, p.card_id, p.rank_score, \
+         COALESCE(c.name, t.circle_name) AS circle_name, p.rank, p.card_id, p.rank_score, p.effective_sp, \
          a.card_ids AS archive_card_ids, a.data AS archive_data \
          FROM page p \
          LEFT JOIN trainer t ON t.account_id = p.viewer_id::text \
@@ -920,13 +990,19 @@ mod tests {
         .await
         .unwrap();
         sqlx::raw_sql(include_str!(
+            "../../migrations/20261229010000_add_uma_ranking_sorts.sql"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
             "../../migrations/20260312000000_profile_privacy.sql"
         ))
         .execute(&db)
         .await
         .unwrap();
 
-        let empty = load_uma_rankings(&db, None, &no_search(), 0, 100)
+        let empty = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 0, 100)
             .await
             .unwrap();
         assert_eq!(empty.total, 0);
@@ -953,7 +1029,7 @@ mod tests {
         .await
         .unwrap();
 
-        let first = load_uma_rankings(&db, None, &no_search(), 0, 2)
+        let first = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 0, 2)
             .await
             .unwrap();
         assert_eq!((first.total, first.total_pages), (3, 2));
@@ -966,7 +1042,7 @@ mod tests {
         assert_eq!(first.rankings[0].circle_name.as_deref(), Some("Green Turf"));
         assert_eq!(first.rankings[1].speed, None);
 
-        let second = load_uma_rankings(&db, None, &no_search(), 1, 2)
+        let second = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 1, 2)
             .await
             .unwrap();
         assert_eq!(second.rankings.len(), 1);
@@ -975,18 +1051,19 @@ mod tests {
             (13, 2)
         );
 
-        let outfit = load_uma_rankings(&db, Some(100101), &no_search(), 0, 100)
+        let outfit = load_uma_rankings(&db, Some(100101), UmaSort::Rating, &no_search(), 0, 100)
             .await
             .unwrap();
         assert_eq!(outfit.total, 1);
         assert_eq!(outfit.rankings[0].speed, Some(1200));
 
-        let by_circle = load_uma_rankings(&db, None, &text_search("green"), 0, 100)
-            .await
-            .unwrap();
+        let by_circle =
+            load_uma_rankings(&db, None, UmaSort::Rating, &text_search("green"), 0, 100)
+                .await
+                .unwrap();
         let found: Vec<i64> = by_circle.rankings.iter().map(|row| row.viewer_id).collect();
         assert_eq!(found, [11, 13]);
-        let by_name = load_uma_rankings(&db, None, &text_search("brun"), 0, 100)
+        let by_name = load_uma_rankings(&db, None, UmaSort::Rating, &text_search("brun"), 0, 100)
             .await
             .unwrap();
         assert_eq!((by_name.total, by_name.rankings[0].rank), (1, 2));
@@ -995,8 +1072,58 @@ mod tests {
             viewer_id: Some(13),
             name_pattern: None,
         };
-        let by_id = load_uma_rankings(&db, None, &by_id, 0, 100).await.unwrap();
+        let by_id = load_uma_rankings(&db, None, UmaSort::Rating, &by_id, 0, 100)
+            .await
+            .unwrap();
         assert_eq!((by_id.total, by_id.rankings[0].rank), (1, 2));
+
+        // The global boards of the other sorts are stored, the outfit boards sorted on read.
+        sqlx::raw_sql(
+            "INSERT INTO uma_rankings_b
+                 (viewer_id, board_card_id, position, rank, card_id, rank_score,
+                  effective_sp, speed) VALUES
+                 (11, -2, 1, 1, 100101, 18300, 900, 1700),
+                 (12, 100101, 2, 2, 100101, 17000, 800, 1500),
+                 (13, 100101, 3, 3, 100101, 16000, 700, 1500);
+             UPDATE uma_rankings_b SET effective_sp = 900, speed = 1200
+             WHERE viewer_id = 11 AND board_card_id = 100101;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let fastest = load_uma_rankings(&db, None, UmaSort::Speed, &no_search(), 0, 100)
+            .await
+            .unwrap();
+        assert_eq!((fastest.total, fastest.rankings[0].card_id), (1, 100101));
+        assert_eq!(fastest.rankings[0].effective_sp, Some(900));
+
+        let ranks = |page: &UmaRankingsResponse| -> Vec<(i64, i32)> {
+            page.rankings
+                .iter()
+                .map(|row| (row.viewer_id, row.rank))
+                .collect()
+        };
+        let outfit = load_uma_rankings(&db, Some(100101), UmaSort::Speed, &no_search(), 0, 2)
+            .await
+            .unwrap();
+        assert_eq!(outfit.total, 3);
+        assert_eq!(ranks(&outfit), [(12, 1), (13, 1)]);
+        assert_eq!(outfit.rankings[0].effective_sp, None, "no readable archive");
+        let outfit = load_uma_rankings(&db, Some(100101), UmaSort::Speed, &no_search(), 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(ranks(&outfit), [(11, 3)]);
+        let searched = load_uma_rankings(
+            &db,
+            Some(100101),
+            UmaSort::Speed,
+            &text_search("cara"),
+            0,
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!((searched.total, ranks(&searched)), (1, vec![(13, 1)]));
 
         let uma = load_ranked_uma(&db, 11, 100201).await.unwrap().unwrap();
         assert_eq!((uma.speed, uma.skill_array.len()), (1601, 3));
@@ -1010,7 +1137,7 @@ mod tests {
         .await
         .unwrap();
         assert!(load_ranked_uma(&db, 11, 100201).await.unwrap().is_none());
-        let hidden = load_uma_rankings(&db, None, &no_search(), 0, 1)
+        let hidden = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 0, 1)
             .await
             .unwrap();
         assert_eq!(hidden.rankings[0].rank_score, 21450);

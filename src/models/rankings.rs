@@ -120,11 +120,14 @@ pub struct UmaRanking {
     pub trainer_name: Option<String>,
     pub circle_id: Option<i64>,
     pub circle_name: Option<String>,
-    /// Rank on the board; equal ratings share a rank
+    /// Rank on the board; equal values share a rank
     pub rank: i32,
     /// Outfit (card) of the rated uma
     pub card_id: i32,
     pub rank_score: i32,
+    /// Skill points her learned skills cost without discounts, null together with the stats or
+    /// while the prices are unknown
+    pub effective_sp: Option<i32>,
     /// Stats are null when the trainer hides their veterans or the archive cannot be read.
     /// The uma's details are then unavailable as well.
     pub speed: Option<i32>,
@@ -186,7 +189,7 @@ pub struct ArchivedUma {
     pub race_results: Vec<i32>,
     pub win_saddle_id_array: Vec<i32>,
     pub factor_info_array: Vec<ArchivedFactor>,
-    /// The two parents, at positions 10 and 20
+    /// The parents at positions 10 and 20, their parents at 11, 12 and 21, 22
     pub succession_chara_array: Vec<ArchivedParent>,
 }
 
