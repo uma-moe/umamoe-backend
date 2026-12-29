@@ -30,6 +30,7 @@ pub mod r2;
 mod recommendations;
 mod redis_store;
 mod shadow_data;
+mod uma_archive;
 
 use handlers::{
     affinity, auth as auth_handlers, borrow, carat_planner, career_plans, circles, companion, docs,

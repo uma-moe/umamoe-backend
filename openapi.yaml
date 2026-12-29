@@ -692,6 +692,159 @@ components:
         sort_by:
           type: string
 
+    UmaRanking:
+      type: object
+      properties:
+        viewer_id:
+          type: integer
+          format: int64
+        trainer_name:
+          type: string
+          nullable: true
+        circle_id:
+          type: integer
+          format: int64
+          nullable: true
+        circle_name:
+          type: string
+          nullable: true
+        rank:
+          type: integer
+          description: Rank on the board. Equal ratings share a rank.
+        card_id:
+          type: integer
+          description: Outfit of the rated uma
+        rank_score:
+          type: integer
+        speed:
+          type: integer
+          nullable: true
+        stamina:
+          type: integer
+          nullable: true
+        power:
+          type: integer
+          nullable: true
+        guts:
+          type: integer
+          nullable: true
+        wiz:
+          type: integer
+          nullable: true
+        skills:
+          type: array
+          nullable: true
+          description: Learned skills as skill_id * 10 + level
+          items:
+            type: integer
+
+    RankedUma:
+      type: object
+      description: One archived uma, in the field names of uploaded veterans
+      properties:
+        card_id: { type: integer }
+        rank_score: { type: integer }
+        trained_chara_id: { type: integer }
+        scenario_id: { type: integer }
+        create_time: { type: string, nullable: true }
+        speed: { type: integer }
+        stamina: { type: integer }
+        power: { type: integer }
+        guts: { type: integer }
+        wiz: { type: integer }
+        fans: { type: integer }
+        rarity: { type: integer }
+        talent_level: { type: integer }
+        running_style: { type: integer }
+        nickname_id: { type: integer }
+        wins: { type: integer }
+        proper_distance_short: { type: integer }
+        proper_distance_mile: { type: integer }
+        proper_distance_middle: { type: integer }
+        proper_distance_long: { type: integer }
+        proper_running_style_nige: { type: integer }
+        proper_running_style_senko: { type: integer }
+        proper_running_style_sashi: { type: integer }
+        proper_running_style_oikomi: { type: integer }
+        proper_ground_turf: { type: integer }
+        proper_ground_dirt: { type: integer }
+        skill_array:
+          type: array
+          items:
+            type: object
+            properties:
+              skill_id: { type: integer }
+              level: { type: integer }
+        support_card_list:
+          type: array
+          items:
+            type: object
+            properties:
+              position: { type: integer }
+              support_card_id: { type: integer }
+              limit_break_count: { type: integer }
+        race_results:
+          type: array
+          description: Every race she ran as program_id * 100 + placement
+          items: { type: integer }
+        win_saddle_id_array:
+          type: array
+          items: { type: integer }
+        factor_info_array:
+          type: array
+          items:
+            type: object
+            properties:
+              factor_id: { type: integer }
+        succession_chara_array:
+          type: array
+          description: The two parents, at positions 10 and 20
+          items:
+            type: object
+            properties:
+              position_id: { type: integer }
+              card_id: { type: integer }
+              rank: { type: integer }
+              rarity: { type: integer }
+              talent_level: { type: integer }
+              factor_info_array:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    factor_id: { type: integer }
+              win_saddle_id_array:
+                type: array
+                items: { type: integer }
+
+    UmaRankingsResponse:
+      type: object
+      properties:
+        rankings:
+          type: array
+          items:
+            $ref: "#/components/schemas/UmaRanking"
+        total:
+          type: integer
+          format: int64
+        page:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+          format: int64
+        total_pages:
+          type: integer
+          format: int64
+        card_id:
+          type: integer
+          nullable: true
+        refreshed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the leaderboards were last rebuilt
+
     # ── Profile ────────────────────────────────────────────────
     TrainerInfo:
       type: object
@@ -2272,6 +2425,70 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GainsRankingsResponse"
+
+  /api/v4/rankings/umas:
+    get:
+      tags: [Rankings]
+      summary: Highest rated umas
+      description: Global board with each active trainer's best uma, or the best 10,000 trainers of one outfit. Rebuilt on an interval.
+      operationId: getUmaRankings
+      parameters:
+        - name: card_id
+          in: query
+          schema:
+            type: integer
+          description: Outfit id, for example 100101. Leave out for the global board.
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            maximum: 100
+        - name: query
+          in: query
+          schema:
+            type: string
+          description: "viewer_id (exact), trainer_name or circle_name (partial)"
+      responses:
+        "200":
+          description: Uma rankings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UmaRankingsResponse"
+
+  /api/v4/rankings/umas/{viewer_id}/{card_id}:
+    get:
+      tags: [Rankings]
+      summary: Get one ranked uma with skills, deck, sparks, parents and races
+      operationId: getRankedUma
+      parameters:
+        - name: viewer_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: card_id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: The archived uma
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RankedUma"
+        "404":
+          description: Not archived, or hidden by the trainer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   # ── Profile ─────────────────────────────────────────────────
   /api/v4/user/profile/{account_id}:

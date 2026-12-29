@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     routing::get,
     Json, Router,
 };
@@ -9,10 +9,12 @@ use crate::{
     club_rank::{monthly_club_rank_joins, monthly_club_rank_selects},
     errors::AppError,
     models::{
-        AlltimeRankingsResponse, GainsRankingsResponse, MonthlyRankingsResponse,
-        UserFanRankingAlltime, UserFanRankingGains, UserFanRankingMonthly,
+        AlltimeRankingsResponse, ArchivedUma, GainsRankingsResponse, MonthlyRankingsResponse,
+        UmaRanking, UmaRankingsResponse, UserFanRankingAlltime, UserFanRankingGains,
+        UserFanRankingMonthly,
     },
     name_search::name_contains_regex,
+    uma_archive::{decode_archive, read_archived_stats},
     AppState,
 };
 
@@ -62,6 +64,18 @@ pub struct GainsRankingsParams {
     pub query: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UmaRankingsParams {
+    /// Outfit (card) id. Without it, the global board with each trainer's best uma.
+    pub card_id: Option<i32>,
+    /// Page number (0-indexed)
+    pub page: Option<i64>,
+    /// Results per page (default 100, max 100)
+    pub limit: Option<i64>,
+    /// Search by viewer ID (exact), trainer name, or circle name (partial, case-insensitive)
+    pub query: Option<String>,
+}
+
 const RANKINGS_CACHE_TTL_SECONDS: u64 = 300;
 
 fn normalized_query_cache_part(query: &Option<String>) -> &str {
@@ -78,6 +92,8 @@ pub fn router() -> Router<AppState> {
         .route("/monthly", get(get_monthly_rankings))
         .route("/alltime", get(get_alltime_rankings))
         .route("/gains", get(get_gains_rankings))
+        .route("/umas", get(get_uma_rankings))
+        .route("/umas/:viewer_id/:card_id", get(get_ranked_uma))
 }
 
 /// GET /api/v4/rankings/monthly - Fan rankings for a specific month
@@ -507,6 +523,264 @@ pub async fn get_gains_rankings(
     Ok(Json(response))
 }
 
+/// GET /api/v4/rankings/umas - Highest rated umas, globally or for one outfit
+///
+/// Reads the leaderboard table that the workers rebuilt last. Nothing is ranked here.
+pub async fn get_uma_rankings(
+    Query(params): Query<UmaRankingsParams>,
+    State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
+) -> Result<Json<UmaRankingsResponse>, AppError> {
+    let page = params.page.unwrap_or(0).clamp(0, 1_000_000);
+    let limit = params.limit.unwrap_or(100).clamp(1, 100);
+    let (_, search_id, search_pattern) = parse_search_query(&params.query, "$1");
+    let card_id = params.card_id.filter(|card_id| *card_id > 0);
+
+    let cache_key = format!(
+        "rank:umas:page:{}:{page}:{limit}:{}",
+        card_id.unwrap_or_default(),
+        normalized_query_cache_part(&params.query)
+    );
+    let mut response = match crate::cache::get::<UmaRankingsResponse>(&cache_key) {
+        Some(cached) => cached,
+        None => {
+            let search = UmaRankingsSearch {
+                viewer_id: search_id,
+                name_pattern: search_pattern,
+            };
+            let loaded = load_uma_rankings(&state.db, card_id, &search, page, limit).await?;
+            let _ = crate::cache::set(
+                &cache_key,
+                &loaded,
+                std::time::Duration::from_secs(RANKINGS_CACHE_TTL_SECONDS),
+            );
+            loaded
+        }
+    };
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_uma_rankings_response(
+                &mut response,
+                &decision.seed_key,
+                search_id,
+            );
+        }
+    }
+
+    Ok(Json(response))
+}
+
+/// GET /api/v4/rankings/umas/:viewer_id/:card_id - Everything stored about one ranked uma
+pub async fn get_ranked_uma(
+    Path((viewer_id, card_id)): Path<(i64, i32)>,
+    State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
+) -> Result<Json<ArchivedUma>, AppError> {
+    let mut uma = load_ranked_uma(&state.db, viewer_id, card_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Uma not found".into()))?;
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_archived_uma(&mut uma, &decision.seed_key, viewer_id);
+        }
+    }
+
+    Ok(Json(uma))
+}
+
+async fn load_ranked_uma(
+    db: &sqlx::PgPool,
+    viewer_id: i64,
+    card_id: i32,
+) -> Result<Option<ArchivedUma>, AppError> {
+    let archive: Option<(Vec<i32>, Vec<i32>, Vec<u8>)> = sqlx::query_as(&format!(
+        "SELECT a.card_ids, a.rank_scores, a.data FROM uma_archives a \
+         WHERE a.viewer_id = $1 AND {VISIBLE_ARCHIVE_CONDITION}"
+    ))
+    .bind(viewer_id)
+    .fetch_optional(db)
+    .await?;
+
+    Ok(archive
+        .and_then(|(card_ids, rank_scores, data)| decode_archive(&card_ids, &rank_scores, &data))
+        .and_then(|umas| umas.into_iter().find(|uma| uma.card_id == card_id)))
+}
+
+/// Trainers who hide their profile or veterans keep their rank but show no uma details.
+const VISIBLE_ARCHIVE_CONDITION: &str = "NOT EXISTS ( \
+     SELECT 1 FROM user_privacy_settings privacy \
+     WHERE privacy.account_id = a.viewer_id::text \
+       AND (privacy.profile_hidden OR 'veterans' = ANY(privacy.hidden_sections)))";
+
+struct UmaRankingsSearch {
+    viewer_id: Option<i64>,
+    name_pattern: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct UmaRankingRow {
+    viewer_id: i64,
+    trainer_name: Option<String>,
+    circle_id: Option<i64>,
+    circle_name: Option<String>,
+    rank: i32,
+    card_id: i32,
+    rank_score: i32,
+    archive_card_ids: Option<Vec<i32>>,
+    archive_data: Option<Vec<u8>>,
+}
+
+impl From<UmaRankingRow> for UmaRanking {
+    fn from(row: UmaRankingRow) -> Self {
+        let card_ids = row.archive_card_ids.unwrap_or_default();
+        let stats = card_ids
+            .iter()
+            .position(|card_id| *card_id == row.card_id)
+            .zip(row.archive_data)
+            .and_then(|(index, data)| read_archived_stats(&data, card_ids.len(), index));
+
+        Self {
+            viewer_id: row.viewer_id,
+            trainer_name: row.trainer_name,
+            circle_id: row.circle_id,
+            circle_name: row.circle_name,
+            rank: row.rank,
+            card_id: row.card_id,
+            rank_score: row.rank_score,
+            speed: stats.as_ref().map(|stats| stats.speed),
+            stamina: stats.as_ref().map(|stats| stats.stamina),
+            power: stats.as_ref().map(|stats| stats.power),
+            guts: stats.as_ref().map(|stats| stats.guts),
+            wiz: stats.as_ref().map(|stats| stats.wiz),
+            skills: stats.map(|stats| stats.skills),
+        }
+    }
+}
+
+/// Trainers whose own name or whose circle's name matches `$2`. Each half can use its
+/// trigram index, which one OR across both tables could not.
+const NAMED_TRAINERS_CTE: &str = "WITH named AS ( \
+     SELECT account_id FROM trainer WHERE name ~* $2 \
+     UNION \
+     SELECT t.account_id FROM circles c JOIN trainer t ON t.circle_id = c.circle_id \
+     WHERE c.name ~* $2 \
+ ), matched AS ( \
+     SELECT account_id::bigint AS viewer_id FROM named WHERE account_id ~ '^[0-9]{1,18}$' \
+ ) ";
+
+async fn load_uma_rankings(
+    db: &sqlx::PgPool,
+    card_id: Option<i32>,
+    search: &UmaRankingsSearch,
+    page: i64,
+    limit: i64,
+) -> Result<UmaRankingsResponse, AppError> {
+    let board_card_id = card_id.unwrap_or_default();
+    let state: Option<(String, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT active_table, refreshed_at FROM uma_rankings_state")
+            .fetch_optional(db)
+            .await?;
+    let Some((active_table, refreshed_at)) = state else {
+        return Ok(uma_rankings_page(Vec::new(), 0, page, limit, card_id, None));
+    };
+    let table = if active_table == "b" {
+        "uma_rankings_b"
+    } else {
+        "uma_rankings_a"
+    };
+
+    // Without a search, positions are gapless: a page is one index range and the board size
+    // is its last position.
+    let (total, select_page): (i64, String) = if let Some(viewer_id) = search.viewer_id {
+        let total = sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE board_card_id = $1 AND viewer_id = $2"
+        ))
+        .bind(board_card_id)
+        .bind(viewer_id)
+        .fetch_one(db)
+        .await?;
+        let select = format!(
+            "WITH page AS (SELECT * FROM {table} WHERE board_card_id = $1 AND viewer_id = $2 \
+             ORDER BY position LIMIT $3 OFFSET $4) "
+        );
+        (total, select)
+    } else if let Some(pattern) = &search.name_pattern {
+        let total = sqlx::query_scalar(&format!(
+            "{NAMED_TRAINERS_CTE} SELECT COUNT(*) FROM {table} \
+             JOIN matched USING (viewer_id) WHERE board_card_id = $1"
+        ))
+        .bind(board_card_id)
+        .bind(pattern)
+        .fetch_one(db)
+        .await?;
+        let select = format!(
+            "{NAMED_TRAINERS_CTE}, page AS (SELECT * FROM {table} JOIN matched USING (viewer_id) \
+             WHERE board_card_id = $1 ORDER BY position LIMIT $3 OFFSET $4) "
+        );
+        (total, select)
+    } else {
+        let total = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(MAX(position), 0)::bigint FROM {table} WHERE board_card_id = $1"
+        ))
+        .bind(board_card_id)
+        .fetch_one(db)
+        .await?;
+        let select = format!(
+            "WITH page AS (SELECT * FROM {table} WHERE board_card_id = $1 \
+             AND position > $3 AND position <= $3 + $2 ORDER BY position) "
+        );
+        (total, select)
+    };
+
+    let page_sql = format!(
+        "{select_page} SELECT p.viewer_id, t.name AS trainer_name, t.circle_id, \
+         COALESCE(c.name, t.circle_name) AS circle_name, p.rank, p.card_id, p.rank_score, \
+         a.card_ids AS archive_card_ids, a.data AS archive_data \
+         FROM page p \
+         LEFT JOIN trainer t ON t.account_id = p.viewer_id::text \
+         LEFT JOIN circles c ON c.circle_id = t.circle_id \
+         LEFT JOIN uma_archives a ON a.viewer_id = p.viewer_id AND {VISIBLE_ARCHIVE_CONDITION} \
+         ORDER BY p.position"
+    );
+    let mut query = sqlx::query_as::<_, UmaRankingRow>(&page_sql).bind(board_card_id);
+    if let Some(viewer_id) = search.viewer_id {
+        query = query.bind(viewer_id);
+    } else if let Some(pattern) = &search.name_pattern {
+        query = query.bind(pattern);
+    }
+    let rows = query.bind(limit).bind(page * limit).fetch_all(db).await?;
+
+    Ok(uma_rankings_page(
+        rows.into_iter().map(UmaRanking::from).collect(),
+        total,
+        page,
+        limit,
+        card_id,
+        Some(refreshed_at),
+    ))
+}
+
+fn uma_rankings_page(
+    rankings: Vec<UmaRanking>,
+    total: i64,
+    page: i64,
+    limit: i64,
+    card_id: Option<i32>,
+    refreshed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> UmaRankingsResponse {
+    UmaRankingsResponse {
+        rankings,
+        total,
+        page,
+        limit,
+        total_pages: (total + limit - 1) / limit,
+        card_id,
+        refreshed_at,
+    }
+}
+
 // ── helpers ──────────────────────────────────────────────────────────
 
 /// Parse an optional search query into a SQL condition fragment + typed value.
@@ -610,5 +884,136 @@ mod tests {
         assert_eq!(cached.rankings.len(), 1);
         assert_eq!(cached.rankings[0].viewer_id, 1);
         crate::cache::invalidate(key);
+    }
+    fn text_search(pattern: &str) -> UmaRankingsSearch {
+        UmaRankingsSearch {
+            viewer_id: None,
+            name_pattern: Some(name_contains_regex(pattern)),
+        }
+    }
+
+    fn no_search() -> UmaRankingsSearch {
+        UmaRankingsSearch {
+            viewer_id: None,
+            name_pattern: None,
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn uma_rankings_page_search_and_read_stats(db: sqlx::PgPool) {
+        sqlx::raw_sql(
+            "CREATE TABLE circles (circle_id BIGINT PRIMARY KEY, name TEXT);
+             CREATE TABLE trainer (
+                 account_id TEXT PRIMARY KEY, name TEXT, circle_id BIGINT, circle_name TEXT
+             );
+             INSERT INTO circles VALUES (7, 'Green Turf');
+             INSERT INTO trainer VALUES
+                 ('11', 'Alba', 7, 'Old Name'), ('12', 'Bruno', NULL, NULL), ('13', 'Cara', 7, NULL);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20261229000000_add_uma_archives.sql"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20260312000000_profile_privacy.sql"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let empty = load_uma_rankings(&db, None, &no_search(), 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(empty.total, 0);
+        assert!(empty.refreshed_at.is_none());
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/uma_archive_v1.json")).unwrap();
+        sqlx::query("INSERT INTO uma_archives VALUES (11, NOW(), 1, $1, $2, $3)")
+            .bind(serde_json::from_value::<Vec<i32>>(fixture["card_ids"].clone()).unwrap())
+            .bind(serde_json::from_value::<Vec<i32>>(fixture["rank_scores"].clone()).unwrap())
+            .bind(hex::decode(fixture["data_hex"].as_str().unwrap()).unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO uma_rankings_state VALUES (TRUE, 'b', NOW());
+             INSERT INTO uma_rankings_a VALUES (99, 0, 1, 1, 100101, 1);
+             INSERT INTO uma_rankings_b
+                 (viewer_id, board_card_id, position, rank, card_id, rank_score) VALUES
+                 (11, 0, 1, 1, 100201, 21450), (12, 0, 2, 2, 100101, 20000),
+                 (13, 0, 3, 2, 100101, 20000), (11, 100101, 1, 1, 100101, 18300);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let first = load_uma_rankings(&db, None, &no_search(), 0, 2)
+            .await
+            .unwrap();
+        assert_eq!((first.total, first.total_pages), (3, 2));
+        assert_eq!(first.rankings[0].viewer_id, 11);
+        assert_eq!(first.rankings[0].speed, Some(1601));
+        assert_eq!(
+            first.rankings[0].skills,
+            Some(vec![1_000_115, 2_003_321, 2_013_521])
+        );
+        assert_eq!(first.rankings[0].circle_name.as_deref(), Some("Green Turf"));
+        assert_eq!(first.rankings[1].speed, None);
+
+        let second = load_uma_rankings(&db, None, &no_search(), 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(second.rankings.len(), 1);
+        assert_eq!(
+            (second.rankings[0].viewer_id, second.rankings[0].rank),
+            (13, 2)
+        );
+
+        let outfit = load_uma_rankings(&db, Some(100101), &no_search(), 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(outfit.total, 1);
+        assert_eq!(outfit.rankings[0].speed, Some(1200));
+
+        let by_circle = load_uma_rankings(&db, None, &text_search("green"), 0, 100)
+            .await
+            .unwrap();
+        let found: Vec<i64> = by_circle.rankings.iter().map(|row| row.viewer_id).collect();
+        assert_eq!(found, [11, 13]);
+        let by_name = load_uma_rankings(&db, None, &text_search("brun"), 0, 100)
+            .await
+            .unwrap();
+        assert_eq!((by_name.total, by_name.rankings[0].rank), (1, 2));
+
+        let by_id = UmaRankingsSearch {
+            viewer_id: Some(13),
+            name_pattern: None,
+        };
+        let by_id = load_uma_rankings(&db, None, &by_id, 0, 100).await.unwrap();
+        assert_eq!((by_id.total, by_id.rankings[0].rank), (1, 2));
+
+        let uma = load_ranked_uma(&db, 11, 100201).await.unwrap().unwrap();
+        assert_eq!((uma.speed, uma.skill_array.len()), (1601, 3));
+        assert!(load_ranked_uma(&db, 11, 999_999).await.unwrap().is_none());
+
+        sqlx::query(
+            "INSERT INTO user_privacy_settings (account_id, hidden_sections)
+             VALUES ('11', '{veterans}')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(load_ranked_uma(&db, 11, 100201).await.unwrap().is_none());
+        let hidden = load_uma_rankings(&db, None, &no_search(), 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(hidden.rankings[0].rank_score, 21450);
+        assert_eq!(hidden.rankings[0].speed, None);
     }
 }
