@@ -186,7 +186,7 @@ pub struct ArchivedUma {
     pub race_results: Vec<i32>,
     pub win_saddle_id_array: Vec<i32>,
     pub factor_info_array: Vec<ArchivedFactor>,
-    /// The two parents, at positions 10 and 20
+    /// The parents at positions 10 and 20, their parents at 11, 12 and 21, 22
     pub succession_chara_array: Vec<ArchivedParent>,
 }
 

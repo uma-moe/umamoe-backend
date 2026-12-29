@@ -13,7 +13,8 @@ use crate::models::{
     ArchivedFactor, ArchivedParent, ArchivedSkill, ArchivedSupportCard, ArchivedUma,
 };
 
-const UMA_ARCHIVE_VERSION: u8 = 1;
+/// Versions 1 and 2 share the columns. 2 adds the grandparents to the parents.
+const UMA_ARCHIVE_VERSIONS: std::ops::RangeInclusive<u8> = 1..=2;
 /// Column order: trained_chara_id, scenario_id, speed, stamina, power, guts, wiz.
 const COLUMNS_BEFORE_STATS: usize = 2;
 const STAT_COLUMNS: usize = 5;
@@ -302,7 +303,7 @@ struct ArchiveReader<'a> {
 impl<'a> ArchiveReader<'a> {
     fn open(data: &'a [u8]) -> Option<Self> {
         let (&version, compressed) = data.split_first()?;
-        (version == UMA_ARCHIVE_VERSION).then(|| Self {
+        UMA_ARCHIVE_VERSIONS.contains(&version).then(|| Self {
             body: BufReader::new(DeflateDecoder::new(compressed)),
         })
     }
@@ -363,13 +364,50 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
-    /// The same file umamoe-workers tests its encoder against.
-    const FIXTURE: &str = include_str!("../fixtures/uma_archive_v1.json");
+    /// The same files umamoe-workers tests its encoder against.
+    const FIXTURE_V1: &str = include_str!("../fixtures/uma_archive_v1.json");
+    const FIXTURE_V2: &str = include_str!("../fixtures/uma_archive_v2.json");
 
-    fn fixture() -> (Value, Vec<u8>) {
-        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    fn read_fixture(file: &str) -> (Value, Vec<u8>) {
+        let fixture: Value = serde_json::from_str(file).unwrap();
         let data = hex::decode(fixture["data_hex"].as_str().unwrap()).unwrap();
         (fixture, data)
+    }
+
+    fn fixture() -> (Value, Vec<u8>) {
+        read_fixture(FIXTURE_V2)
+    }
+
+    #[test]
+    fn grandparents_are_read_and_missing_in_the_first_version() {
+        for (file, expected_positions) in [
+            (FIXTURE_V1, vec![10, 20]),
+            (FIXTURE_V2, vec![10, 11, 12, 20, 21, 22]),
+        ] {
+            let (fixture, data) = read_fixture(file);
+            let decoded = decode_archive(
+                &integers(&fixture["card_ids"]),
+                &integers(&fixture["rank_scores"]),
+                &data,
+            )
+            .unwrap();
+
+            let ancestors = &decoded[0].succession_chara_array;
+            let positions: Vec<i32> = ancestors.iter().map(|a| a.position_id).collect();
+            assert_eq!(positions, expected_positions);
+            let expected = &fixture["umas"][0]["succession_chara_array"];
+            for (ancestor, expected) in ancestors.iter().zip(expected.as_array().unwrap()) {
+                assert_eq!(ancestor.card_id, expected["card_id"]);
+                assert_eq!(
+                    serde_json::to_value(&ancestor.factor_info_array).unwrap(),
+                    expected["factor_info_array"]
+                );
+                assert_eq!(
+                    json!(ancestor.win_saddle_id_array),
+                    expected["win_saddle_id_array"]
+                );
+            }
+        }
     }
 
     fn integers(value: &Value) -> Vec<i32> {
@@ -440,7 +478,7 @@ mod tests {
         assert_eq!(decoded[0].factor_info_array[0].factor_id, 302);
         assert_eq!(decoded[2].create_time, None);
 
-        let parent = serde_json::to_value(&decoded[0].succession_chara_array[1]).unwrap();
+        let parent = serde_json::to_value(&decoded[0].succession_chara_array[3]).unwrap();
         assert_eq!(
             parent,
             json!({
@@ -458,7 +496,7 @@ mod tests {
         let rank_scores = integers(&fixture["rank_scores"]);
 
         assert_eq!(read_archived_stats(&[], 1, 0), None);
-        assert_eq!(read_archived_stats(&[2, 3, 0], 1, 0), None);
+        assert_eq!(read_archived_stats(&[3, 3, 0], 1, 0), None);
         assert_eq!(read_archived_stats(&[1, 0xff, 0xff], 1, 0), None);
         assert!(decode_archive(&card_ids, &rank_scores, &data[..data.len() / 2]).is_none());
     }

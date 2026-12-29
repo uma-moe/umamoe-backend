@@ -798,7 +798,7 @@ components:
               factor_id: { type: integer }
         succession_chara_array:
           type: array
-          description: The two parents, at positions 10 and 20
+          description: The parents at positions 10 and 20, their parents at 11, 12 and 21, 22 (missing in older archives)
           items:
             type: object
             properties:
