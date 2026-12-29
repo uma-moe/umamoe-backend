@@ -887,6 +887,7 @@ pub fn scramble_uma_rankings_response(
         let vary = |value: i32| (f64::from(value) * factor).round() as i32;
         scores.push(vary(row.rank_score));
         for stat in [
+            &mut row.effective_sp,
             &mut row.speed,
             &mut row.stamina,
             &mut row.power,
@@ -1649,6 +1650,7 @@ mod tests {
                     rank: (i + 1) as i32,
                     card_id: 100101,
                     rank_score: 21_000 - i as i32 * 50,
+                    effective_sp: Some(3_000),
                     speed: Some(1_600),
                     stamina: Some(900),
                     power: Some(1_100),

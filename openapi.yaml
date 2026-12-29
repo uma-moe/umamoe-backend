@@ -710,12 +710,16 @@ components:
           nullable: true
         rank:
           type: integer
-          description: Rank on the board. Equal ratings share a rank.
+          description: Rank on the board. Equal values share a rank.
         card_id:
           type: integer
           description: Outfit of the rated uma
         rank_score:
           type: integer
+        effective_sp:
+          type: integer
+          nullable: true
+          description: Skill points the learned skills cost without discounts
         speed:
           type: integer
           nullable: true
@@ -2438,6 +2442,13 @@ paths:
           schema:
             type: integer
           description: Outfit id, for example 100101. Leave out for the global board.
+        - name: sort_by
+          in: query
+          schema:
+            type: string
+            enum: [rating, effective_sp, speed, stamina, power, guts, wit]
+            default: rating
+          description: The global board shows each trainer's best uma of the chosen sort.
         - name: page
           in: query
           schema:
