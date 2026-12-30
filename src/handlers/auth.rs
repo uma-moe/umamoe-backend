@@ -421,6 +421,15 @@ impl LoopbackTarget {
             urlencoding::encode(&self.nonce)
         )
     }
+
+    /// The URL the browser is sent to when the login was cancelled or failed, so Umapyon stops waiting.
+    fn failure_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/auth/callback?error=failed&nonce={}",
+            self.port,
+            urlencoding::encode(&self.nonce)
+        )
+    }
 }
 
 /// What a started login needs to remember until the provider redirects back.
@@ -447,6 +456,13 @@ struct ConnectState {
     provider: String,
     origin: Option<String>,
     finish_in_app: bool,
+}
+
+/// The provider leaves `code` out when the user cancels.
+#[derive(Debug, Deserialize)]
+struct LoginCallbackParams {
+    code: Option<String>,
+    state: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,7 +511,7 @@ async fn login(
 async fn callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,
-    Query(params): Query<CallbackParams>,
+    Query(params): Query<LoginCallbackParams>,
 ) -> Result<Redirect, AppError> {
     // Validate CSRF state
     let login_state: LoginState = crate::cache::get(&format!("oauth_state:{}", params.state))
@@ -508,8 +524,32 @@ async fn callback(
     // Invalidate used state
     crate::cache::invalidate(&format!("oauth_state:{}", params.state));
 
-    let config = provider_config(&provider)?;
-    let client = build_oauth_client(&provider, &config, &state)?;
+    let login = finish_login(&state, &provider, params.code).await;
+    let redirect_url = match (&login_state.loopback, login) {
+        (Some(loopback), Ok(token)) => loopback.callback_url(&token),
+        (Some(loopback), Err(err)) => {
+            warn!("Umapyon login via {} failed: {}", provider, err);
+            loopback.failure_url()
+        }
+        (None, login) => format!(
+            "{}/auth/callback?token={}",
+            resolve_frontend_url(login_state.origin.as_deref()),
+            urlencoding::encode(&login?)
+        ),
+    };
+
+    Ok(Redirect::temporary(&redirect_url))
+}
+
+/// Trades the provider's code for a session token, creating the user on the first login.
+async fn finish_login(
+    state: &AppState,
+    provider: &str,
+    code: Option<String>,
+) -> Result<String, AppError> {
+    let code = code.ok_or_else(|| AppError::BadRequest("Login was cancelled".into()))?;
+    let config = provider_config(provider)?;
+    let client = build_oauth_client(provider, &config, state)?;
 
     // Exchange code for token
     let reqwest_client = state.search_client.clone();
@@ -537,7 +577,7 @@ async fn callback(
     };
 
     let token_response = client
-        .exchange_code(AuthorizationCode::new(params.code))
+        .exchange_code(AuthorizationCode::new(code))
         .request_async(&http_client)
         .await
         .map_err(|e| AppError::BadRequest(format!("Token exchange failed: {}", e)))?;
@@ -545,20 +585,20 @@ async fn callback(
     let access_token = token_response.access_token().secret().to_owned();
 
     // Fetch user profile from provider
-    let userinfo = fetch_userinfo(&provider, &access_token, &state.search_client, &config).await?;
+    let userinfo = fetch_userinfo(provider, &access_token, &state.search_client, &config).await?;
 
     if userinfo.provider_user_id.is_empty() {
         return Err(AppError::BadRequest(
             "Provider did not return a user ID".into(),
         ));
     }
-    require_verified_discord_email(&provider, &userinfo)?;
+    require_verified_discord_email(provider, &userinfo)?;
 
     // Upsert: look up existing identity or create new user + identity
     let existing_user_id = sqlx::query_scalar::<_, Uuid>(
         "SELECT user_id FROM user_identities WHERE provider = $1 AND provider_user_id = $2",
     )
-    .bind(&provider)
+    .bind(provider)
     .bind(&userinfo.provider_user_id)
     .fetch_optional(&state.db)
     .await?;
@@ -578,7 +618,7 @@ async fn callback(
         .bind(&userinfo.display_name)
         .bind(userinfo.verified_email().map(crate::auth::hash_email))
         .bind(&userinfo.avatar_url)
-        .bind(&provider)
+        .bind(provider)
         .bind(&userinfo.provider_user_id)
         .execute(&state.db)
         .await?;
@@ -625,7 +665,7 @@ async fn callback(
             "#,
         )
         .bind(new_user_id)
-        .bind(&provider)
+        .bind(provider)
         .bind(&userinfo.provider_user_id)
         .bind(&userinfo.display_name)
         .bind(userinfo.verified_email().map(crate::auth::hash_email))
@@ -648,17 +688,7 @@ async fn callback(
         userinfo.display_name.as_deref().unwrap_or("unknown")
     );
 
-    // Redirect to the desktop app on loopback, or to the frontend, with the token
-    let redirect_url = match &login_state.loopback {
-        Some(loopback) => loopback.callback_url(&token),
-        None => format!(
-            "{}/auth/callback?token={}",
-            resolve_frontend_url(login_state.origin.as_deref()),
-            urlencoding::encode(&token)
-        ),
-    };
-
-    Ok(Redirect::temporary(&redirect_url))
+    Ok(token)
 }
 
 /// GET /api/auth/me — return current authenticated user
@@ -1923,13 +1953,11 @@ mod tests {
         }
     }
 
-    async fn status_with_api_key_only(method: &str, uri: &str) -> axum::http::StatusCode {
-        use tower::ServiceExt;
-
+    fn state_without_database() -> AppState {
         let db = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .unwrap();
-        let state = AppState {
+        AppState {
             db,
             search_client: reqwest::Client::new(),
             search_url: String::new(),
@@ -1939,7 +1967,12 @@ mod tests {
             user_writes_disabled: false,
             simulator: None,
             r2: None,
-        };
+        }
+    }
+
+    async fn status_with_api_key_only(method: &str, uri: &str) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+
         let request = axum::http::Request::builder()
             .method(method)
             .uri(uri)
@@ -1949,7 +1982,7 @@ mod tests {
 
         Router::new()
             .nest("/api/auth", authenticated_router())
-            .with_state(state)
+            .with_state(state_without_database())
             .oneshot(request)
             .await
             .unwrap()
@@ -2031,5 +2064,55 @@ mod tests {
             target.callback_url("a.b+c/d="),
             "http://127.0.0.1:42425/auth/callback?token=a.b%2Bc%2Fd%3D&nonce=nonce_value-0123"
         );
+    }
+
+    async fn cancel_login(
+        csrf: &str,
+        loopback: Option<LoopbackTarget>,
+    ) -> Result<String, AppError> {
+        use axum::response::IntoResponse;
+
+        let login_state = LoginState {
+            provider: "discord".into(),
+            origin: None,
+            loopback,
+        };
+        crate::cache::set(
+            &format!("oauth_state:{csrf}"),
+            &login_state,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let params = LoginCallbackParams {
+            code: None,
+            state: csrf.into(),
+        };
+        let redirect = callback(
+            State(state_without_database()),
+            Path("discord".into()),
+            Query(params),
+        )
+        .await?;
+        let response = redirect.into_response();
+        Ok(response.headers()["location"].to_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_loopback_login_tells_umapyon() {
+        let target = LoopbackTarget {
+            port: 42425,
+            nonce: "nonce_value-0123".into(),
+        };
+
+        assert_eq!(
+            cancel_login("cancelled-loopback", Some(target))
+                .await
+                .unwrap(),
+            "http://127.0.0.1:42425/auth/callback?error=failed&nonce=nonce_value-0123"
+        );
+        assert!(matches!(
+            cancel_login("cancelled-website", None).await,
+            Err(AppError::BadRequest(_))
+        ));
     }
 }
