@@ -149,7 +149,7 @@ pub struct UmaRankingsResponse {
     pub total_pages: i64,
     /// Outfit the board ranks, or null for the global board
     pub card_id: Option<i32>,
-    /// When the leaderboards were last rebuilt
+    /// When the leaderboards were last updated
     pub refreshed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 

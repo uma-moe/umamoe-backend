@@ -847,7 +847,7 @@ components:
           type: string
           format: date-time
           nullable: true
-          description: When the leaderboards were last rebuilt
+          description: When the leaderboards were last updated
 
     # ── Profile ────────────────────────────────────────────────
     TrainerInfo:
@@ -2434,7 +2434,7 @@ paths:
     get:
       tags: [Rankings]
       summary: Highest rated umas
-      description: Global board with each active trainer's best uma, or the best 10,000 trainers of one outfit. Rebuilt on an interval.
+      description: Global board with each active trainer's best uma, or every active trainer with one outfit. Sorted by anything but the rating, an outfit board holds its 10,000 highest rated umas. Updated within seconds of a trainer refresh.
       operationId: getUmaRankings
       parameters:
         - name: card_id
