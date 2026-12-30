@@ -116,7 +116,10 @@ pub struct GainsRankingsResponse {
 /// One entry of an uma rating leaderboard
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UmaRanking {
-    pub viewer_id: i64,
+    /// Null together with the name and circle when the trainer hides their profile or veterans
+    pub viewer_id: Option<i64>,
+    /// Set instead of the viewer id, opens the details at `/umas/anonymous/{anonymous_id}`
+    pub anonymous_id: Option<String>,
     pub trainer_name: Option<String>,
     pub circle_id: Option<i64>,
     pub circle_name: Option<String>,
@@ -128,8 +131,7 @@ pub struct UmaRanking {
     /// Skill points her learned skills cost without discounts, null together with the stats or
     /// while the prices are unknown
     pub effective_sp: Option<i32>,
-    /// Stats are null when the trainer hides their veterans or the archive cannot be read.
-    /// The uma's details are then unavailable as well.
+    /// Stats are null when the archive cannot be read. The details are then unavailable too.
     pub speed: Option<i32>,
     pub stamina: Option<i32>,
     pub power: Option<i32>,
