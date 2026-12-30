@@ -66,7 +66,7 @@ pub struct GainsRankingsParams {
 
 #[derive(Debug, Deserialize)]
 pub struct UmaRankingsParams {
-    /// Outfit (card) id. Without it, the global board with each trainer's best uma.
+    /// Outfit (card) id. Without it, the global board with every uma.
     pub card_id: Option<i32>,
     /// Sort/rank by: rating, effective_sp, speed, stamina, power, guts, wit (default: rating)
     pub sort_by: Option<String>,
@@ -95,6 +95,10 @@ pub fn router() -> Router<AppState> {
         .route("/alltime", get(get_alltime_rankings))
         .route("/gains", get(get_gains_rankings))
         .route("/umas", get(get_uma_rankings))
+        .route(
+            "/umas/anonymous/:anonymous_id",
+            get(get_anonymous_ranked_uma),
+        )
         .route("/umas/:viewer_id/:card_id", get(get_ranked_uma))
 }
 
@@ -551,13 +555,13 @@ pub async fn get_uma_rankings(
                 viewer_id: search_id,
                 name_pattern: search_pattern,
             };
-            // Counting a whole board is the slowest part of a page, and every page needs it.
+            // Counting an outfit board is the slowest part of a page, and every page needs it.
             let total_key = format!("rank:umas:total:{}:{sort:?}", card_id.unwrap_or_default());
             let board_total = crate::cache::get::<i64>(&total_key);
             let loaded =
                 load_uma_rankings(&state.db, card_id, sort, &search, page, limit, board_total)
                     .await?;
-            if search.is_empty() && board_total.is_none() {
+            if card_id.is_some() && search.is_empty() && board_total.is_none() {
                 let _ = crate::cache::set(
                     &total_key,
                     &loaded.total,
@@ -605,29 +609,69 @@ pub async fn get_ranked_uma(
     Ok(Json(uma))
 }
 
+/// Opens the uma of a trainer who stays anonymous. The id comes from a leaderboard row.
+pub async fn get_anonymous_ranked_uma(
+    Path(anonymous_id): Path<String>,
+    State(state): State<AppState>,
+    shadow: Option<axum::Extension<crate::middleware::shadow::ShadowDecision>>,
+) -> Result<Json<ArchivedUma>, AppError> {
+    let not_found = || AppError::NotFound("Uma not found".into());
+    let (viewer_id, card_id) =
+        crate::shadow_data::open_anonymous_uma_id(&anonymous_id).ok_or_else(not_found)?;
+    let mut uma = load_archived_uma(&state.db, viewer_id, card_id)
+        .await?
+        .ok_or_else(not_found)?;
+    // Counts up per trainer, so it could connect her to other data of the same trainer.
+    uma.trained_chara_id = 0;
+
+    if let Some(axum::Extension(decision)) = shadow.as_ref() {
+        if decision.active {
+            crate::shadow_data::scramble_archived_uma(&mut uma, &decision.seed_key, viewer_id);
+        }
+    }
+    Ok(Json(uma))
+}
+
 async fn load_ranked_uma(
     db: &sqlx::PgPool,
     viewer_id: i64,
     card_id: i32,
 ) -> Result<Option<ArchivedUma>, AppError> {
-    let archive: Option<(Vec<i32>, Vec<i32>, Vec<u8>)> = sqlx::query_as(&format!(
-        "SELECT a.card_ids, a.rank_scores, a.data FROM uma_archives a \
-         WHERE a.viewer_id = $1 AND {VISIBLE_ARCHIVE_CONDITION}"
-    ))
-    .bind(viewer_id)
-    .fetch_optional(db)
-    .await?;
+    let hidden: bool = sqlx::query_scalar(&format!("SELECT {}", hidden_trainer_sql("$1")))
+        .bind(viewer_id)
+        .fetch_one(db)
+        .await?;
+    if hidden {
+        return Ok(None);
+    }
+    load_archived_uma(db, viewer_id, card_id).await
+}
+
+async fn load_archived_uma(
+    db: &sqlx::PgPool,
+    viewer_id: i64,
+    card_id: i32,
+) -> Result<Option<ArchivedUma>, AppError> {
+    let archive: Option<(Vec<i32>, Vec<i32>, Vec<u8>)> =
+        sqlx::query_as("SELECT card_ids, rank_scores, data FROM uma_archives WHERE viewer_id = $1")
+            .bind(viewer_id)
+            .fetch_optional(db)
+            .await?;
 
     Ok(archive
         .and_then(|(card_ids, rank_scores, data)| decode_archive(&card_ids, &rank_scores, &data))
         .and_then(|umas| umas.into_iter().find(|uma| uma.card_id == card_id)))
 }
 
-/// Trainers who hide their profile or veterans keep their rank but show no uma details.
-const VISIBLE_ARCHIVE_CONDITION: &str = "NOT EXISTS ( \
-     SELECT 1 FROM user_privacy_settings privacy \
-     WHERE privacy.account_id = a.viewer_id::text \
-       AND (privacy.profile_hidden OR 'veterans' = ANY(privacy.hidden_sections)))";
+/// Whether a trainer hides their profile or veterans. Their umas stay on the boards with all
+/// details, but nothing says whose they are.
+fn hidden_trainer_sql(viewer_id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM user_privacy_settings privacy \
+         WHERE privacy.account_id = {viewer_id}::text \
+           AND (privacy.profile_hidden OR 'veterans' = ANY(privacy.hidden_sections)))"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UmaSort {
@@ -683,8 +727,11 @@ struct UmaRankingRow {
     trainer_name: Option<String>,
     circle_id: Option<i64>,
     circle_name: Option<String>,
+    anonymous: bool,
     /// What the board is sorted by.
     value: i32,
+    /// Size of the whole search result, 0 without a search.
+    found_umas: i64,
     card_id: i32,
     rank_score: i32,
     effective_sp: Option<i32>,
@@ -702,11 +749,15 @@ impl UmaRankingRow {
             .zip(row.archive_data)
             .and_then(|(index, data)| read_archived_stats(&data, card_ids.len(), index));
 
+        let named = !row.anonymous;
         UmaRanking {
-            viewer_id: row.viewer_id,
-            trainer_name: row.trainer_name,
-            circle_id: row.circle_id,
-            circle_name: row.circle_name,
+            viewer_id: named.then_some(row.viewer_id),
+            anonymous_id: row
+                .anonymous
+                .then(|| crate::shadow_data::anonymous_uma_id(row.viewer_id, row.card_id)),
+            trainer_name: row.trainer_name.filter(|_| named),
+            circle_id: row.circle_id.filter(|_| named),
+            circle_name: row.circle_name.filter(|_| named),
             rank: i32::try_from(rank).unwrap_or(i32::MAX),
             card_id: row.card_id,
             rank_score: row.rank_score,
@@ -723,40 +774,52 @@ impl UmaRankingRow {
 
 /// Trainers whose own name or whose circle's name matches `$1`. Each half can use its
 /// trigram index, which one OR across both tables could not.
-const NAMED_TRAINERS_CTE: &str = "WITH named AS ( \
+const NAMED_TRAINERS_CTES: &str = "named AS ( \
      SELECT account_id FROM trainer WHERE name ~* $1 \
      UNION \
      SELECT t.account_id FROM circles c JOIN trainer t ON t.circle_id = c.circle_id \
      WHERE c.name ~* $1 \
  ), matched AS ( \
      SELECT account_id::bigint AS viewer_id FROM named WHERE account_id ~ '^[0-9]{1,18}$' \
- ) ";
+ )";
 
 /// Best rated umas of an outfit that its other sorts order. Only the rating has an index per
 /// outfit.
 const OUTFIT_SORT_LIMIT: i64 = 10_000;
 
-/// The board as a subquery of `viewer_id` and the `value` it is sorted by.
+/// How far the global boards can be paged by anything but the rating. Far down, huge groups
+/// share a value and the order says nothing. Searches still find every uma with her rank.
+const GLOBAL_SORT_LIMIT: i64 = 100_000;
+
+/// Trainers up to which a name search lists all of their umas.
+const SEARCHED_TRAINERS_LIMIT: i64 = 5_000;
+
+/// How many of the best umas a name search looks through when it matches more trainers.
+const COMMON_SEARCH_WINDOW: i64 = 100_000;
+
+/// The board as a subquery of `viewer_id`, `card_id` and the `value` it is sorted by.
 fn uma_board_sql(card_id: Option<i32>, sort: UmaSort) -> String {
     let column = sort.column();
     match card_id {
         None => format!(
-            "(SELECT viewer_id, {column} AS value FROM uma_rankings_best \
+            "(SELECT viewer_id, card_id, {column} AS value FROM uma_rankings \
              WHERE {column} IS NOT NULL)"
         ),
         Some(card_id) if sort == UmaSort::Rating => format!(
-            "(SELECT viewer_id, rank_score AS value FROM uma_rankings WHERE card_id = {card_id})"
+            "(SELECT viewer_id, card_id, rank_score AS value FROM uma_rankings \
+             WHERE card_id = {card_id})"
         ),
         Some(card_id) => format!(
-            "(SELECT viewer_id, value FROM ( \
-                 SELECT viewer_id, {column} AS value FROM uma_rankings WHERE card_id = {card_id} \
+            "(SELECT viewer_id, card_id, value FROM ( \
+                 SELECT viewer_id, card_id, {column} AS value FROM uma_rankings \
+                 WHERE card_id = {card_id} \
                  ORDER BY rank_score DESC, viewer_id DESC LIMIT {OUTFIT_SORT_LIMIT} \
              ) top WHERE value IS NOT NULL)"
         ),
     }
 }
 
-/// `board_total` is the size of the whole board when it is already known.
+/// `board_total` is the size of an outfit board when it is already known.
 async fn load_uma_rankings(
     db: &sqlx::PgPool,
     card_id: Option<i32>,
@@ -772,67 +835,38 @@ async fn load_uma_rankings(
         .fetch_optional(db)
         .await?;
 
-    let (with, matching) = if search.viewer_id.is_some() {
-        ("WITH ", "WHERE viewer_id = $1")
-    } else if search.name_pattern.is_some() {
-        (NAMED_TRAINERS_CTE, "JOIN matched USING (viewer_id)")
+    let (total, rows, ranks) = if !search.is_empty() {
+        let (total, rows) = search_uma_board(db, &board, search, limit, offset).await?;
+        let ranks = match card_id {
+            None => counted_ranks(db, sort, &rows).await?,
+            Some(_) => searched_ranks(db, &board, &rows).await?,
+        };
+        (total, rows, ranks)
+    } else if card_id.is_none() {
+        load_global_page(db, sort, limit, offset).await?
     } else {
-        ("WITH ", "")
-    };
-    let total = match board_total.filter(|_| search.is_empty()) {
-        Some(total) => total,
-        None => {
-            let with = with.trim_end_matches("WITH ");
-            let sql = format!("{with} SELECT COUNT(*) FROM {board} board {matching}");
-            let mut query = sqlx::query_scalar(&sql);
-            if let Some(viewer_id) = search.viewer_id {
-                query = query.bind(viewer_id);
-            } else if let Some(pattern) = &search.name_pattern {
-                query = query.bind(pattern);
+        let total = match board_total {
+            Some(total) => total,
+            None => {
+                sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {board} board"))
+                    .fetch_one(db)
+                    .await?
             }
-            query.fetch_one(db).await?
-        }
+        };
+        // The page is cut from the index alone, so a late page skips rows without reading them.
+        let rows = sqlx::query_as::<_, UmaRankingRow>(&uma_page_sql(
+            "",
+            &format!(
+                "SELECT viewer_id, card_id, value, 0::bigint AS found_umas FROM {board} board \
+                 ORDER BY value DESC, viewer_id DESC LIMIT {limit} OFFSET {offset}"
+            ),
+        ))
+        .fetch_all(db)
+        .await?;
+        let ranks = page_ranks(db, &board, &rows, offset).await?;
+        (total, rows, ranks)
     };
 
-    // The page is cut from the index alone, so a late page does not read the rows before it.
-    let separator = if search.name_pattern.is_some() {
-        ", "
-    } else {
-        ""
-    };
-    let card = match card_id {
-        Some(card_id) => card_id.to_string(),
-        None => format!(
-            "(SELECT {}_card_id FROM uma_rankings_best best WHERE best.viewer_id = p.viewer_id)",
-            sort.column()
-        ),
-    };
-    let page_sql = format!(
-        "{with}{separator}page AS (SELECT viewer_id, value FROM {board} board {matching} \
-         ORDER BY value DESC, viewer_id DESC LIMIT {limit} OFFSET {offset}) \
-         SELECT p.viewer_id, t.name AS trainer_name, t.circle_id, \
-         COALESCE(c.name, t.circle_name) AS circle_name, p.value, u.card_id, u.rank_score, \
-         u.effective_sp, a.card_ids AS archive_card_ids, a.data AS archive_data \
-         FROM page p \
-         JOIN uma_rankings u ON u.viewer_id = p.viewer_id AND u.card_id = {card} \
-         LEFT JOIN trainer t ON t.account_id = p.viewer_id::text \
-         LEFT JOIN circles c ON c.circle_id = t.circle_id \
-         LEFT JOIN uma_archives a ON a.viewer_id = p.viewer_id AND {VISIBLE_ARCHIVE_CONDITION} \
-         ORDER BY p.value DESC, p.viewer_id DESC"
-    );
-    let mut query = sqlx::query_as::<_, UmaRankingRow>(&page_sql);
-    if let Some(viewer_id) = search.viewer_id {
-        query = query.bind(viewer_id);
-    } else if let Some(pattern) = &search.name_pattern {
-        query = query.bind(pattern);
-    }
-    let rows = query.fetch_all(db).await?;
-
-    let ranks = if search.is_empty() {
-        page_ranks(db, &board, &rows, offset).await?
-    } else {
-        searched_ranks(db, &board, &rows).await?
-    };
     Ok(uma_rankings_page(
         rows.into_iter()
             .zip(ranks)
@@ -846,8 +880,156 @@ async fn load_uma_rankings(
     ))
 }
 
-/// Ranks of consecutive rows that start at `offset`. Equal values share a rank, so only the
-/// rows before the page with the value of its first row have to be counted.
+/// Everything a row shows about the umas that `page` selects. `ctes` go before the page.
+fn uma_page_sql(ctes: &str, page: &str) -> String {
+    let hidden = hidden_trainer_sql("p.viewer_id");
+    format!(
+        "WITH {ctes} page AS MATERIALIZED ({page}) \
+         SELECT p.viewer_id, t.name AS trainer_name, t.circle_id, \
+         COALESCE(c.name, t.circle_name) AS circle_name, p.value, p.found_umas, u.card_id, u.rank_score, \
+         u.effective_sp, a.card_ids AS archive_card_ids, a.data AS archive_data, \
+         {hidden} AS anonymous \
+         FROM page p \
+         JOIN uma_rankings u ON u.viewer_id = p.viewer_id AND u.card_id = p.card_id \
+         LEFT JOIN trainer t ON t.account_id = p.viewer_id::text \
+         LEFT JOIN circles c ON c.circle_id = t.circle_id \
+         LEFT JOIN uma_archives a ON a.viewer_id = p.viewer_id \
+         ORDER BY p.value DESC, p.viewer_id DESC, p.card_id DESC"
+    )
+}
+
+/// A page of the board over every uma. The counts per value say where the page starts, so
+/// only the umas that share its first value are read before it.
+async fn load_global_page(
+    db: &sqlx::PgPool,
+    sort: UmaSort,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<UmaRankingRow>, Vec<i64>), AppError> {
+    let column = sort.column();
+    let (umas, start): (i64, Option<Vec<i64>>) = sqlx::query_as(
+        "WITH running AS ( \
+             SELECT value, umas, \
+                    (SUM(umas) OVER (ORDER BY value DESC))::bigint AS until \
+             FROM uma_rankings_counts WHERE sort = $1 AND umas > 0 \
+         ) \
+         SELECT COALESCE(MAX(until), 0), \
+                (SELECT ARRAY[value, until - umas] FROM running WHERE until > $2 \
+                 ORDER BY until LIMIT 1) \
+         FROM running",
+    )
+    .bind(column)
+    .bind(offset)
+    .fetch_one(db)
+    .await?;
+    let total = if sort == UmaSort::Rating {
+        umas
+    } else {
+        umas.min(GLOBAL_SORT_LIMIT)
+    };
+    let limit = limit.min(total - offset);
+    let (Some(&[value, before]), true) = (start.as_deref(), limit > 0) else {
+        return Ok((total, Vec::new(), Vec::new()));
+    };
+
+    let rows = sqlx::query_as::<_, UmaRankingRow>(&uma_page_sql(
+        "",
+        &format!(
+            "SELECT viewer_id, card_id, {column} AS value, 0::bigint AS found_umas \
+             FROM uma_rankings WHERE {column} <= {value} \
+             ORDER BY {column} DESC, viewer_id DESC, card_id DESC \
+             LIMIT {limit} OFFSET {}",
+            offset - before
+        ),
+    ))
+    .fetch_all(db)
+    .await?;
+    let ranks = consecutive_ranks(&rows, before + 1, offset);
+    Ok((total, rows, ranks))
+}
+
+/// Umas of the trainers a search finds, best first, and how many there are.
+async fn search_uma_board(
+    db: &sqlx::PgPool,
+    board: &str,
+    search: &UmaRankingsSearch,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<UmaRankingRow>), AppError> {
+    // Finding a hidden trainer by name, id or circle would tell whose the anonymous umas are.
+    let hidden = hidden_trainer_sql("viewer_id");
+    let trainers: Vec<i64> = match (search.viewer_id, &search.name_pattern) {
+        (Some(viewer_id), _) => {
+            sqlx::query_scalar(&format!(
+                "SELECT viewer_id FROM (SELECT $1::bigint AS viewer_id) trainer WHERE NOT {hidden}"
+            ))
+            .bind(viewer_id)
+            .fetch_all(db)
+            .await?
+        }
+        (None, pattern) => {
+            sqlx::query_scalar(&format!(
+                "WITH {NAMED_TRAINERS_CTES} \
+                 SELECT viewer_id FROM matched WHERE NOT {hidden} \
+                 LIMIT {}",
+                SEARCHED_TRAINERS_LIMIT + 1
+            ))
+            .bind(pattern)
+            .fetch_all(db)
+            .await?
+        }
+    };
+
+    let is_common = trainers.len() as i64 > SEARCHED_TRAINERS_LIMIT;
+    let found = if is_common {
+        format!(
+            "{NAMED_TRAINERS_CTES}, found AS MATERIALIZED ( \
+                 SELECT viewer_id, card_id, value FROM \
+                 (SELECT * FROM {board} board ORDER BY value DESC \
+                  LIMIT {COMMON_SEARCH_WINDOW}) best \
+                 JOIN matched USING (viewer_id) WHERE NOT {hidden})"
+        )
+    } else {
+        format!(
+            "found AS MATERIALIZED (SELECT viewer_id, card_id, value FROM {board} board \
+             WHERE viewer_id = ANY($1))"
+        )
+    };
+    // The count comes with the page, so the board is searched once.
+    let page_sql = uma_page_sql(
+        &format!("{found}, "),
+        "SELECT viewer_id, card_id, value, (SELECT COUNT(*) FROM found) AS found_umas FROM found \
+         ORDER BY value DESC, viewer_id DESC, card_id DESC LIMIT $2 OFFSET $3",
+    );
+    let page = sqlx::query_as::<_, UmaRankingRow>(&page_sql);
+    let page = if is_common {
+        page.bind(&search.name_pattern)
+    } else {
+        page.bind(&trainers)
+    };
+    let rows = page.bind(limit).bind(offset).fetch_all(db).await?;
+    let total = rows.first().map_or(0, |row| row.found_umas);
+    Ok((total, rows))
+}
+
+/// Ranks of rows that follow each other on the board from `offset` on. Equal values share a
+/// rank; `first_rank` belongs to the first row.
+fn consecutive_ranks(rows: &[UmaRankingRow], first_rank: i64, offset: i64) -> Vec<i64> {
+    let mut rank = first_rank;
+    let mut value = rows.first().map(|row| row.value);
+    (offset + 1..)
+        .zip(rows)
+        .map(|(position, row)| {
+            if Some(row.value) != value {
+                (rank, value) = (position, Some(row.value));
+            }
+            rank
+        })
+        .collect()
+}
+
+/// Ranks of a page of an outfit board. Only the rows before the page with the value of its
+/// first row have to be counted.
 async fn page_ranks(
     db: &sqlx::PgPool,
     board: &str,
@@ -864,45 +1046,66 @@ async fn page_ranks(
     .bind(first.viewer_id)
     .fetch_one(db)
     .await?;
-
-    let mut rank = offset + 1 - tied_before.min(offset);
-    let mut value = first.value;
-    Ok((offset + 1..)
-        .zip(rows)
-        .map(|(position, row)| {
-            if row.value != value {
-                (rank, value) = (position, row.value);
-            }
-            rank
-        })
-        .collect())
+    Ok(consecutive_ranks(
+        rows,
+        offset + 1 - tied_before.min(offset),
+        offset,
+    ))
 }
 
-/// Ranks of rows from anywhere on the board, sorted from the highest value down. Counts the
-/// trainers between two neighbouring values, so the board is read at most once.
+/// Global ranks of rows from anywhere on the board, added up from the counts per value.
+async fn counted_ranks(
+    db: &sqlx::PgPool,
+    sort: UmaSort,
+    rows: &[UmaRankingRow],
+) -> Result<Vec<i64>, AppError> {
+    let source = "(SELECT value, umas FROM uma_rankings_counts WHERE sort = $3)";
+    ranks_between(
+        db,
+        "COALESCE(SUM(umas), 0)::bigint",
+        source,
+        rows,
+        |query| query.bind(sort.column()),
+    )
+    .await
+}
+
+/// Ranks of rows from anywhere on an outfit board.
 async fn searched_ranks(
     db: &sqlx::PgPool,
     board: &str,
     rows: &[UmaRankingRow],
 ) -> Result<Vec<i64>, AppError> {
+    ranks_between(db, "COUNT(*)", board, rows, |query| query).await
+}
+
+type RankQuery<'q> = sqlx::query::QueryScalar<'q, sqlx::Postgres, i64, sqlx::postgres::PgArguments>;
+
+/// Adds up what lies between neighbouring values of rows that are sorted from the highest
+/// value down, so `source` is read at most once.
+async fn ranks_between(
+    db: &sqlx::PgPool,
+    total: &str,
+    source: &str,
+    rows: &[UmaRankingRow],
+    bind: impl for<'q> FnOnce(RankQuery<'q>) -> RankQuery<'q>,
+) -> Result<Vec<i64>, AppError> {
     let mut values: Vec<i32> = rows.iter().map(|row| row.value).collect();
     values.dedup();
-    let counts: Vec<i64> = sqlx::query_scalar(&format!(
-        "SELECT between_values.count \
+    let above: Vec<i32> = std::iter::once(i32::MAX)
+        .chain(values.iter().copied())
+        .take(values.len())
+        .collect();
+    let sql = format!(
+        "SELECT between_values.umas \
          FROM UNNEST($1::int[], $2::int[]) WITH ORDINALITY AS step(value, above, position), \
-         LATERAL (SELECT COUNT(*) AS count FROM {board} board \
+         LATERAL (SELECT {total} AS umas FROM {source} board \
                   WHERE board.value > step.value AND board.value <= step.above) between_values \
          ORDER BY step.position"
-    ))
-    .bind(&values)
-    .bind(
-        std::iter::once(i32::MAX)
-            .chain(values.iter().copied())
-            .take(values.len())
-            .collect::<Vec<_>>(),
-    )
-    .fetch_all(db)
-    .await?;
+    );
+    let counts = bind(sqlx::query_scalar(&sql).bind(values.clone()).bind(above))
+        .fetch_all(db)
+        .await?;
 
     let mut rank = 1;
     let ranks: std::collections::HashMap<i32, i64> = values
@@ -1080,6 +1283,12 @@ mod tests {
         .await
         .unwrap();
         sqlx::raw_sql(include_str!(
+            "../../migrations/20261230010000_rank_every_uma.sql"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
             "../../migrations/20260312000000_profile_privacy.sql"
         ))
         .execute(&db)
@@ -1108,10 +1317,9 @@ mod tests {
                  (11, 100101, 18300, 900, 1700, 1, 1, 1, 1),
                  (12, 100101, 20000, 800, 1500, 1, 1, 1, 1),
                  (13, 100101, 20000, 700, 1500, 1, 1, 1, 1);
-             INSERT INTO uma_rankings_best
-                 (viewer_id, rank_score, rank_score_card_id, speed, speed_card_id) VALUES
-                 (11, 21450, 100201, 1700, 100101), (12, 20000, 100101, 1500, 100101),
-                 (13, 20000, 100101, 1500, 100101);",
+             INSERT INTO uma_rankings_counts
+                 SELECT 'rank_score', rank_score, COUNT(*) FROM uma_rankings GROUP BY 2
+                 UNION ALL SELECT 'speed', speed, COUNT(*) FROM uma_rankings GROUP BY 2;",
         )
         .execute(&db)
         .await
@@ -1120,8 +1328,8 @@ mod tests {
         let first = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 0, 2, None)
             .await
             .unwrap();
-        assert_eq!((first.total, first.total_pages), (3, 2));
-        assert_eq!(first.rankings[0].viewer_id, 11);
+        assert_eq!((first.total, first.total_pages), (4, 2));
+        assert_eq!(first.rankings[0].viewer_id, Some(11));
         assert_eq!(first.rankings[0].speed, Some(1601));
         assert_eq!(
             first.rankings[0].skills,
@@ -1133,11 +1341,19 @@ mod tests {
         let second = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 1, 2, None)
             .await
             .unwrap();
-        assert_eq!(second.rankings.len(), 1);
+        // The page starts inside a tie, and the first trainer returns with her second uma.
         assert_eq!(
-            (second.rankings[0].viewer_id, second.rankings[0].rank),
-            (12, 2)
+            second
+                .rankings
+                .iter()
+                .map(|row| (row.viewer_id, row.card_id, row.rank))
+                .collect::<Vec<_>>(),
+            [(Some(12), 100101, 2), (Some(11), 100101, 4)]
         );
+        let past_the_end = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 9, 2, None)
+            .await
+            .unwrap();
+        assert_eq!((past_the_end.total, past_the_end.rankings.len()), (4, 0));
 
         let outfit = load_uma_rankings(
             &db,
@@ -1167,8 +1383,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let found: Vec<i64> = by_circle.rankings.iter().map(|row| row.viewer_id).collect();
-        assert_eq!(found, [11, 13]);
+        let found: Vec<i64> = by_circle
+            .rankings
+            .iter()
+            .filter_map(|row| row.viewer_id)
+            .collect();
+        assert_eq!(found, [11, 13, 11]);
+        assert_eq!(by_circle.rankings[2].rank, 4);
         let by_name = load_uma_rankings(
             &db,
             None,
@@ -1191,17 +1412,16 @@ mod tests {
             .unwrap();
         assert_eq!((by_id.total, by_id.rankings[0].rank), (1, 2));
 
-        // Each trainer appears with their best uma of the sort.
         let fastest = load_uma_rankings(&db, None, UmaSort::Speed, &no_search(), 0, 100, None)
             .await
             .unwrap();
-        assert_eq!((fastest.total, fastest.rankings[0].card_id), (3, 100101));
+        assert_eq!((fastest.total, fastest.rankings[0].card_id), (4, 100101));
         assert_eq!(fastest.rankings[0].effective_sp, Some(900));
 
         let ranks = |page: &UmaRankingsResponse| -> Vec<(i64, i32)> {
             page.rankings
                 .iter()
-                .map(|row| (row.viewer_id, row.rank))
+                .map(|row| (row.viewer_id.unwrap(), row.rank))
                 .collect()
         };
         let outfit = load_uma_rankings(&db, Some(100101), UmaSort::Speed, &no_search(), 0, 2, None)
@@ -1242,7 +1462,34 @@ mod tests {
         let hidden = load_uma_rankings(&db, None, UmaSort::Rating, &no_search(), 0, 1, None)
             .await
             .unwrap();
-        assert_eq!(hidden.rankings[0].rank_score, 21450);
-        assert_eq!(hidden.rankings[0].speed, None);
+        // A hidden trainer's uma keeps her stats and rank but not her trainer.
+        let anonymous = &hidden.rankings[0];
+        assert_eq!((anonymous.rank_score, anonymous.speed), (21450, Some(1601)));
+        assert_eq!((anonymous.viewer_id, anonymous.circle_id), (None, None));
+        assert_eq!(anonymous.trainer_name, None);
+        assert_eq!(anonymous.circle_name, None);
+        let anonymous_id = anonymous.anonymous_id.as_deref().unwrap();
+        assert!(!anonymous_id.contains("11,"));
+        assert_eq!(
+            crate::shadow_data::open_anonymous_uma_id(anonymous_id),
+            Some((11, 100201))
+        );
+        let by_id = UmaRankingsSearch {
+            viewer_id: Some(11),
+            name_pattern: None,
+        };
+        for (search, others) in [
+            (by_id, 0),
+            (text_search("alba"), 0),
+            (text_search("green"), 1),
+        ] {
+            let found = load_uma_rankings(&db, None, UmaSort::Rating, &search, 0, 100, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                (found.total, found.rankings.len()),
+                (others, others as usize)
+            );
+        }
     }
 }

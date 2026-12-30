@@ -63,6 +63,49 @@ fn hmac_bytes(secret: &str, message: &str) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+const ANONYMOUS_ID_BYTES: usize = 12;
+
+fn anonymous_id_mask(tag: &str) -> [u8; 32] {
+    hmac_bytes(&shadow_secret(), &format!("anonymous-uma:mask:{tag}"))
+}
+
+fn anonymous_id_tag(plain: &[u8]) -> String {
+    let tag = hmac_bytes(
+        &shadow_secret(),
+        &format!("anonymous-uma:tag:{}", hex::encode(plain)),
+    );
+    hex::encode(&tag[..ANONYMOUS_ID_BYTES])
+}
+
+/// Names one uma of a trainer without telling whose she is. The trainer and outfit are
+/// encrypted, and the tag in front rejects ids that did not come from here. Two umas of the
+/// same trainer get unrelated ids.
+pub fn anonymous_uma_id(viewer_id: i64, card_id: i32) -> String {
+    let mut bytes = [viewer_id.to_be_bytes().as_slice(), &card_id.to_be_bytes()].concat();
+    let tag = anonymous_id_tag(&bytes);
+    for (byte, mask) in bytes.iter_mut().zip(anonymous_id_mask(&tag)) {
+        *byte ^= mask;
+    }
+    tag + &hex::encode(bytes)
+}
+
+/// The trainer and outfit behind an id from `anonymous_uma_id`.
+pub fn open_anonymous_uma_id(id: &str) -> Option<(i64, i32)> {
+    let (tag, encrypted) = id.split_at_checked(ANONYMOUS_ID_BYTES * 2)?;
+    let mut bytes = hex::decode(encrypted).ok()?;
+    for (byte, mask) in bytes.iter_mut().zip(anonymous_id_mask(tag)) {
+        *byte ^= mask;
+    }
+    if bytes.len() != ANONYMOUS_ID_BYTES || anonymous_id_tag(&bytes) != tag {
+        return None;
+    }
+    let (viewer_id, card_id) = bytes.split_at(8);
+    Some((
+        i64::from_be_bytes(viewer_id.try_into().ok()?),
+        i32::from_be_bytes(card_id.try_into().ok()?),
+    ))
+}
+
 fn rng_for(seed_key: &str, scope: &str) -> StdRng {
     let secret = shadow_secret();
     let seed = hmac_bytes(&secret, &format!("{seed_key}:{scope}"));
@@ -875,8 +918,8 @@ pub fn scramble_uma_rankings_response(
             &format!("rank_umas:p{}:c{board}:r{idx}", response.page),
         );
 
-        if exact_query_id != Some(row.viewer_id) {
-            row.viewer_id = synthetic_trainer_id(&mut rng, Some(row.viewer_id));
+        if let Some(viewer_id) = row.viewer_id.filter(|id| exact_query_id != Some(*id)) {
+            row.viewer_id = Some(synthetic_trainer_id(&mut rng, Some(viewer_id)));
         }
         if let Some(cid) = row.circle_id {
             row.circle_id = Some(synthetic_circle_id(&mut rng, Some(cid)));
@@ -1362,6 +1405,24 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_uma_ids_open_only_unchanged() {
+        let id = anonymous_uma_id(558_085_442_644, 101_401);
+        assert_eq!(open_anonymous_uma_id(&id), Some((558_085_442_644, 101_401)));
+        assert_ne!(id[..24], anonymous_uma_id(558_085_442_644, 101_402)[..24]);
+
+        let last = if id.ends_with('0') { "1" } else { "0" };
+        for damaged in [
+            "",
+            "zz",
+            &id[..24],
+            &id[..47],
+            &format!("{}{last}", &id[..47]),
+        ] {
+            assert_eq!(open_anonymous_uma_id(damaged), None);
+        }
+    }
+
+    #[test]
     fn circle_response_scrambling_is_deterministic_preserves_invariants_and_watermarks() {
         let real = sample_circle_response();
         let mut a = sample_circle_response();
@@ -1643,7 +1704,8 @@ mod tests {
         let mut umas = UmaRankingsResponse {
             rankings: (0..4)
                 .map(|i| UmaRanking {
-                    viewer_id: 500_000_000_000 + i,
+                    viewer_id: Some(500_000_000_000 + i),
+                    anonymous_id: None,
                     trainer_name: Some(format!("U {i}")),
                     circle_id: None,
                     circle_name: None,
@@ -1670,8 +1732,8 @@ mod tests {
         for w in umas.rankings.windows(2) {
             assert!(w[0].rank_score >= w[1].rank_score);
         }
-        assert_ne!(umas.rankings[0].viewer_id, 500_000_000_000);
-        assert_eq!(umas.rankings[2].viewer_id, 500_000_000_002);
+        assert_ne!(umas.rankings[0].viewer_id, Some(500_000_000_000));
+        assert_eq!(umas.rankings[2].viewer_id, Some(500_000_000_002));
     }
 
     #[test]

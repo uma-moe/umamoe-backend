@@ -698,6 +698,12 @@ components:
         viewer_id:
           type: integer
           format: int64
+          nullable: true
+          description: Null together with the trainer and circle when the trainer stays anonymous
+        anonymous_id:
+          type: string
+          nullable: true
+          description: Set for anonymous trainers, opens the uma without naming her trainer
         trainer_name:
           type: string
           nullable: true
@@ -2434,7 +2440,7 @@ paths:
     get:
       tags: [Rankings]
       summary: Highest rated umas
-      description: Global board with each active trainer's best uma, or every active trainer with one outfit. Sorted by anything but the rating, an outfit board holds its 10,000 highest rated umas. Updated within seconds of a trainer refresh.
+      description: Global board with every uma of every active trainer, one per outfit, or the board of one outfit. Sorted by anything but the rating, the global board ends after 100,000 umas and an outfit board holds its 10,000 highest rated umas. A text search that matches more than 5,000 trainers only looks through the best 100,000 umas. Searches do not find trainers who hide their profile or veterans; their umas are listed anonymously. Updated within seconds of a trainer refresh.
       operationId: getUmaRankings
       parameters:
         - name: card_id
@@ -2448,7 +2454,6 @@ paths:
             type: string
             enum: [rating, effective_sp, speed, stamina, power, guts, wit]
             default: rating
-          description: The global board shows each trainer's best uma of the chosen sort.
         - name: page
           in: query
           schema:
@@ -2496,6 +2501,31 @@ paths:
                 $ref: "#/components/schemas/RankedUma"
         "404":
           description: Not archived, or hidden by the trainer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v4/rankings/umas/anonymous/{anonymous_id}:
+    get:
+      tags: [Rankings]
+      summary: Get one ranked uma of a trainer who stays anonymous
+      operationId: getAnonymousRankedUma
+      parameters:
+        - name: anonymous_id
+          in: path
+          required: true
+          schema: { type: string }
+          description: anonymous_id of a ranking row
+      responses:
+        "200":
+          description: The archived uma
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RankedUma"
+        "404":
+          description: Unknown id
           content:
             application/json:
               schema:
