@@ -3218,6 +3218,10 @@ mod tests {
                     account_id TEXT, run_mode TEXT, run_count BIGINT,
                     best_rank_score BIGINT, total_sparks_3star BIGINT, last_run_at TIMESTAMPTZ
                 );
+                CREATE TABLE trainer_run_region_rollup (
+                    account_id TEXT, region TEXT, scenario_id INT, run_mode TEXT, run_count BIGINT,
+                    best_rank_score BIGINT, total_sparks_3star BIGINT, last_run_at TIMESTAMPTZ
+                );
                 CREATE TABLE trainer_loh_results (
                     account_id TEXT, heroes_id INT, region TEXT, stage INT, stage_step INT,
                     league_rank INT, league_score INT, ranking INT, perfect_league_score INT,
