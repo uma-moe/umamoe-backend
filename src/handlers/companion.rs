@@ -1,5 +1,6 @@
 mod access;
 mod benchmarks;
+mod career_backfill;
 mod career_storage;
 mod cm_win_rates;
 mod community_stats;
@@ -37,6 +38,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
+};
+pub(crate) use career_backfill::{
+    run_compaction as backfill_career_compaction, run_copy as backfill_careers,
 };
 use chrono::Utc;
 pub(crate) use cm_win_rates::process_cm_uploads;
