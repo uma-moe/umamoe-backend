@@ -261,12 +261,57 @@ pub struct IncludeLogQuery {
     pub include_log: Option<bool>,
 }
 
+#[derive(Debug, Clone)]
+pub enum TurnLogPayload {
+    Raw(Box<serde_json::value::RawValue>),
+    Value(serde_json::Value),
+}
+
+impl TurnLogPayload {
+    #[cfg(test)]
+    pub fn into_value(self) -> Result<serde_json::Value, serde_json::Error> {
+        match self {
+            Self::Raw(raw) => serde_json::from_str(raw.get()),
+            Self::Value(val) => Ok(val),
+        }
+    }
+
+    pub fn redact_with(
+        &mut self,
+        redact: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<(), serde_json::Error> {
+        let val = match self {
+            Self::Value(v) => {
+                redact(v);
+                return Ok(());
+            }
+            Self::Raw(raw) => serde_json::from_str::<serde_json::Value>(raw.get())?,
+        };
+        let mut owned = val;
+        redact(&mut owned);
+        *self = Self::Value(owned);
+        Ok(())
+    }
+}
+
+impl Serialize for TurnLogPayload {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Raw(raw) => raw.serialize(serializer),
+            Self::Value(val) => val.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct TrainingRunDetailResponse {
     #[serde(flatten)]
     pub run: TrainingRunRow,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_log: Option<Box<serde_json::value::RawValue>>,
+    pub turn_log: Option<TurnLogPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_cdn_url: Option<String>,
 }
@@ -426,7 +471,7 @@ pub struct PublicRunShareResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_owner: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_log: Option<Box<serde_json::value::RawValue>>,
+    pub turn_log: Option<TurnLogPayload>,
 }
 
 #[derive(Debug, Serialize)]

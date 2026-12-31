@@ -11,6 +11,13 @@ const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+pub const MAX_WORK_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct WorkRunJsonl {
+    pub turns: Vec<Value>,
+    pub last_run_doc: Option<Value>,
+}
 
 #[derive(Debug, Default)]
 struct BreakerState {
@@ -206,6 +213,74 @@ impl WorkDir {
         self.delete_file("replays", r2_key).await
     }
 
+    pub async fn read_run_jsonl_files(
+        &self,
+        prefix: &str,
+    ) -> Result<Option<WorkRunJsonl>, WorkDirError> {
+        let trimmed = prefix.trim_end_matches('/');
+        let Some(live_rel) = safe_relative_path(&format!("{trimmed}.jsonl")) else {
+            return Ok(None);
+        };
+        let Some(packing_rel) = safe_relative_path(&format!("{trimmed}.packing.jsonl")) else {
+            return Ok(None);
+        };
+        self.run_blocking(move |root| {
+            let runs_root = root.join("runs");
+            let mut found_any = false;
+            let mut out = WorkRunJsonl::default();
+            for rel in [packing_rel, live_rel] {
+                let path = runs_root.join(rel);
+                match std::fs::File::open(&path) {
+                    Ok(file) => {
+                        found_any = true;
+                        let mut buf = Vec::new();
+                        file.take(MAX_WORK_FILE_BYTES + 1)
+                            .read_to_end(&mut buf)
+                            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+                        if (buf.len() as u64) > MAX_WORK_FILE_BYTES {
+                            return Err(format!("run file {} exceeds size limit", path.display()));
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        parse_work_run_jsonl_into(&text, &mut out);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(format!("failed to open {}: {err}", path.display())),
+                }
+            }
+            if found_any {
+                Ok(Some(out))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+    }
+
+    pub async fn delete_run_files(&self, prefix: &str) -> usize {
+        let trimmed = prefix.trim_end_matches('/');
+        let Some(live_rel) = safe_relative_path(&format!("{trimmed}.jsonl")) else {
+            return 0;
+        };
+        let Some(packing_rel) = safe_relative_path(&format!("{trimmed}.packing.jsonl")) else {
+            return 0;
+        };
+        self.run_blocking(move |root| {
+            let runs_root = root.join("runs");
+            let mut deleted = 0usize;
+            for rel in [live_rel, packing_rel] {
+                let path = runs_root.join(rel);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => deleted += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(format!("failed to delete {}: {err}", path.display())),
+                }
+            }
+            Ok(deleted)
+        })
+        .await
+        .unwrap_or(0)
+    }
+
     pub async fn delete_account_dirs(&self, account_id: &str) -> usize {
         if !is_valid_account_id(account_id) {
             return 0;
@@ -230,6 +305,81 @@ impl WorkDir {
 
 pub fn is_valid_account_id(account_id: &str) -> bool {
     !account_id.is_empty() && account_id.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn run_folder_prefix(
+    account_id: &str,
+    r2_prefix: Option<&str>,
+    r2_log_key: Option<&str>,
+    r2_turns_prefix: Option<&str>,
+    r2_key: Option<&str>,
+) -> Option<String> {
+    if !is_valid_account_id(account_id) {
+        return None;
+    }
+    if let Some(prefix) = r2_prefix
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(prefix.to_owned());
+    }
+    if let Some(log_key) = r2_log_key {
+        if let Some(prefix) = log_key
+            .strip_suffix("/log.json.zst")
+            .or_else(|| log_key.strip_suffix("/log.json.gz"))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(prefix.to_owned());
+        }
+    }
+    if let Some(turns_prefix) = r2_turns_prefix {
+        if let Some(prefix) = turns_prefix
+            .trim_end_matches('/')
+            .strip_suffix("/turns")
+            .filter(|s| !s.is_empty())
+        {
+            return Some(prefix.to_owned());
+        }
+    }
+    if let Some(raw_key) = r2_key {
+        if let Some(prefix) = raw_key
+            .strip_suffix("/run.json.gz")
+            .or_else(|| raw_key.strip_suffix("/meta.json.gz"))
+            .or_else(|| raw_key.strip_suffix("/log.json.zst"))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(prefix.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_work_run_jsonl_into(raw: &str, out: &mut WorkRunJsonl) {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        if let Some(turn_doc) = obj.remove("turn_doc") {
+            out.turns.push(turn_doc);
+        }
+        if let Some(run_doc) = obj.remove("run_doc") {
+            out.last_run_doc = Some(run_doc);
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn parse_work_run_jsonl(raw: &str) -> WorkRunJsonl {
+    let mut out = WorkRunJsonl::default();
+    parse_work_run_jsonl_into(raw, &mut out);
+    out
 }
 
 pub fn safe_relative_path(key: &str) -> Option<PathBuf> {
@@ -521,6 +671,70 @@ mod tests {
         assert_eq!(from_r2.payload, json!({"from": "r2_only"}));
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_jsonl_reader_handles_packing_truncated_lines_and_delete() {
+        let base = std::env::temp_dir().join(format!("work_dir_runs_{}", uuid::Uuid::new_v4()));
+        let prefix = "u/123456789012/runs/manual/2026-12/00000000-0000-0000-0000-000000000001";
+        std::fs::create_dir_all(base.join("runs/u/123456789012/runs/manual/2026-12")).unwrap();
+        std::fs::write(base.join(SENTINEL_NAME), b"").unwrap();
+
+        let packing_path = base.join("runs").join(format!("{prefix}.packing.jsonl"));
+        let live_path = base.join("runs").join(format!("{prefix}.jsonl"));
+        std::fs::write(
+            &packing_path,
+            concat!(
+                r#"{"turn_doc":{"turn":1,"captured_at":"2026-12-30T10:00:00Z","hp":10}}"#,
+                "\n",
+                r#"{"run_doc":{"status":"in_progress","turns":1}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &live_path,
+            concat!(
+                "\n",
+                r#"{"turn_doc":{"turn":2,"captured_at":"2026-12-30T10:01:00Z","hp":20}}"#,
+                "\n",
+                r#"{"run_doc":{"status":"completed","final_stats":{"speed":1200}}}"#,
+                "\n",
+                r#"{"turn_doc":{"turn":3,"captured_at":"2026-12-"#,
+            ),
+        )
+        .unwrap();
+
+        let wd = WorkDir::new(base.clone());
+        let parsed = wd.read_run_jsonl_files(prefix).await.unwrap().unwrap();
+        assert_eq!(parsed.turns.len(), 2);
+        assert_eq!(parsed.turns[0]["turn"], 1);
+        assert_eq!(parsed.turns[1]["turn"], 2);
+        assert_eq!(
+            parsed.last_run_doc,
+            Some(json!({"status": "completed", "final_stats": {"speed": 1200}}))
+        );
+
+        assert_eq!(wd.delete_run_files(prefix).await, 2);
+        assert!(!packing_path.exists());
+        assert!(!live_path.exists());
+        assert!(wd.read_run_jsonl_files(prefix).await.unwrap().is_none());
+        assert_eq!(
+            run_folder_prefix(
+                "123456789012",
+                None,
+                Some(&format!("{prefix}/log.json.zst")),
+                None,
+                None,
+            ),
+            Some(prefix.into())
+        );
+        assert_eq!(
+            run_folder_prefix("invalid-acct", Some(prefix), None, None, None),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
