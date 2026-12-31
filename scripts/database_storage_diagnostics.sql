@@ -100,13 +100,7 @@ SELECT 'borrow_interaction_trends',
        count(*),
        min(trend_date)::text,
        max(trend_date)::text
-FROM borrow_interaction_trends
-UNION ALL
-SELECT 'borrow_interaction_buckets_legacy',
-       count(*),
-       min(bucket_start)::text,
-       max(bucket_start)::text
-FROM borrow_interaction_buckets;
+FROM borrow_interaction_trends;
 
 \echo 'Fan history growth and analysis watermark (watermark alone does not make snapshots disposable)'
 SELECT date_trunc('month', snapshot_time)::date AS month,
@@ -210,8 +204,6 @@ WHERE indexes.schemaname = 'public'
       'circle_member_fan_snapshots',
       'worker_instances',
       'worker_account_leases',
-      'borrow_interaction_totals',
-      'borrow_interaction_buckets',
       'borrow_interaction_totals_v2',
       'borrow_interaction_buckets_v2',
       'borrow_interaction_trends'
