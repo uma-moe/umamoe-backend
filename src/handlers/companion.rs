@@ -2089,7 +2089,6 @@ async fn delete_companion_data(
         "DELETE FROM trainer_play_rewards WHERE account_id = $1",
         "DELETE FROM training_runs WHERE account_id = $1",
         "DELETE FROM race_replays WHERE account_id = $1",
-        "DELETE FROM trainer_run_analytics_rollup WHERE account_id = $1",
         "DELETE FROM trainer_loh_results WHERE account_id = $1",
         "DELETE FROM trainer_loh_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_event_records WHERE account_id = $1",
@@ -3003,6 +3002,8 @@ mod tests {
             include_str!(
                 "../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
             ),
+            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
+            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
             r#"
             CREATE TABLE IF NOT EXISTS trainer (
                 account_id TEXT PRIMARY KEY,
@@ -3224,7 +3225,7 @@ mod tests {
         );
 
         let profile = send(
-            app,
+            app.clone(),
             "GET",
             &format!("/api/v4/user/profile/{account}"),
             session_of(viewer_user_id),
@@ -3239,6 +3240,16 @@ mod tests {
             21000
         );
         assert_eq!(profile.body["companion_summary"]["total_sparks_3star"], 8);
+
+        let deleted = send(
+            app,
+            "DELETE",
+            &format!("/api/v4/companion/data/{account}"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::OK);
 
         schema.drop().await?;
         Ok(())
