@@ -1,5 +1,5 @@
 use super::{
-    map_r2_err, replay_setup, require_owner, validate_visibility, AppError, AppState,
+    map_r2_err, replay_setup, require_owner, validate_visibility, work_dir, AppError, AppState,
     AuthenticatedUser, RaceReplayRow, RecordsViewer,
 };
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
         IncludePayloadQuery, PublicReplayShareResponse, ReplayShareResponse,
         UpdateReplayShareRequest,
     },
-    r2::{self, R2Client},
+    r2::R2Client,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -126,12 +126,21 @@ pub(super) async fn get(
 
     let payload = if query.include_payload.unwrap_or(false) {
         if let Some(source) = replay.r2_key.as_deref() {
-            let client = storage(&state)?;
-            let recording = match read_object(client, &client.config.replays_bucket, source).await {
-                Ok(data) if has_recording(&data) => data,
-                Ok(_) => return Err(AppError::NotFound("Shared recording unavailable".into())),
-                Err(AppError::NotFound(_)) if !replay.auto_shared => {
+            let recording = match work_dir::read_recording_from_work_dir_or_r2(
+                state.work_dir.as_deref(),
+                state.r2.as_deref(),
+                source,
+                32 * 1024 * 1024,
+            )
+            .await
+            {
+                Ok(Some(loaded)) if has_recording(&loaded.payload) => loaded.payload,
+                Ok(Some(_)) => {
+                    return Err(AppError::NotFound("Shared recording unavailable".into()));
+                }
+                Ok(None) if !replay.auto_shared => {
                     if let Some(legacy_id) = replay.share_id.as_deref() {
+                        let client = storage(&state)?;
                         let legacy_key = format!("replays/{legacy_id}.json.gz");
                         let mut snapshot =
                             read_object(client, &client.config.shares_bucket, &legacy_key).await?;
@@ -146,7 +155,20 @@ pub(super) async fn get(
                         return Err(AppError::NotFound("Shared recording unavailable".into()));
                     }
                 }
-                Err(err) => return Err(err),
+                Ok(None) => return Err(AppError::NotFound("Shared recording unavailable".into())),
+                Err(work_dir::ReadRecordingError::Corrupt { .. }) => {
+                    return Err(AppError::BadRequest("Unreadable replay data".into()));
+                }
+                Err(work_dir::ReadRecordingError::R2NotConfigured) => {
+                    return Err(AppError::ServiceUnavailable(
+                        "R2 storage is not configured".into(),
+                    ));
+                }
+                Err(work_dir::ReadRecordingError::Storage(msg)) => {
+                    return Err(AppError::ServiceUnavailable(format!(
+                        "Storage error: {msg}"
+                    )));
+                }
             };
             Some(recording)
         } else if let Some(setup) = entry.setup_json.as_ref() {
@@ -282,8 +304,8 @@ async fn read_object(client: &R2Client, bucket: &str, key: &str) -> Result<Value
         .await
         .map_err(map_r2_err)?
         .ok_or_else(|| AppError::NotFound("Recording unavailable".into()))?;
-    let raw = r2::gunzip_bytes(&bytes).map_err(map_r2_err)?;
-    serde_json::from_slice(&raw).map_err(|_| AppError::BadRequest("Unreadable replay data".into()))
+    work_dir::decode_recording_value(&bytes, 32 * 1024 * 1024)
+        .ok_or_else(|| AppError::BadRequest("Unreadable replay data".into()))
 }
 
 fn has_entries(value: &Value, key: &str) -> bool {

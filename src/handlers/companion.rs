@@ -25,6 +25,7 @@ mod trainer_proofs;
 mod training_history;
 mod training_logs;
 mod verified_runs;
+pub(crate) mod work_dir;
 
 pub(crate) use access::has_records_access;
 pub(super) use access::RecordsViewer;
@@ -1694,23 +1695,34 @@ async fn get_replay_detail(
     verified_runs::describe_race(&mut replay);
 
     let payload = if query.include_payload.unwrap_or(false) {
-        let mut from_r2 = None;
+        let mut from_storage = None;
         if let Some(r2_key) = replay.r2_key.as_deref() {
-            let r2 = state.r2.as_deref().ok_or_else(|| {
-                AppError::ServiceUnavailable("R2 storage is not configured".into())
-            })?;
-            if let Some(gz) = r2
-                .get_object(&r2.config.replays_bucket, r2_key)
-                .await
-                .map_err(map_r2_err)?
+            match work_dir::read_recording_from_work_dir_or_r2(
+                state.work_dir.as_deref(),
+                state.r2.as_deref(),
+                r2_key,
+                32 * 1024 * 1024,
+            )
+            .await
             {
-                let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-                let val: serde_json::Value = serde_json::from_slice(&raw)
-                    .map_err(|e| AppError::DatabaseError(format!("Corrupt replay JSON: {e}")))?;
-                from_r2 = Some(val);
+                Ok(Some(loaded)) => from_storage = Some(loaded.payload),
+                Ok(None) => {}
+                Err(work_dir::ReadRecordingError::Corrupt { .. }) => {
+                    return Err(AppError::DatabaseError("Corrupt replay JSON".into()));
+                }
+                Err(work_dir::ReadRecordingError::R2NotConfigured) => {
+                    return Err(AppError::ServiceUnavailable(
+                        "R2 storage is not configured".into(),
+                    ));
+                }
+                Err(work_dir::ReadRecordingError::Storage(msg)) => {
+                    return Err(AppError::ServiceUnavailable(format!(
+                        "Storage error: {msg}"
+                    )));
+                }
             }
         }
-        if let Some(val) = from_r2 {
+        if let Some(val) = from_storage {
             Some(val)
         } else if let Some(setup) = setup_json.as_ref() {
             let simulator = state.simulator.as_deref().ok_or_else(|| {
@@ -1758,6 +1770,12 @@ async fn delete_replay(
         .bind(replay_id)
         .execute(&state.db)
         .await?;
+
+    if let Some(wd) = state.work_dir.as_deref() {
+        if let Some(r2_key) = replay.r2_key.as_deref() {
+            let _ = wd.delete_replay_file(r2_key).await;
+        }
+    }
 
     if let Some(r2) = state.r2.as_deref() {
         if let Some(r2_key) = replay.r2_key.as_deref() {
@@ -2222,6 +2240,10 @@ async fn delete_companion_data(
     }
 
     tx.commit().await?;
+
+    if let Some(wd) = state.work_dir.as_deref() {
+        let _ = wd.delete_account_dirs(&account_id).await;
+    }
 
     let mut deleted_r2_objects = 0usize;
     let r2_cleanup_performed = if let Some(r2) = state.r2.as_deref() {

@@ -42,6 +42,7 @@ pub(in crate::handlers::companion) enum VerifyOutcome {
     },
     Unverifiable {
         reason: String,
+        sim_archived: bool,
     },
     RetryLater,
 }
@@ -228,6 +229,7 @@ pub(in crate::handlers::companion) fn extract_setup_and_meta(
         .and_then(positive_i32)
         .filter(|&n| (1..=40).contains(&n))
         .and_then(|n| i16::try_from(n).ok());
+    let race_type = find_in(&sources, &["race_type", "raceType"]).and_then(positive_i32);
 
     let decoded_ranks = if !is_team_trial {
         let runner_count = find_in(
@@ -284,6 +286,11 @@ pub(in crate::handlers::companion) fn extract_setup_and_meta(
             if let Some(seed) = random_seed {
                 if !target.contains_key("random_seed") && !target.contains_key("randomSeed") {
                     target.insert("random_seed".into(), json!(seed));
+                }
+            }
+            if let Some(rt) = race_type {
+                if !target.contains_key("race_type") && !target.contains_key("raceType") {
+                    target.insert("race_type".into(), json!(rt));
                 }
             }
             if let Some(gates) = extra_own_gates.filter(|g| !g.is_empty()) {
@@ -349,11 +356,12 @@ fn ensure_sentinel_viewer_ids(capture: &mut Value) {
     }
 }
 
-fn prepare_single_sim_request(
+pub(in crate::handlers::companion) fn prepare_single_sim_request(
     payload: &Value,
     course_id_hint: Option<u32>,
     race_instance_id_hint: Option<u32>,
     keep_scenario: bool,
+    is_career: bool,
     source_tag: &str,
 ) -> Option<Value> {
     let empty = Value::Null;
@@ -381,6 +389,7 @@ fn prepare_single_sim_request(
         "capture": inner,
         "courseId": course_id,
         "seed": seed,
+        "isCareer": is_career,
         "source": source_tag,
     });
     if let Some(instance_id) = race_instance_id {
@@ -487,7 +496,7 @@ async fn call_sim_race(simulator: &Simulator, request: &Value) -> SimCallResult 
     }
 }
 
-fn check_validation_response(response: &Value) -> VerifyOutcome {
+pub(in crate::handlers::companion) fn check_validation_response(response: &Value) -> VerifyOutcome {
     let engine_build = response
         .get("engineBuild")
         .and_then(Value::as_str)
@@ -495,10 +504,11 @@ fn check_validation_response(response: &Value) -> VerifyOutcome {
     let Some(validation) = response.get("validation").filter(|v| v.is_object()) else {
         return VerifyOutcome::Unverifiable {
             reason: "missing_validation".into(),
+            sim_archived: false,
         };
     };
     match validation.get("status").and_then(Value::as_str) {
-        Some("match") => {
+        Some("matched") => {
             let has_data = response
                 .pointer("/replay/data")
                 .and_then(non_empty_str)
@@ -508,6 +518,7 @@ fn check_validation_response(response: &Value) -> VerifyOutcome {
             } else {
                 VerifyOutcome::Unverifiable {
                     reason: "empty_sim_replay".into(),
+                    sim_archived: false,
                 }
             }
         }
@@ -515,11 +526,17 @@ fn check_validation_response(response: &Value) -> VerifyOutcome {
             engine_build,
             validation: validation.clone(),
         },
+        Some(status @ ("unsupported" | "input_conflict")) => VerifyOutcome::Unverifiable {
+            reason: format!("validation_status:{status}"),
+            sim_archived: true,
+        },
         Some(other) => VerifyOutcome::Unverifiable {
             reason: format!("validation_status:{other}"),
+            sim_archived: false,
         },
         None => VerifyOutcome::Unverifiable {
             reason: "missing_validation_status".into(),
+            sim_archived: false,
         },
     }
 }
@@ -542,6 +559,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
     if !has_any_scenario(payload) {
         return VerifyOutcome::Unverifiable {
             reason: "no_scenario".into(),
+            sim_archived: false,
         };
     }
 
@@ -560,6 +578,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
         if count == 0 {
             return VerifyOutcome::Unverifiable {
                 reason: "empty_trial_rounds".into(),
+                sim_archived: false,
             };
         }
         let mut last_engine_build = None;
@@ -571,6 +590,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
             else {
                 return VerifyOutcome::Unverifiable {
                     reason: format!("trial_round_{}_missing_scenario", i + 1),
+                    sim_archived: false,
                 };
             };
             let mut round_payload = starts[i].clone();
@@ -583,10 +603,12 @@ pub(in crate::handlers::companion) async fn verify_recording(
                 round_course,
                 None,
                 true,
+                false,
                 "uma.moe/replay-verify",
             ) else {
                 return VerifyOutcome::Unverifiable {
                     reason: format!("trial_round_{}_missing_course_or_seed", i + 1),
+                    sim_archived: false,
                 };
             };
             match call_sim_race(simulator, &req).await {
@@ -614,6 +636,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
                 SimCallResult::Rejected(code) => {
                     return VerifyOutcome::Unverifiable {
                         reason: format!("trial_round_{}_sim_rejected_{code}", i + 1),
+                        sim_archived: false,
                     };
                 }
                 SimCallResult::Transient => return VerifyOutcome::RetryLater,
@@ -626,6 +649,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
         }
         return VerifyOutcome::Unverifiable {
             reason: "incomplete_trial_verification".into(),
+            sim_archived: false,
         };
     }
 
@@ -634,11 +658,17 @@ pub(in crate::handlers::companion) async fn verify_recording(
     } else {
         resolve_round_course_id(payload).await
     };
-    let Some(req) =
-        prepare_single_sim_request(payload, course_hint, None, true, "uma.moe/replay-verify")
-    else {
+    let Some(req) = prepare_single_sim_request(
+        payload,
+        course_hint,
+        None,
+        true,
+        false,
+        "uma.moe/replay-verify",
+    ) else {
         return VerifyOutcome::Unverifiable {
             reason: "missing_course_or_seed".into(),
+            sim_archived: false,
         };
     };
 
@@ -646,6 +676,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
         SimCallResult::Ok(resp) => check_validation_response(&resp),
         SimCallResult::Rejected(code) => VerifyOutcome::Unverifiable {
             reason: format!("sim_rejected_{code}"),
+            sim_archived: false,
         },
         SimCallResult::Transient => VerifyOutcome::RetryLater,
     }
@@ -715,6 +746,7 @@ pub(in crate::handlers::companion) async fn reconstruct_payload(
                 round_course,
                 None,
                 false,
+                false,
                 "uma.moe/replay-playback",
             )
             .ok_or_else(|| AppError::BadRequest("Incomplete Team Trials round setup".into()))?;
@@ -762,6 +794,7 @@ pub(in crate::handlers::companion) async fn reconstruct_payload(
         &reconstructed,
         course_hint,
         race_instance_id_hint,
+        false,
         false,
         "uma.moe/replay-playback",
     )
@@ -836,7 +869,8 @@ mod tests {
                 {"frame_order": 2, "card_id": 100201, "mob_id": 8001}
             ]
         });
-        let req = prepare_single_sim_request(&payload, None, None, false, "test").unwrap();
+        let req = prepare_single_sim_request(&payload, None, None, false, false, "test").unwrap();
+        assert_eq!(req["capture"]["isCareer"], false);
         let horses = req["capture"]["capture"]["race_horse_data_array"]
             .as_array()
             .unwrap();
@@ -898,7 +932,7 @@ mod tests {
                         "seed": seed,
                         "replay": { "data": "SIMULATED_EXACT_MATCH" },
                         "validation": {
-                            "status": "match",
+                            "status": "matched",
                             "framesMatch": true,
                             "resultsMatch": true
                         }
@@ -955,5 +989,99 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn check_validation_response_matches_matched_and_archives_unsupported_and_input_conflict() {
+        let matched = json!({
+            "engineBuild": "b1",
+            "replay": { "data": "ok" },
+            "validation": { "status": "matched" }
+        });
+        assert!(matches!(
+            check_validation_response(&matched),
+            VerifyOutcome::Verified { engine_build: Some(ref b) } if b == "b1"
+        ));
+
+        let legacy_match = json!({
+            "engineBuild": "b1",
+            "replay": { "data": "ok" },
+            "validation": { "status": "match" }
+        });
+        assert!(matches!(
+            check_validation_response(&legacy_match),
+            VerifyOutcome::Unverifiable { ref reason, sim_archived: false } if reason == "validation_status:match"
+        ));
+
+        let unsupported = json!({
+            "validation": { "status": "unsupported" }
+        });
+        assert!(matches!(
+            check_validation_response(&unsupported),
+            VerifyOutcome::Unverifiable { ref reason, sim_archived: true } if reason == "validation_status:unsupported"
+        ));
+
+        let input_conflict = json!({
+            "validation": { "status": "input_conflict" }
+        });
+        assert!(matches!(
+            check_validation_response(&input_conflict),
+            VerifyOutcome::Unverifiable { ref reason, sim_archived: true } if reason == "validation_status:input_conflict"
+        ));
+
+        let empty_replay = json!({
+            "validation": { "status": "matched" }
+        });
+        assert!(matches!(
+            check_validation_response(&empty_replay),
+            VerifyOutcome::Unverifiable { ref reason, sim_archived: false } if reason == "empty_sim_replay"
+        ));
+    }
+
+    #[test]
+    fn prepare_single_sim_request_sets_is_career_and_extract_preserves_race_type() {
+        let career_payload = json!({
+            "course_id": 10809,
+            "random_seed": 77,
+            "race_type": 6,
+            "race_scenario": "H4sIAAAAAAAA/career",
+            "race_horse_data_array": [{"frame_order": 1, "card_id": 100101}]
+        });
+        let extracted = extract_setup_and_meta(&career_payload, &Value::Null, None, None);
+        assert_eq!(extracted.setup_json["race_type"], 6);
+        assert!(!has_any_scenario(&extracted.setup_json));
+
+        let summary_only_type = extract_setup_and_meta(
+            &json!({
+                "course_id": 10809,
+                "random_seed": 77,
+                "race_horse_data_array": [{"frame_order": 1, "card_id": 100101}]
+            }),
+            &json!({"race_type": 7}),
+            None,
+            None,
+        );
+        assert_eq!(summary_only_type.setup_json["race_type"], 7);
+
+        let career_req =
+            prepare_single_sim_request(&extracted.setup_json, None, None, false, true, "career")
+                .unwrap();
+        assert_eq!(career_req["capture"]["isCareer"], true);
+        assert_eq!(career_req["capture"]["capture"]["race_type"], 6);
+
+        let stripped_without_type = json!({
+            "course_id": 10809,
+            "random_seed": 77,
+            "race_horse_data_array": [{"frame_order": 1, "card_id": 100101}]
+        });
+        let stripped_career_req =
+            prepare_single_sim_request(&stripped_without_type, None, None, false, true, "career")
+                .unwrap();
+        assert_eq!(stripped_career_req["capture"]["isCareer"], true);
+
+        let non_career_req =
+            prepare_single_sim_request(&stripped_without_type, None, None, false, false, "cm")
+                .unwrap();
+        assert_eq!(non_career_req["capture"]["isCareer"], false);
     }
 }

@@ -1967,12 +1967,12 @@ mod tests {
             user_writes_disabled: false,
             simulator: None,
             r2: None,
+            work_dir: None,
         }
     }
 
     async fn status_with_api_key_only(method: &str, uri: &str) -> axum::http::StatusCode {
         use tower::ServiceExt;
-
         let request = axum::http::Request::builder()
             .method(method)
             .uri(uri)

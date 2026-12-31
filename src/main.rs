@@ -50,6 +50,7 @@ pub struct AppState {
     pub user_writes_disabled: bool,
     pub simulator: Option<std::sync::Arc<handlers::simulator::Simulator>>,
     pub r2: Option<std::sync::Arc<r2::R2Client>>,
+    pub work_dir: Option<std::sync::Arc<handlers::companion::work_dir::WorkDir>>,
 }
 
 pub(crate) const HEAVY_DATABASE_MAINTENANCE_LOCK: &str = "database_heavy_maintenance";
@@ -427,6 +428,8 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    let work_dir = handlers::companion::work_dir::WorkDir::from_env().map(std::sync::Arc::new);
+
     let state = AppState {
         db: pool.clone(),
         search_client,
@@ -437,6 +440,7 @@ async fn main() -> anyhow::Result<()> {
         user_writes_disabled,
         simulator,
         r2,
+        work_dir,
     };
 
     companion::load_run_policy()?;

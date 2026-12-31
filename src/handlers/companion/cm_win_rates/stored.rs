@@ -1105,14 +1105,24 @@ impl Lobby {
             }
             setup.clone()
         } else if let Some(key) = &self.r2_key {
-            let bucket = state.r2.as_ref().ok_or_else(super::unavailable)?;
-            let compressed = bucket
-                .get_object(&bucket.config.replays_bucket, key)
-                .await
-                .map_err(|_| super::unavailable())?
-                .ok_or_else(|| AppError::NotFound("Race replay not found.".into()))?;
-            let bytes = super::scenario::expand(&compressed).ok_or_else(incompatible)?;
-            let payload: Value = serde_json::from_slice(&bytes).map_err(|_| incompatible())?;
+            let loaded = crate::handlers::companion::work_dir::read_recording_from_work_dir_or_r2(
+                state.work_dir.as_deref(),
+                state.r2.as_deref(),
+                key,
+                32 * 1024 * 1024,
+            )
+            .await
+            .map_err(|err| match err {
+                crate::handlers::companion::work_dir::ReadRecordingError::Corrupt { .. } => {
+                    incompatible()
+                }
+                crate::handlers::companion::work_dir::ReadRecordingError::R2NotConfigured
+                | crate::handlers::companion::work_dir::ReadRecordingError::Storage(_) => {
+                    super::unavailable()
+                }
+            })?
+            .ok_or_else(|| AppError::NotFound("Race replay not found.".into()))?;
+            let payload = loaded.payload;
             for source in [
                 &payload,
                 &payload["race"],
