@@ -162,13 +162,7 @@ SELECT count(*) AS sampled_rows,
        round(avg(pg_column_size(stadium.*))) AS avg_full_row_bytes,
        round(avg(pg_column_size(skills))) AS avg_skills_bytes,
        round(avg(pg_column_size(factors))) AS avg_factors_bytes,
-       round(avg(pg_column_size(support_cards))) AS avg_support_cards_bytes,
-       round(avg(pg_column_size(parent_factors_10))) AS avg_parent_10_bytes,
-       round(avg(pg_column_size(parent_factors_20))) AS avg_parent_20_bytes,
-       round(avg(pg_column_size(parent_factors_11))) AS avg_parent_11_bytes,
-       round(avg(pg_column_size(parent_factors_12))) AS avg_parent_12_bytes,
-       round(avg(pg_column_size(parent_factors_21))) AS avg_parent_21_bytes,
-       round(avg(pg_column_size(parent_factors_22))) AS avg_parent_22_bytes
+       round(avg(pg_column_size(support_cards))) AS avg_support_cards_bytes
 FROM team_stadium AS stadium TABLESAMPLE SYSTEM (0.1);
 
 SELECT count(*) AS sampled_rows,
