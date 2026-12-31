@@ -66,3 +66,4 @@ tokio-stream = "0.1"
 
 # Compression (R2 gzip payloads & share snapshots)
 flate2 = "1"
+zstd = "0.14"
