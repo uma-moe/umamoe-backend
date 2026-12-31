@@ -2773,7 +2773,8 @@ mod tests {
             .await?;
 
             let ret_cfg = crate::database_maintenance::RetentionConfig {
-                completed_task_hours: 36,
+                completed_task_minutes: 20,
+                tasks_completed_hourly_days: 30,
                 failed_task_days: 14,
                 task_attempt_hours: 48,
                 client_usage_days: 90,
