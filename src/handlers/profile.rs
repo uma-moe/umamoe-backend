@@ -333,7 +333,7 @@ pub async fn get_profile(
                 MAX(best_rank_score) FILTER (WHERE run_mode = 'manual') AS best_manual_rank_score,
                 COALESCE(SUM(total_sparks_3star), 0)::bigint AS total_sparks_3star,
                 MAX(last_run_at) AS last_run_at
-            FROM trainer_run_analytics_rollup
+            FROM trainer_run_region_rollup
             WHERE account_id = $1
             HAVING COUNT(*) > 0
             "#,

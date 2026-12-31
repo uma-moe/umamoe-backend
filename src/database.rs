@@ -28,10 +28,14 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
         .statement_cache_capacity(500)
         // Never let an abandoned transaction retain table locks indefinitely.
         // PostgreSQL terminates only the affected session; SQLx replaces it.
-        .options([(
-            "idle_in_transaction_session_timeout",
-            idle_in_transaction_timeout,
-        )]);
+        .options([
+            (
+                "idle_in_transaction_session_timeout",
+                idle_in_transaction_timeout.as_str(),
+            ),
+            // Compiling a query takes far longer than running one that follows an index.
+            ("jit", "off"),
+        ]);
 
     let max_connections = env_u32("DATABASE_MAX_CONNECTIONS", 16).max(1);
     let min_connections = env_u32("DATABASE_MIN_CONNECTIONS", 2).min(max_connections);

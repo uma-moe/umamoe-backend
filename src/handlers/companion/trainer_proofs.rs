@@ -48,11 +48,12 @@ const MOST_PROOFS_PER_DAY: i64 = 20;
 const MOST_TRUSTED: i64 = 5;
 /// Everything a linked trainer opens to its owner. Unlinking keeps these rows, so a login alone must
 /// not open them. A new table with data of a trainer belongs in here.
-const OWNER_TABLES: [&str; 19] = [
+const OWNER_TABLES: [&str; 20] = [
     "career_plans",
     "careers",
     "race_replays",
     "race_schedules",
+    "races",
     "trainer_achievements",
     "trainer_cm_chara_stats",
     "trainer_cm_results",
@@ -154,17 +155,15 @@ async fn history(
                       AND verification_method <> 'login') AS locked_by_other,
             EXISTS (SELECT 1 FROM trainer_logins
                     WHERE account_id = $2 AND user_id = $1 AND refused) AS refused,
-            COUNT(*) FILTER (WHERE user_id = $1
-                AND ABS(fans_after - fans_before - career_fans) > $3) AS misses,
+            COUNT(*) FILTER (WHERE user_id = $1 AND NOT proven) AS misses,
             COUNT(*) FILTER (WHERE user_id = $1) AS proofs_of_user,
             COUNT(*) AS proofs_of_account
         FROM trainer_link_proofs
-        WHERE account_id = $2 AND created_at > NOW() - make_interval(days => $4)
+        WHERE account_id = $2 AND created_at > NOW() - make_interval(days => $3)
         "#,
     )
     .bind(user_id)
     .bind(account_id)
-    .bind(FAN_TOLERANCE)
     .bind(COUNTED_DAYS)
     .fetch_one(db)
     .await
@@ -323,8 +322,8 @@ async fn name_fans(
     .await?;
     // Only the latest number counts, or a sender could name many and keep the one that fits.
     sqlx::query(
-        "UPDATE trainer_link_proofs SET replaced_at = NOW() \
-         WHERE user_id = $1 AND account_id = $2 AND fans_after IS NULL AND replaced_at IS NULL",
+        "UPDATE trainer_link_proofs SET replaced_at = NOW(), expected_fans = NULL \
+         WHERE user_id = $1 AND account_id = $2 AND proven IS NULL AND replaced_at IS NULL",
     )
     .bind(user_id)
     .bind(account_id)
@@ -390,8 +389,9 @@ async fn read_before(db: &PgPool, account_id: &str, proof_id: Uuid) -> Result<()
         return Ok(());
     };
     sqlx::query(
-        "UPDATE trainer_link_proofs SET fans_before = $2, before_at = NOW() \
-         WHERE proof_id = $1 AND fans_before IS NULL AND replaced_at IS NULL",
+        "UPDATE trainer_link_proofs SET expected_fans = $2 + career_fans \
+         WHERE proof_id = $1 AND expected_fans IS NULL AND proven IS NULL \
+           AND replaced_at IS NULL",
     )
     .bind(proof_id)
     .bind(fans)
@@ -412,11 +412,9 @@ async fn settle(
     let mut transaction = db.begin().await?;
     lock_account(&mut transaction, account_id).await?;
     let is_proven: Option<bool> = sqlx::query_scalar(
-        "SELECT ABS(fans_after - fans_before - career_fans) <= $2 \
-         FROM trainer_link_proofs WHERE proof_id = $1",
+        "UPDATE trainer_link_proofs SET expected_fans = NULL WHERE proof_id = $1 RETURNING proven",
     )
     .bind(proof_id)
-    .bind(FAN_TOLERANCE)
     .fetch_optional(&mut *transaction)
     .await?
     .flatten();
@@ -440,7 +438,7 @@ async fn read_after(db: &PgPool, account_id: &str, proof_id: Uuid) -> Result<(),
     for (number, wait) in AFTER_LOOKUPS.into_iter().enumerate() {
         tokio::time::sleep(wait).await;
         let is_open: Option<bool> = sqlx::query_scalar(
-            "SELECT fans_after IS NULL AND replaced_at IS NULL \
+            "SELECT proven IS NULL AND replaced_at IS NULL \
              FROM trainer_link_proofs WHERE proof_id = $1",
         )
         .bind(proof_id)
@@ -453,11 +451,11 @@ async fn read_after(db: &PgPool, account_id: &str, proof_id: Uuid) -> Result<(),
             continue;
         };
         let is_last = number + 1 == AFTER_LOOKUPS.len();
-        let stored = sqlx::query(
-            "UPDATE trainer_link_proofs SET fans_after = $2, after_at = NOW() \
-             WHERE proof_id = $1 AND fans_after IS NULL AND replaced_at IS NULL \
-               AND $2 > fans_before \
-               AND ($3 OR $2 - fans_before >= career_fans - $4)",
+        let compared = sqlx::query(
+            "UPDATE trainer_link_proofs SET proven = ABS($2 - expected_fans) <= $4 \
+             WHERE proof_id = $1 AND proven IS NULL AND replaced_at IS NULL \
+               AND $2 > expected_fans - career_fans \
+               AND ($3 OR $2 >= expected_fans - $4)",
         )
         .bind(proof_id)
         .bind(fans)
@@ -465,7 +463,7 @@ async fn read_after(db: &PgPool, account_id: &str, proof_id: Uuid) -> Result<(),
         .bind(FAN_TOLERANCE)
         .execute(db)
         .await?;
-        if stored.rows_affected() > 0 {
+        if compared.rows_affected() > 0 {
             return Ok(());
         }
     }
@@ -615,7 +613,8 @@ mod tests {
                 "CREATE TABLE tasks (id BIGSERIAL PRIMARY KEY, task_type TEXT, task_data JSONB, \
                      priority INTEGER, status TEXT, created_at TIMESTAMPTZ); \
                  CREATE TABLE cygames (account_id TEXT PRIMARY KEY, profile BIGINT, club BIGINT); \
-                 CREATE TABLE trainer (account_id VARCHAR(255) PRIMARY KEY, name TEXT); \
+                 CREATE TABLE trainer (account_id VARCHAR(255) PRIMARY KEY, name TEXT, \
+                     fans BIGINT, circle_id BIGINT); \
                  INSERT INTO trainer VALUES ('123456789012', 'Lars');",
             )
             .execute(&schema.db)
@@ -713,17 +712,29 @@ mod tests {
         async fn bots_work(&self, rounds: u32) {
             for _ in 0..rounds {
                 sqlx::query(
-                    "UPDATE fan_readings SET read_at = clock_timestamp(), \
-                         fans = CASE WHEN circle_id IS NULL THEN profile ELSE club END, \
-                         member_of = CASE WHEN circle_id IS NULL AND club IS NOT NULL THEN 77 END \
-                     FROM cygames \
-                     WHERE cygames.account_id = fan_readings.account_id AND read_at IS NULL",
+                    "WITH task AS (UPDATE tasks SET status = 'completed' \
+                                   WHERE status = 'pending' RETURNING task_data) \
+                     INSERT INTO trainer (account_id, fans, circle_id) \
+                     SELECT account_id, \
+                            MAX(CASE WHEN task_data ? 'circle_id' THEN club ELSE profile END), \
+                            MAX(CASE WHEN club IS NOT NULL THEN 77 END) \
+                     FROM task JOIN cygames ON account_id = task_data->>'account_id' \
+                     GROUP BY account_id \
+                     ON CONFLICT (account_id) DO UPDATE SET \
+                         fans = EXCLUDED.fans, circle_id = EXCLUDED.circle_id",
                 )
                 .execute(&self.schema.db)
                 .await
                 .unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+        }
+
+        async fn expected_fans(&self) -> Option<i64> {
+            sqlx::query_scalar("SELECT expected_fans FROM trainer_link_proofs")
+                .fetch_one(&self.schema.db)
+                .await
+                .unwrap()
         }
 
         async fn career(&self, player: &Player, trainer: &str, named: i64, earned: i64) -> Value {
@@ -983,6 +994,7 @@ mod tests {
         site.bots_work(60).await;
         assert_eq!(site.state(&player).await, "locked");
 
+        assert_eq!(site.expected_fans().await, None);
         let again = site.finish(&player, &proof).await;
         assert_eq!(again.status, StatusCode::NOT_FOUND);
         site.close().await;
@@ -1018,13 +1030,44 @@ mod tests {
         // Longer than the wait for a reading.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
 
-        let open: (Option<i64>, i64) = sqlx::query_as(
-            "SELECT fans_before, (SELECT COUNT(*) FROM fan_readings) FROM trainer_link_proofs",
-        )
-        .fetch_one(&site.schema.db)
-        .await
-        .unwrap();
-        assert_eq!(open, (None, 2));
+        assert_eq!(site.expected_fans().await, None);
+        let lookups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks")
+            .fetch_one(&site.schema.db)
+            .await
+            .unwrap();
+        assert_eq!(lookups, 2);
+        site.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn a_career_locks_a_trainer_in_a_club_too() {
+        let site = Site::open().await;
+        let player = site.player("player").await;
+        site.login(&player, TRAINER).await;
+        site.shows(TRAINER, TOTAL, Some(TOTAL)).await;
+        let proof = site.name(&player, TRAINER, FANS).await;
+        site.bots_work(20).await;
+        assert_eq!(site.expected_fans().await, Some(TOTAL + FANS));
+        site.shows(TRAINER, TOTAL + FANS, Some(TOTAL)).await;
+        site.finish(&player, &proof).await;
+        site.bots_work(80).await;
+        assert_eq!(site.state(&player).await, "locked");
+        site.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
+    async fn an_old_total_does_not_answer_a_failed_lookup() {
+        let site = Site::open().await;
+        let player = site.player("player").await;
+        site.name(&player, TRAINER, FANS).await;
+        sqlx::raw_sql("UPDATE trainer SET fans = 1; UPDATE tasks SET status = 'failed'")
+            .execute(&site.schema.db)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(site.expected_fans().await, None);
         site.close().await;
     }
 
@@ -1202,5 +1245,10 @@ mod tests {
     #[test]
     fn owner_tables_includes_careers() {
         assert!(OWNER_TABLES.contains(&"careers"));
+    }
+
+    #[test]
+    fn owner_tables_includes_races() {
+        assert!(OWNER_TABLES.contains(&"races"));
     }
 }

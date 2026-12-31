@@ -100,13 +100,7 @@ SELECT 'borrow_interaction_trends',
        count(*),
        min(trend_date)::text,
        max(trend_date)::text
-FROM borrow_interaction_trends
-UNION ALL
-SELECT 'borrow_interaction_buckets_legacy',
-       count(*),
-       min(bucket_start)::text,
-       max(bucket_start)::text
-FROM borrow_interaction_buckets;
+FROM borrow_interaction_trends;
 
 \echo 'Fan history growth and analysis watermark (watermark alone does not make snapshots disposable)'
 SELECT date_trunc('month', snapshot_time)::date AS month,
@@ -162,13 +156,7 @@ SELECT count(*) AS sampled_rows,
        round(avg(pg_column_size(stadium.*))) AS avg_full_row_bytes,
        round(avg(pg_column_size(skills))) AS avg_skills_bytes,
        round(avg(pg_column_size(factors))) AS avg_factors_bytes,
-       round(avg(pg_column_size(support_cards))) AS avg_support_cards_bytes,
-       round(avg(pg_column_size(parent_factors_10))) AS avg_parent_10_bytes,
-       round(avg(pg_column_size(parent_factors_20))) AS avg_parent_20_bytes,
-       round(avg(pg_column_size(parent_factors_11))) AS avg_parent_11_bytes,
-       round(avg(pg_column_size(parent_factors_12))) AS avg_parent_12_bytes,
-       round(avg(pg_column_size(parent_factors_21))) AS avg_parent_21_bytes,
-       round(avg(pg_column_size(parent_factors_22))) AS avg_parent_22_bytes
+       round(avg(pg_column_size(support_cards))) AS avg_support_cards_bytes
 FROM team_stadium AS stadium TABLESAMPLE SYSTEM (0.1);
 
 SELECT count(*) AS sampled_rows,
@@ -210,8 +198,6 @@ WHERE indexes.schemaname = 'public'
       'circle_member_fan_snapshots',
       'worker_instances',
       'worker_account_leases',
-      'borrow_interaction_totals',
-      'borrow_interaction_buckets',
       'borrow_interaction_totals_v2',
       'borrow_interaction_buckets_v2',
       'borrow_interaction_trends'

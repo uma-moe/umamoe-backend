@@ -164,12 +164,8 @@ async fn trainer_runs_use_share_scope_even_when_the_owner_has_a_log() -> anyhow:
         r#"
         UPDATE linked_accounts SET user_id = gen_random_uuid();
         UPDATE trainer SET name = 'Player 1' WHERE account_id = '3';
-        ALTER TABLE training_runs ADD COLUMN deck_card_ids int[],
-          ADD COLUMN historical_log_score smallint DEFAULT 67,
-          ADD COLUMN historical_log_score_runs int DEFAULT 101,
-          ADD COLUMN current_log_score smallint DEFAULT 74,
-          ADD COLUMN log_score_locked_at timestamptz;
-        UPDATE training_runs SET trained_chara_id=71, deck='[30028]', deck_card_ids='{30028}'
+        UPDATE training_runs SET historical_log_score=67, historical_log_score_runs=101, current_log_score=74;
+        UPDATE training_runs SET trained_chara_id=71, deck='[30028]'
             WHERE share_id IN ('share1','summary','ind1');
         INSERT INTO veteran_characters VALUES ('1',71,101101,1,NULL,'[{"skill_id":202051}]',4,
             '[{"support_card_id":30028,"limit_break_count":3}]');
@@ -300,8 +296,8 @@ async fn public_trainer_pages_keep_a_lookahead_row() -> anyhow::Result<()> {
     let (app, viewer, db) = records_db().await?;
     sqlx::query(
         "INSERT INTO training_runs (account_id,share_id,rank_score,redact_trainer,has_turn_log,
-            share_scope,visibility,status,region,scenario_id,run_mode)
-         SELECT '1','page'||n,200+n,false,false,'summary_only','public','completed','global',2,'independent'
+            share_scope,visibility,status,region,scenario_id,run_mode,completed_at)
+         SELECT '1','page'||n,200+n,false,false,'summary_only','public','completed','global',2,'independent',now()
          FROM generate_series(1,27) n",
     )
     .execute(&db)
@@ -355,5 +351,40 @@ async fn older_anonymous_run_links_hide_identity_until_revoked() -> anyhow::Resu
         .await?;
     let revoked = send(app, "GET", path, session_of(viewer), None).await;
     assert_eq!(revoked.status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "uses temporary tables in a local PostgreSQL database"]
+async fn both_servers_share_one_list() -> anyhow::Result<()> {
+    let (app, viewer, db) = records_db().await?;
+    sqlx::query(
+        "INSERT INTO training_runs (account_id,rank_score,redact_trainer,has_turn_log,share_scope,
+            visibility,status,region,scenario_id,run_mode,completed_at)
+         SELECT '1',n,false,true,'full_replay','public','completed',
+                CASE WHEN n % 2 = 0 THEN 'jp' ELSE 'global' END,9,'manual',
+                now() - make_interval(mins => n)
+         FROM generate_series(1,60) n",
+    )
+    .execute(&db)
+    .await?;
+
+    for (query, expected) in [
+        ("", (1..=26).collect::<Vec<i64>>()),
+        ("&offset=50", (51..=60).collect()),
+        ("&best=true", (35..=60).rev().collect()),
+        ("&region=jp", (1..=26).map(|n| n * 2).collect()),
+    ] {
+        let path = format!("/training-logs?scenario=9{query}");
+        let list = send(app.clone(), "GET", &path, session_of(viewer), None).await;
+        let scores: Vec<i64> = list
+            .body
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|run| run["rank_score"].as_i64())
+            .collect();
+        assert_eq!(scores, expected, "{query}");
+    }
     Ok(())
 }

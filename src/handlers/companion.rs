@@ -10,6 +10,7 @@ mod luck;
 mod population;
 mod profile_records;
 mod race_rooms;
+pub(crate) mod race_storage;
 mod rankings;
 #[cfg(test)]
 mod records_tests;
@@ -19,6 +20,7 @@ mod replay_shares;
 mod rewards;
 mod run_privacy;
 mod scout_activity;
+mod stale_runs;
 mod trainer_proofs;
 mod training_history;
 mod training_logs;
@@ -39,11 +41,12 @@ pub(crate) use cm_win_rates::process_cm_uploads;
 use futures::stream::{self, StreamExt};
 pub(super) use loh::account_results as loh_account_results;
 pub(crate) use replay_overview::run as process_replay_overviews;
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::OnceLock;
+pub(crate) use stale_runs::run as abandon_stale_runs;
 pub(crate) use trainer_proofs::note_removed as note_removed_trainer;
 use uuid::Uuid;
 pub(crate) use verified_runs::{load_policy as load_run_policy, run as check_runs};
@@ -248,7 +251,17 @@ async fn get_public_run_share(
     let mut turn_log = None;
     if query.include_log.unwrap_or(false) && has_turn_log {
         if let Some(r2) = state.r2.as_deref() {
-            turn_log = read_shared_run_log(r2, &run, is_owner).await?;
+            turn_log = if !is_owner && run.redact_trainer {
+                let mut log = read_shared_run_log(r2, &run, is_owner).await?;
+                if let Some(log) = &mut log {
+                    run_privacy::redact_trainer(log);
+                }
+                raw_log(log)?
+            } else if let Some(log) = fetch_merged_log(r2, &run).await? {
+                Some(log)
+            } else {
+                raw_log(read_shared_run_log(r2, &run, is_owner).await?)?
+            };
         }
     }
 
@@ -261,10 +274,6 @@ async fn get_public_run_share(
             &mut run.sparks,
         ] {
             run_privacy::redact_trainer(payload);
-        }
-
-        if let Some(log) = &mut turn_log {
-            run_privacy::redact_trainer(log);
         }
     }
 
@@ -1283,7 +1292,7 @@ async fn get_analytics(
                COALESCE(SUM(luck_score_count), 0)::bigint AS luck_score_count,
                MAX(last_run_at) AS last_run_at,
                MAX(updated_at) AS updated_at
-        FROM trainer_run_analytics_rollup
+        FROM trainer_run_region_rollup
         WHERE account_id = $1
         GROUP BY account_id, scenario_id, run_mode
         ORDER BY scenario_id ASC, run_mode ASC
@@ -1337,13 +1346,14 @@ async fn get_economy(
 
     let balances_fut = sqlx::query_as::<_, EconomyBalancesRow>(
         r#"
-        SELECT account_id, region, carats_free, carats_paid, monies,
-               support_points, friend_points, club_points,
-               tp, max_tp, tp_max_recovery_time,
-               rp, max_rp, rp_max_recovery_time,
-               fans, items_json, observed_at, updated_at
-        FROM trainer_economy_balances
-        WHERE account_id = $1 AND region = $2
+        SELECT b.account_id, b.region, b.carats_free, b.carats_paid, b.monies,
+               b.support_points, b.friend_points, b.club_points,
+               b.tp, b.max_tp, b.tp_max_recovery_time,
+               b.rp, b.max_rp, b.rp_max_recovery_time,
+               t.fans, b.items_json, b.observed_at, b.updated_at
+        FROM trainer_economy_balances b
+        LEFT JOIN trainer t ON t.account_id = b.account_id
+        WHERE b.account_id = $1 AND b.region = $2
         "#,
     )
     .bind(&account_id)
@@ -1464,7 +1474,10 @@ async fn get_run_detail(
             .r2
             .as_deref()
             .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
-        fetch_run_turn_log_from_r2(r2, &run).await?
+        match fetch_merged_log(r2, &run).await? {
+            Some(log) => Some(log),
+            None => raw_log(fetch_run_turn_log_from_r2(r2, &run).await?)?,
+        }
     } else {
         None
     };
@@ -1927,7 +1940,7 @@ async fn export_companion_data(
                COALESCE(SUM(luck_score_count), 0)::bigint AS luck_score_count,
                MAX(last_run_at) AS last_run_at,
                MAX(updated_at) AS updated_at
-        FROM trainer_run_analytics_rollup
+        FROM trainer_run_region_rollup
         WHERE account_id = $1
         GROUP BY account_id, scenario_id, run_mode
         ORDER BY scenario_id, run_mode
@@ -2070,12 +2083,29 @@ async fn delete_companion_data(
         run_share_ids.extend(career_share_ids);
     }
 
-    let replay_share_ids: Vec<String> = sqlx::query_scalar(
+    let mut replay_share_ids: Vec<String> = sqlx::query_scalar(
         "SELECT share_id FROM race_replays WHERE account_id = $1 AND share_id IS NOT NULL",
     )
     .bind(&account_id)
     .fetch_all(&state.db)
     .await?;
+
+    let races_table_exists: bool = sqlx::query_scalar("SELECT to_regclass('races') IS NOT NULL")
+        .fetch_one(&state.db)
+        .await?;
+    if races_table_exists {
+        let extra_share_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT share_id FROM races WHERE account_id = $1 AND share_id IS NOT NULL",
+        )
+        .bind(&account_id)
+        .fetch_all(&state.db)
+        .await?;
+        for share_id in extra_share_ids {
+            if !replay_share_ids.contains(&share_id) {
+                replay_share_ids.push(share_id);
+            }
+        }
+    }
 
     let mut tx = state.db.begin().await?;
     let mut deleted_postgres_rows = 0u64;
@@ -2108,6 +2138,31 @@ async fn delete_companion_data(
         }
     }
 
+    let race_setups_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('race_setups') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if race_setups_exists {
+        if races_table_exists {
+            let res = sqlx::query(
+                "DELETE FROM race_setups \
+                 WHERE replay_id IN (SELECT replay_id FROM races WHERE account_id = $1)",
+            )
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+            deleted_postgres_rows += res.rows_affected();
+        }
+        let res = sqlx::query(
+            "DELETE FROM race_setups \
+             WHERE replay_id IN (SELECT replay_id FROM race_replays WHERE account_id = $1)",
+        )
+        .bind(&account_id)
+        .execute(&mut *tx)
+        .await?;
+        deleted_postgres_rows += res.rows_affected();
+    }
+
     for sql in [
         "DELETE FROM companion_sync_prefs WHERE account_id = $1",
         "DELETE FROM trainer_support_roster WHERE account_id = $1",
@@ -2121,7 +2176,6 @@ async fn delete_companion_data(
         "DELETE FROM trainer_play_rewards WHERE account_id = $1",
         "DELETE FROM training_runs WHERE account_id = $1",
         "DELETE FROM race_replays WHERE account_id = $1",
-        "DELETE FROM trainer_run_analytics_rollup WHERE account_id = $1",
         "DELETE FROM trainer_loh_results WHERE account_id = $1",
         "DELETE FROM trainer_loh_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_event_records WHERE account_id = $1",
@@ -2142,6 +2196,7 @@ async fn delete_companion_data(
         "trainer_economy_captures",
         "companion_award_rankings",
         "companion_public_best_runs",
+        "races",
     ] {
         let exists = sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
             .bind(optional_table)
@@ -2507,6 +2562,34 @@ async fn fetch_owned_replay(
     Ok(fetch_owned_replay_with_setup(db, account_id, replay_id)
         .await?
         .0)
+}
+
+/// The log of a finished career is one file. It is passed on as it is, because taking it apart costs
+/// far more time than everything else here.
+async fn fetch_merged_log(
+    r2: &R2Client,
+    run: &TrainingRunRow,
+) -> Result<Option<Box<RawValue>>, AppError> {
+    let Some(log_key) = run.r2_log_key.as_deref() else {
+        return Ok(None);
+    };
+    let Some(gz) = r2
+        .get_object(&r2.config.runs_bucket, log_key)
+        .await
+        .map_err(map_r2_err)?
+    else {
+        return Ok(None);
+    };
+    let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+    let log = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+    Ok(Some(log))
+}
+
+fn raw_log(log: Option<serde_json::Value>) -> Result<Option<Box<RawValue>>, AppError> {
+    log.map(|log| serde_json::value::to_raw_value(&log))
+        .transpose()
+        .map_err(|e| AppError::DatabaseError(format!("Could not write a turn log: {e}")))
 }
 
 async fn fetch_run_turn_log_from_r2(
@@ -2975,5 +3058,289 @@ mod tests {
         )
         .await;
         assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn region_rollup_and_trainer_fans_reads_work_end_to_end() -> anyhow::Result<()> {
+        use crate::handlers::test_support::{
+            insert_user, send, session_of, state_with, TestSchema,
+        };
+        use axum::http::StatusCode;
+
+        let schema = TestSchema::create().await?;
+        let db = &schema.db;
+
+        for sql in [
+            include_str!("../../migrations/20260617000000_add_borrow_interaction_tracking.sql"),
+            include_str!("../../migrations/20260627000000_add_borrow_interaction_keys.sql"),
+            include_str!("../../migrations/20261202000001_add_companion_tables.sql"),
+            include_str!(
+                "../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+            ),
+            include_str!("../../migrations/20261207000000_add_trainer_trainees.sql"),
+            include_str!("../../migrations/20261207030000_add_inventory_source.sql"),
+            include_str!("../../migrations/20261207040000_add_roster_region.sql"),
+            include_str!("../../migrations/20261223000000_cm_win_rates.sql"),
+            include_str!("../../migrations/20261223000001_trainee_upgrades.sql"),
+            include_str!("../../migrations/20261223000004_cm_result_regions.sql"),
+            include_str!("../../migrations/20261223000005_cm_mood_draws.sql"),
+            include_str!(
+                "../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+            ),
+            include_str!(
+                "../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+            ),
+            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
+            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
+            r#"
+            CREATE TABLE IF NOT EXISTS trainer (
+                account_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                follower_num INT,
+                fans BIGINT,
+                best_team_class INT,
+                team_class INT,
+                team_evaluation_point BIGINT,
+                leader_chara_dress_id INT,
+                rank_score BIGINT,
+                release_num_info JSONB,
+                trophy_num_info JSONB,
+                team_stadium_user JSONB,
+                own_follow_num INT,
+                enable_circle_scout INT,
+                comment TEXT
+            );
+            CREATE TABLE IF NOT EXISTS viewer_suspicion_scores (
+                viewer_id BIGINT PRIMARY KEY,
+                suspicion_score DOUBLE PRECISION
+            );
+            CREATE TABLE IF NOT EXISTS inheritance (
+                inheritance_id SERIAL PRIMARY KEY,
+                account_id TEXT,
+                main_parent_id INT,
+                parent_left_id INT,
+                parent_right_id INT,
+                parent_rank INT,
+                parent_rarity INT,
+                blue_sparks INT[],
+                pink_sparks INT[],
+                green_sparks INT[],
+                white_sparks INT[],
+                win_count INT,
+                white_count INT,
+                main_blue_factors INT,
+                main_pink_factors INT,
+                main_green_factors INT,
+                main_white_factors INT[],
+                main_white_count INT,
+                left_blue_factors INT,
+                left_pink_factors INT,
+                left_green_factors INT,
+                left_white_factors INT[],
+                left_white_count INT,
+                right_blue_factors INT,
+                right_pink_factors INT,
+                right_green_factors INT,
+                right_white_factors INT[],
+                right_white_count INT,
+                main_win_saddles INT[],
+                left_win_saddles INT[],
+                right_win_saddles INT[],
+                race_results INT[],
+                blue_stars_sum INT,
+                pink_stars_sum INT,
+                green_stars_sum INT,
+                white_stars_sum INT,
+                scenario_id INT,
+                extended_factors INT[]
+            );
+            CREATE TABLE IF NOT EXISTS support_card (
+                account_id TEXT,
+                support_card_id INT,
+                limit_break_count INT,
+                experience INT
+            );
+            CREATE TABLE IF NOT EXISTS team_stadium (
+                id INT,
+                trainer_id TEXT,
+                distance_type INT,
+                member_id INT,
+                trained_chara_id INT,
+                running_style INT,
+                card_id BIGINT,
+                speed INT,
+                power INT,
+                stamina INT,
+                wiz INT,
+                guts INT,
+                fans INT,
+                rank_score BIGINT,
+                skills INT[],
+                creation_time TIMESTAMP,
+                scenario_id INT,
+                factors INT[],
+                support_cards INT[],
+                proper_ground_turf INT,
+                proper_ground_dirt INT,
+                proper_running_style_nige INT,
+                proper_running_style_senko INT,
+                proper_running_style_sashi INT,
+                proper_running_style_oikomi INT,
+                proper_distance_short INT,
+                proper_distance_mile INT,
+                proper_distance_middle INT,
+                proper_distance_long INT,
+                rarity INT,
+                talent_level INT,
+                team_rating INT
+            );
+            "#,
+        ] {
+            sqlx::raw_sql(sql).execute(db).await?;
+        }
+
+        let owner_user_id = insert_user(db, "owner").await?;
+        let viewer_user_id = insert_user(db, "viewer").await?;
+        let account = "999888777111";
+
+        sqlx::query(
+            "INSERT INTO companion_sessions (user_id, token_prefix, token_hash, scopes, last_used_at)
+             VALUES ($1, 'umamoe_t', $2, ARRAY[$3], NOW())",
+        )
+        .bind(viewer_user_id)
+        .bind("ab".repeat(32))
+        .bind(crate::middleware::companion_session::SCOPE_INGEST)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO linked_accounts (user_id, account_id, verification_status)
+             VALUES ($1, $2, 'verified')",
+        )
+        .bind(owner_user_id)
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO user_privacy_settings (account_id, profile_hidden, hidden_sections)
+             VALUES ($1, FALSE, ARRAY['circle', 'fan_history', 'veterans', 'cm_results', 'achievements', 'loh_results'])",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO trainer (account_id, name, fans) VALUES ($1, 'RegionTester', 987654321)",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO trainer_economy_balances (account_id, region, carats_free, monies, fans)
+             VALUES ($1, 'global', 1500, 25000, 111)",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO trainer_run_region_rollup (
+                account_id, region, scenario_id, run_mode,
+                run_count, best_rank_score, rank_score_sum, total_sparks_3star,
+                luck_score_sum, luck_score_count, last_run_at
+             ) VALUES
+             ($1, 'global', 1, 'manual', 2, 18000, 34000, 3, 1.5, 2, TIMESTAMPTZ '2026-12-20T10:00:00Z'),
+             ($1, 'jp', 1, 'manual', 3, 21000, 57000, 4, 2.5, 2, TIMESTAMPTZ '2026-12-22T12:00:00Z'),
+             ($1, 'jp', 2, 'independent', 4, 15000, 52000, 1, 0.0, 0, TIMESTAMPTZ '2026-12-23T14:00:00Z')",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        let app = Router::new()
+            .nest("/api/v4/companion", protected_router())
+            .nest("/api/v4/user/profile", crate::handlers::profile::router())
+            .with_state(state_with(db.clone()));
+
+        let analytics = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/companion/analytics/{account}"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(analytics.status, StatusCode::OK);
+        assert_eq!(analytics.body["manual"][0]["scenario_id"], 1);
+        assert_eq!(analytics.body["manual"][0]["run_count"], 5);
+        assert_eq!(analytics.body["manual"][0]["best_rank_score"], 21000);
+        assert_eq!(analytics.body["manual"][0]["total_sparks_3star"], 7);
+        assert_eq!(analytics.body["manual"][0]["avg_luck_score"], 1.0);
+        assert_eq!(analytics.body["independent"][0]["scenario_id"], 2);
+        assert_eq!(analytics.body["independent"][0]["run_count"], 4);
+
+        let economy = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/companion/economy/{account}?region=global"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(economy.status, StatusCode::OK);
+        assert_eq!(economy.body["balances"]["carats_free"], 1500);
+        assert_eq!(economy.body["balances"]["fans"], 987654321);
+
+        let exported = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/companion/export/{account}"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(exported.status, StatusCode::OK);
+        assert_eq!(
+            exported.body["analytics_rollup"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(exported.body["analytics_rollup"][0]["run_count"], 5);
+        assert_eq!(
+            exported.body["analytics_rollup"][0]["total_sparks_3star"],
+            7
+        );
+
+        let profile = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/user/profile/{account}"),
+            session_of(viewer_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(profile.status, StatusCode::OK);
+        assert_eq!(profile.body["companion_summary"]["manual_runs"], 5);
+        assert_eq!(profile.body["companion_summary"]["independent_runs"], 4);
+        assert_eq!(
+            profile.body["companion_summary"]["best_manual_rank_score"],
+            21000
+        );
+        assert_eq!(profile.body["companion_summary"]["total_sparks_3star"], 8);
+
+        let deleted = send(
+            app,
+            "DELETE",
+            &format!("/api/v4/companion/data/{account}"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::OK);
+
+        schema.drop().await?;
+        Ok(())
     }
 }

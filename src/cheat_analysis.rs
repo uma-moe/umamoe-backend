@@ -442,13 +442,28 @@ pub async fn run_full_rebuild(pool: &PgPool) -> anyhow::Result<RebuildStats> {
 
     verify_rate_diagnostic_columns(pool).await?;
 
-    let (max_snapshot_id, latest_snapshot_time): (Option<i64>, Option<DateTime<Utc>>) =
-        sqlx::query_as("SELECT MAX(id), MAX(snapshot_time) FROM circle_member_fan_snapshots")
-            .fetch_one(pool)
-            .await?;
-    let (Some(max_snapshot_id), Some(latest_snapshot_time)) =
-        (max_snapshot_id, latest_snapshot_time)
-    else {
+    let (v1_max_id, v1_latest_time): (Option<i64>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT MAX(id), MAX(snapshot_time)::timestamptz FROM circle_member_fan_snapshots",
+    )
+    .fetch_one(pool)
+    .await?;
+    let v2_bounds: Option<(i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, snapshot_time::timestamptz \
+         FROM circle_member_fan_snapshots_v2 \
+         ORDER BY snapshot_time DESC, id DESC \
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let (v2_max_id, v2_latest_time) = match v2_bounds {
+        Some((id, ts)) => (Some(id), Some(ts)),
+        None => (None, None),
+    };
+    let latest_snapshot_time = match (v1_latest_time, v2_latest_time) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let Some(latest_snapshot_time) = latest_snapshot_time else {
         info!("suspicious-activity analysis: no snapshots to process");
         return Ok(RebuildStats {
             snapshots_processed: 0,
@@ -457,6 +472,7 @@ pub async fn run_full_rebuild(pool: &PgPool) -> anyhow::Result<RebuildStats> {
             duration_ms: start.elapsed().as_millis() as i64,
         });
     };
+    let max_snapshot_id = v2_max_id.unwrap_or(0).max(v1_max_id.unwrap_or(0));
 
     let window_start = analysis_window_start(latest_snapshot_time);
     info!(
@@ -471,18 +487,40 @@ pub async fn run_full_rebuild(pool: &PgPool) -> anyhow::Result<RebuildStats> {
     let mut viewers: HashMap<i64, ViewerAccum> = HashMap::with_capacity(50_000);
 
     let mut rows = sqlx::query(
-        "SELECT id, circle_id, snapshot_time, viewer_ids, fans, \
-            ARRAY( \
-                SELECT login_text::timestamp AT TIME ZONE 'UTC' \
-                FROM unnest(last_login_times) AS login(login_text) \
-            ) AS last_login_times \
-         FROM circle_member_fan_snapshots \
-         WHERE id <= $1 \
-           AND snapshot_time >= $2 \
+        "SELECT id, circle_id, snapshot_time, viewer_ids, fans, last_login_times \
+         FROM ( \
+             SELECT id, circle_id, snapshot_time::timestamptz AS snapshot_time, viewer_ids, fans, \
+                 ARRAY( \
+                     SELECT CASE \
+                         WHEN NULLIF(BTRIM(login_text), '') IS NOT NULL \
+                             AND BTRIM(login_text) NOT LIKE '0000-00-00%' \
+                         THEN login_text::timestamp AT TIME ZONE 'UTC' \
+                         ELSE NULL \
+                     END \
+                     FROM unnest(last_login_times) AS login(login_text) \
+                 ) AS last_login_times \
+             FROM circle_member_fan_snapshots \
+             WHERE $1::bigint IS NOT NULL \
+               AND id <= $1 \
+               AND snapshot_time >= $2 \
+             UNION ALL \
+             SELECT id, circle_id, snapshot_time::timestamptz AS snapshot_time, viewer_ids, fans, \
+                 last_login_times::timestamptz[] AS last_login_times \
+             FROM circle_member_fan_snapshots_v2 \
+             WHERE $3::timestamptz IS NOT NULL \
+               AND $4::bigint IS NOT NULL \
+               AND snapshot_time >= $2 \
+               AND ( \
+                   snapshot_time < $3 \
+                   OR (snapshot_time = $3 AND id <= $4) \
+               ) \
+         ) AS snapshots \
          ORDER BY snapshot_time, id",
     )
-    .bind(max_snapshot_id)
+    .bind(v1_max_id)
     .bind(window_start)
+    .bind(v2_latest_time)
+    .bind(v2_max_id)
     .fetch(pool);
 
     while let Some(row) = rows.try_next().await? {
@@ -495,7 +533,7 @@ pub async fn run_full_rebuild(pool: &PgPool) -> anyhow::Result<RebuildStats> {
         });
         let viewer_ids: Vec<i64> = row.try_get("viewer_ids")?;
         let fans: Vec<i64> = row.try_get("fans")?;
-        let logins: Vec<DateTime<Utc>> = row.try_get("last_login_times")?;
+        let logins: Vec<Option<DateTime<Utc>>> = row.try_get("last_login_times")?;
 
         let n = viewer_ids.len().min(fans.len()).min(logins.len());
         for i in 0..n {
@@ -1025,16 +1063,19 @@ impl ViewerAccum {
         circle_id: i64,
         snapshot_time: DateTime<Utc>,
         fans: i64,
-        last_login: DateTime<Utc>,
+        last_login: impl Into<Option<DateTime<Utc>>>,
     ) {
+        let last_login = last_login.into();
         if self.first_seen.is_none() {
             self.first_seen = Some(snapshot_time);
         }
         self.last_seen = Some(snapshot_time);
-        self.last_login_at = Some(match self.last_login_at {
-            Some(prev) => prev.max(last_login),
-            None => last_login,
-        });
+        if let Some(last_login) = last_login {
+            self.last_login_at = Some(match self.last_login_at {
+                Some(prev) => prev.max(last_login),
+                None => last_login,
+            });
+        }
         self.latest_circle_id = Some(circle_id);
         self.circle_ids_seen.insert(circle_id);
 
@@ -1046,13 +1087,13 @@ impl ViewerAccum {
         // Update rolling state for next iteration up front; we only consume
         // the deltas below.
         self.prev_fans = Some(fans);
-        self.prev_login = Some(last_login);
+        if let Some(last_login) = last_login {
+            self.prev_login = Some(last_login);
+        }
         self.prev_snapshot_time = Some(snapshot_time);
         self.prev_snapshot_id = Some(snapshot_id);
 
-        let (Some(prev_fans), Some(prev_login), Some(prev_time)) =
-            (prev_fans, prev_login, prev_time)
-        else {
+        let (Some(prev_fans), Some(prev_time)) = (prev_fans, prev_time) else {
             // First sample for this viewer — nothing to delta against.
             return;
         };
@@ -1070,7 +1111,8 @@ impl ViewerAccum {
         }
         let tight_gap = gap_seconds <= SESSION_GAP_MAX_SECONDS;
         let chain_tight_gap = gap_seconds <= TRUSTED_CAREER_CHAIN_MAX_GAP_SECONDS;
-        let login_changed = last_login != prev_login;
+        let login_changed =
+            matches!((last_login, prev_login), (Some(cur), Some(prev)) if cur != prev);
         let is_active = fan_delta > 0 || login_changed;
         let is_career = fan_delta >= CAREER_FAN_THRESHOLD;
         let career_count: u32 = if is_career {
@@ -1081,12 +1123,14 @@ impl ViewerAccum {
         };
 
         if login_changed {
-            let login_gap_seconds = (last_login - prev_login).num_seconds();
-            if (60..=14 * 24 * 3600).contains(&login_gap_seconds) {
-                self.login_gap_seconds
-                    .push(login_gap_seconds.try_into().unwrap_or(u32::MAX));
+            if let (Some(cur), Some(prev)) = (last_login, prev_login) {
+                let login_gap_seconds = (cur - prev).num_seconds();
+                if (60..=14 * 24 * 3600).contains(&login_gap_seconds) {
+                    self.login_gap_seconds
+                        .push(login_gap_seconds.try_into().unwrap_or(u32::MAX));
+                }
+                self.pending_login_latency = Some(cur);
             }
-            self.pending_login_latency = Some(last_login);
         }
 
         if !tight_gap && fan_delta >= CAREER_FAN_THRESHOLD && gap_seconds <= 6 * 3600 {
@@ -1140,7 +1184,10 @@ impl ViewerAccum {
             circle_id,
             snapshot_time,
             fans,
-            last_login,
+            last_login: last_login
+                .or(self.prev_login)
+                .or(self.last_login_at)
+                .unwrap_or(snapshot_time),
             fan_delta,
             gap_seconds: gap_seconds.try_into().unwrap_or(i32::MAX),
             login_changed,
@@ -4109,23 +4156,45 @@ mod tests {
         let pool = PgPool::connect(&database_url).await.unwrap();
 
         let rows = sqlx::query(
-            r#"SELECT s.id,
-                      s.circle_id,
-                      s.snapshot_time,
-                      x.fan,
-                      x.last_login
-               FROM circle_member_fan_snapshots s
-               CROSS JOIN LATERAL unnest(
-                   s.viewer_ids,
-                   s.fans,
-                   ARRAY(
-                       SELECT login_text::timestamp AT TIME ZONE 'UTC'
-                       FROM unnest(s.last_login_times) AS login(login_text)
-                   )
-               ) WITH ORDINALITY AS x(viewer_id, fan, last_login, ord)
-               WHERE $1 = ANY(s.viewer_ids)
-                 AND x.viewer_id = $1
-               ORDER BY s.snapshot_time, s.id"#,
+            r#"SELECT id, circle_id, snapshot_time, fan, last_login
+               FROM (
+                   SELECT s.id,
+                          s.circle_id,
+                          s.snapshot_time::timestamptz AS snapshot_time,
+                          x.fan,
+                          x.last_login
+                   FROM circle_member_fan_snapshots s
+                   CROSS JOIN LATERAL unnest(
+                       s.viewer_ids,
+                       s.fans,
+                       ARRAY(
+                           SELECT CASE
+                               WHEN NULLIF(BTRIM(login_text), '') IS NOT NULL
+                                   AND BTRIM(login_text) NOT LIKE '0000-00-00%'
+                               THEN login_text::timestamp AT TIME ZONE 'UTC'
+                               ELSE NULL
+                           END
+                           FROM unnest(s.last_login_times) AS login(login_text)
+                       )
+                   ) WITH ORDINALITY AS x(viewer_id, fan, last_login, ord)
+                   WHERE $1 = ANY(s.viewer_ids)
+                     AND x.viewer_id = $1
+                   UNION ALL
+                   SELECT s.id,
+                          s.circle_id,
+                          s.snapshot_time::timestamptz AS snapshot_time,
+                          x.fan,
+                          x.last_login
+                   FROM circle_member_fan_snapshots_v2 s
+                   CROSS JOIN LATERAL unnest(
+                       s.viewer_ids,
+                       s.fans,
+                       s.last_login_times::timestamptz[]
+                   ) WITH ORDINALITY AS x(viewer_id, fan, last_login, ord)
+                   WHERE $1 = ANY(s.viewer_ids)
+                     AND x.viewer_id = $1
+               ) AS combined
+               ORDER BY snapshot_time, id"#,
         )
         .bind(viewer_id)
         .fetch_all(&pool)
@@ -4134,12 +4203,16 @@ mod tests {
 
         let events: Vec<ViewerProbeEvent> = rows
             .into_iter()
-            .map(|row| ViewerProbeEvent {
-                id: row.try_get("id").unwrap(),
-                circle_id: row.try_get("circle_id").unwrap(),
-                snapshot_time: row.try_get("snapshot_time").unwrap(),
-                fans: row.try_get("fan").unwrap(),
-                last_login: row.try_get("last_login").unwrap(),
+            .map(|row| {
+                let snapshot_time: DateTime<Utc> = row.try_get("snapshot_time").unwrap();
+                let last_login: Option<DateTime<Utc>> = row.try_get("last_login").unwrap();
+                ViewerProbeEvent {
+                    id: row.try_get("id").unwrap(),
+                    circle_id: row.try_get("circle_id").unwrap(),
+                    snapshot_time,
+                    fans: row.try_get("fan").unwrap(),
+                    last_login: last_login.unwrap_or(snapshot_time),
+                }
             })
             .collect();
 
@@ -5354,5 +5427,27 @@ mod tests {
             analysis_window_start(ts("2026-12-21T12:00:00Z")),
             ts("2026-10-22T12:00:00Z")
         );
+    }
+
+    #[test]
+    fn null_login_elements_are_ignored_without_triggering_login_transitions() {
+        let mut acc = ViewerAccum::default();
+        let t0 = ts("2026-05-20T12:00:00Z");
+        let login0 = ts("2026-05-20T11:30:00Z");
+
+        acc.process_event(1, 1, t0, 0, Some(login0));
+        acc.process_event(2, 1, t0 + chrono::Duration::minutes(5), 0, None);
+        acc.process_event(
+            3,
+            1,
+            t0 + chrono::Duration::minutes(10),
+            950_000,
+            Some(login0),
+        );
+        acc.finalize();
+
+        assert_eq!(acc.last_login_at, Some(login0));
+        assert!(acc.login_gap_seconds.is_empty());
+        assert_eq!(acc.total_careers, 1);
     }
 }

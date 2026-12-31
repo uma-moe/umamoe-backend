@@ -103,8 +103,43 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Serve,
+    TrainRaceDictionary { sample_limit: Option<i64> },
+}
+
+fn parse_cli_command(args: &[String]) -> anyhow::Result<CliCommand> {
+    match args.get(1).map(String::as_str) {
+        Some("train-race-dictionary") => {
+            let mut sample_limit = None;
+            let mut idx = 2;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--samples" => {
+                        let raw = args.get(idx + 1).ok_or_else(|| {
+                            anyhow::anyhow!("--samples requires a numeric argument")
+                        })?;
+                        let parsed = raw
+                            .parse::<i64>()
+                            .map_err(|_| anyhow::anyhow!("invalid --samples value: {raw}"))?;
+                        sample_limit = Some(parsed);
+                        idx += 2;
+                    }
+                    other => anyhow::bail!("unknown argument for train-race-dictionary: {other}"),
+                }
+            }
+            Ok(CliCommand::TrainRaceDictionary { sample_limit })
+        }
+        _ => Ok(CliCommand::Serve),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let cli_command = parse_cli_command(&args)?;
+
     // Initialize tracing - production uses WARN/ERROR only, development uses INFO
     let is_development = std::env::var("DEBUG_MODE").unwrap_or_default() == "true";
 
@@ -127,6 +162,26 @@ async fn main() -> anyhow::Result<()> {
 
     // Load environment variables
     dotenvy::dotenv().ok();
+
+    if let CliCommand::TrainRaceDictionary { sample_limit } = cli_command {
+        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let pool = database::create_pool(&database_url)
+            .await
+            .expect("Failed to connect to PostgreSQL");
+        log_database_write_state(&pool, true).await?;
+        match handlers::companion::race_storage::train_race_dictionary(&pool, sample_limit).await? {
+            Some((dictionary_id, samples, bytes)) => {
+                println!(
+                    "Stored race_dictionaries dictionary_id={dictionary_id} from {samples} setups ({bytes} bytes)"
+                );
+            }
+            None => {
+                println!("No setup_json samples found in race_replays; dictionary not created");
+            }
+        }
+        return Ok(());
+    }
+
     let simulator = Some(std::sync::Arc::new(
         handlers::simulator::Simulator::fromEnv()?,
     ));
@@ -394,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(companion::process_cm_uploads(state.clone()));
         tokio::spawn(companion::process_replay_overviews(state.clone()));
         tokio::spawn(companion::check_runs(state.clone()));
+        tokio::spawn(companion::abandon_stale_runs(pool.clone()));
     }
     if user_writes_disabled || db_background_jobs_disabled {
         warn!(
@@ -1259,6 +1315,36 @@ mod analysis_worker_tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "healthy");
+    }
+
+    #[test]
+    fn cli_command_parses_dictionary_subcommand() {
+        assert_eq!(
+            parse_cli_command(&["umamoe-backend".into()]).unwrap(),
+            CliCommand::Serve
+        );
+        assert_eq!(
+            parse_cli_command(&["umamoe-backend".into(), "train-race-dictionary".into()]).unwrap(),
+            CliCommand::TrainRaceDictionary { sample_limit: None }
+        );
+        assert_eq!(
+            parse_cli_command(&[
+                "umamoe-backend".into(),
+                "train-race-dictionary".into(),
+                "--samples".into(),
+                "3000".into(),
+            ])
+            .unwrap(),
+            CliCommand::TrainRaceDictionary {
+                sample_limit: Some(3000)
+            }
+        );
+        assert!(parse_cli_command(&[
+            "umamoe-backend".into(),
+            "train-race-dictionary".into(),
+            "--unknown".into(),
+        ])
+        .is_err());
     }
 }
 

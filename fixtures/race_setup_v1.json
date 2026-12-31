@@ -1,0 +1,166 @@
+{
+  "setups": [
+    {
+      "name": "cm_single",
+      "payload": {
+        "cm_id": 24,
+        "round_no": 2,
+        "race_num": 5,
+        "room_id": 999000111,
+        "course_id": 10301,
+        "random_seed": 4242,
+        "own_gates": [2, 5, 8],
+        "room_info": {
+          "room_id": 999000111,
+          "race_instance_id": 600027,
+          "race_course_set": {
+            "id": 10301,
+            "distance": 1600,
+            "ground": 1
+          }
+        },
+        "race_horse_data_array": [
+          {
+            "frame_order": 1,
+            "card_id": 100101,
+            "chara_id": 1001,
+            "speed": 1200,
+            "stamina": 900,
+            "power": 1100,
+            "guts": 700,
+            "wiz": 950,
+            "running_style": 1,
+            "motivation": 5,
+            "team_id": 0,
+            "skill_array": [{"skill_id": 200011, "level": 1}],
+            "sub_weather": 0
+          },
+          {
+            "frame_order": 2,
+            "card_id": 100201,
+            "chara_id": 1002,
+            "speed": 1180,
+            "stamina": 920,
+            "power": 1050,
+            "guts": 720,
+            "wiz": 910,
+            "running_style": 2,
+            "motivation": 4,
+            "team_id": 1,
+            "skill_array": [{"skill_id": 200021, "level": 1}],
+            "sub_weather": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "loh_round",
+      "payload": {
+        "race_instance_id": 700012,
+        "own_gates": [1, 3],
+        "random_seed": -177312,
+        "round": 4,
+        "gained_league_score": 300,
+        "season": 2,
+        "weather": 1,
+        "ground_condition": 1,
+        "race_horse_data_array": [
+          {
+            "frame_order": 1,
+            "card_id": 100301,
+            "speed": 1350,
+            "stamina": 1000,
+            "power": 1200,
+            "guts": 800,
+            "wiz": 1050,
+            "running_style": 2,
+            "team_id": 1
+          },
+          {
+            "frame_order": 2,
+            "card_id": 100401,
+            "mob_id": 8001,
+            "speed": 900,
+            "stamina": 800,
+            "power": 850,
+            "guts": 600,
+            "wiz": 750,
+            "running_style": 3,
+            "team_id": 0
+          },
+          {
+            "frame_order": 3,
+            "card_id": 100501,
+            "speed": 1310,
+            "stamina": 990,
+            "power": 1150,
+            "guts": 790,
+            "wiz": 1010,
+            "running_style": 4,
+            "team_id": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "room_match_with_unknown_fields",
+      "payload": {
+        "room_id": 555777,
+        "course_id": 10606,
+        "random_seed": 884422,
+        "race_type": 3,
+        "race_horse_data_array": [
+          {
+            "frame_order": 1,
+            "card_id": 100601,
+            "speed": 1400,
+            "stamina": 1100,
+            "power": 1250,
+            "guts": 850,
+            "wiz": 1100,
+            "running_style": 1,
+            "jp_custom_attr": {"flag": true, "rank": 2}
+          },
+          {
+            "frame_order": 2,
+            "card_id": 100701,
+            "speed": 1380,
+            "stamina": 1080,
+            "power": 1210,
+            "guts": 830,
+            "wiz": 1070,
+            "running_style": 3
+          }
+        ]
+      }
+    },
+    {
+      "name": "team_trials_bundle",
+      "payload": {
+        "opponent": "Synthetic Rival",
+        "race_start_params_array": [
+          {
+            "course_id": 10101,
+            "random_seed": 1234,
+            "race_horse_data_array": [
+              {"frame_order": 1, "team_id": 1, "card_id": 100801, "speed": 1250},
+              {"frame_order": 2, "team_id": 2, "card_id": 100901, "speed": 1200}
+            ]
+          },
+          {
+            "course_id": 10504,
+            "random_seed": 5678,
+            "race_horse_data_array": [
+              {"frame_order": 1, "team_id": 1, "card_id": 101001, "speed": 1300},
+              {"frame_order": 2, "team_id": 2, "card_id": 101101, "speed": 1220}
+            ]
+          }
+        ],
+        "race_result_array": [
+          {"round": 1, "team_total_score": 81234},
+          {"round": 2, "team_total_score": 90456}
+        ]
+      }
+    }
+  ]
+}
