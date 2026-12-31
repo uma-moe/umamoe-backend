@@ -9,6 +9,7 @@ mod luck;
 mod population;
 mod profile_records;
 mod race_rooms;
+pub(crate) mod race_storage;
 mod rankings;
 #[cfg(test)]
 mod records_tests;
@@ -2054,15 +2055,57 @@ async fn delete_companion_data(
     .fetch_all(&state.db)
     .await?;
 
-    let replay_share_ids: Vec<String> = sqlx::query_scalar(
+    let mut replay_share_ids: Vec<String> = sqlx::query_scalar(
         "SELECT share_id FROM race_replays WHERE account_id = $1 AND share_id IS NOT NULL",
     )
     .bind(&account_id)
     .fetch_all(&state.db)
     .await?;
 
+    let races_table_exists: bool = sqlx::query_scalar("SELECT to_regclass('races') IS NOT NULL")
+        .fetch_one(&state.db)
+        .await?;
+    if races_table_exists {
+        let extra_share_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT share_id FROM races WHERE account_id = $1 AND share_id IS NOT NULL",
+        )
+        .bind(&account_id)
+        .fetch_all(&state.db)
+        .await?;
+        for share_id in extra_share_ids {
+            if !replay_share_ids.contains(&share_id) {
+                replay_share_ids.push(share_id);
+            }
+        }
+    }
+
     let mut tx = state.db.begin().await?;
     let mut deleted_postgres_rows = 0u64;
+
+    let race_setups_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('race_setups') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if race_setups_exists {
+        if races_table_exists {
+            let res = sqlx::query(
+                "DELETE FROM race_setups \
+                 WHERE replay_id IN (SELECT replay_id FROM races WHERE account_id = $1)",
+            )
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+            deleted_postgres_rows += res.rows_affected();
+        }
+        let res = sqlx::query(
+            "DELETE FROM race_setups \
+             WHERE replay_id IN (SELECT replay_id FROM race_replays WHERE account_id = $1)",
+        )
+        .bind(&account_id)
+        .execute(&mut *tx)
+        .await?;
+        deleted_postgres_rows += res.rows_affected();
+    }
 
     for sql in [
         "DELETE FROM companion_sync_prefs WHERE account_id = $1",
@@ -2097,6 +2140,7 @@ async fn delete_companion_data(
         "trainer_economy_captures",
         "companion_award_rankings",
         "companion_public_best_runs",
+        "races",
     ] {
         let exists = sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
             .bind(optional_table)
