@@ -343,11 +343,59 @@ async fn get_cm_results(
     Ok(Json(rows))
 }
 
-async fn cm_replay_recaps(
+pub(super) async fn cm_replay_recaps_with_tables(
     db: &sqlx::PgPool,
     account_id: &str,
+    use_new_tables: bool,
 ) -> Result<Vec<CmResultEntry>, sqlx::Error> {
-    let result = sqlx::query_as::<_, CmResultEntry>(
+    let sql = if use_new_tables {
+        r#"
+        WITH account_region AS (
+            SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
+            FROM (VALUES ('global'), ('jp')) AS server(region)
+            WHERE EXISTS (
+                SELECT 1 FROM trainer_inventory_sync i
+                WHERE i.account_id = $1 AND i.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM trainer_loh_results l
+                WHERE l.account_id = $1 AND l.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM training_runs t
+                WHERE t.account_id = $1 AND t.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM trainer_play_rewards p
+                WHERE p.account_id = $1 AND p.region = server.region
+            )
+        )
+        SELECT $1::varchar AS account_id,
+               r.cm_id,
+               (SELECT region FROM account_region) AS region,
+               COALESCE(r.round_no, 0)::smallint AS round_no,
+               ''::varchar AS league,
+               NULL::varchar AS group_id,
+               LEAST(COUNT(*) FILTER (WHERE r.won IS TRUE), 32767)::smallint AS wins,
+               LEAST(COUNT(*) FILTER (WHERE r.won IS FALSE), 32767)::smallint AS losses,
+               NULL::smallint AS final_rank,
+               '[]'::jsonb AS team_json,
+               MIN(r.recorded_at) AS recorded_at,
+               MAX(r.updated_at) AS updated_at
+        FROM races r
+        WHERE r.account_id = $1
+          AND r.race_kind IN ('cm', 'champions_meeting')
+          AND r.cm_id IS NOT NULL AND r.cm_id > 0
+          AND r.has_overview
+          AND r.won IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM trainer_cm_results t
+              WHERE t.account_id = r.account_id
+                AND t.cm_id = r.cm_id
+                AND (r.round_no IS NULL OR t.round_no = r.round_no)
+          )
+        GROUP BY r.cm_id, COALESCE(r.round_no, 0)
+        HAVING COUNT(*) FILTER (WHERE r.won IS NOT NULL) > 0
+        ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
+        "#
+    } else {
         r#"
         WITH account_region AS (
             SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
@@ -393,11 +441,13 @@ async fn cm_replay_recaps(
         GROUP BY r.cm_id, COALESCE(r.round_no, 0)
         HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
         ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
-        "#,
-    )
-    .bind(account_id)
-    .fetch_all(db)
-    .await;
+        "#
+    };
+
+    let result = sqlx::query_as::<_, CmResultEntry>(sql)
+        .bind(account_id)
+        .fetch_all(db)
+        .await;
 
     match result {
         Ok(rows) => Ok(rows),
@@ -408,6 +458,13 @@ async fn cm_replay_recaps(
         }
         Err(err) => Err(err),
     }
+}
+
+async fn cm_replay_recaps(
+    db: &sqlx::PgPool,
+    account_id: &str,
+) -> Result<Vec<CmResultEntry>, sqlx::Error> {
+    cm_replay_recaps_with_tables(db, account_id, race_storage::read_new_race_tables()).await
 }
 
 pub(super) async fn cm_account_results(
@@ -1640,6 +1697,106 @@ async fn remove_run(state: &AppState, run: &TrainingRunRow) -> Result<(), AppErr
     Ok(())
 }
 
+pub(super) async fn list_replays_with_tables(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    race_kind: Option<&str>,
+    cm_id: Option<i32>,
+    limit: i64,
+    offset: i64,
+    use_new_tables: bool,
+) -> Result<Vec<RaceReplayRow>, AppError> {
+    let rows = if use_new_tables {
+        let sql = format!(
+            "SELECT {}
+             FROM races r
+             WHERE r.account_id = $1
+               AND ($2::text IS NULL OR r.race_kind = $2 OR ($2 = 'cm' AND r.race_kind = 'champions_meeting'))
+               AND ($3::int IS NULL OR r.cm_id = $3)
+             ORDER BY r.recorded_at DESC
+             LIMIT $4 OFFSET $5",
+            race_storage::RACES_SELECT_COLUMNS
+        );
+        sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
+            .bind(account_id)
+            .bind(race_kind)
+            .bind(cm_id)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|row| row.into_race_replay_row(true))
+            .collect()
+    } else {
+        match sqlx::query_as::<_, RaceReplayRow>(
+            r#"
+            SELECT replay_id, account_id, race_kind, race_id, cm_id,
+                   round_no, race_num, room_id, course_id, random_seed,
+                   r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
+                   CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
+                              OR jsonb_typeof(summary) <> 'object' THEN summary
+                        ELSE summary || jsonb_build_object('overview', owner_overview)
+                   END AS summary,
+                   share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
+            FROM race_replays
+            WHERE account_id = $1
+              AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
+              AND ($3::int IS NULL OR cm_id = $3)
+            ORDER BY recorded_at DESC
+            LIMIT $4 OFFSET $5
+            "#,
+        )
+        .bind(account_id)
+        .bind(race_kind)
+        .bind(cm_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
+                sqlx::query_as::<_, RaceReplayRow>(
+                    r#"
+                    SELECT replay_id, account_id, race_kind, race_id, cm_id,
+                           r2_key, r2_size_bytes,
+                           CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
+                                      OR jsonb_typeof(summary) <> 'object' THEN summary
+                                ELSE summary || jsonb_build_object('overview', owner_overview)
+                           END AS summary,
+                           share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
+                    FROM race_replays
+                    WHERE account_id = $1
+                      AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
+                      AND ($3::int IS NULL OR cm_id = $3)
+                    ORDER BY recorded_at DESC
+                    LIMIT $4 OFFSET $5
+                    "#,
+                )
+                .bind(account_id)
+                .bind(race_kind)
+                .bind(cm_id)
+                .bind(limit)
+                .bind(offset)
+                .fetch_all(db)
+                .await?
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+
+    Ok(rows
+        .into_iter()
+        .map(|mut replay| {
+            replay.share_id =
+                (replay.visibility != "private").then(|| replay.replay_id.to_string());
+            verified_runs::describe_race(&mut replay);
+            replay
+        })
+        .collect())
+}
+
 async fn list_replays(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
@@ -1650,72 +1807,16 @@ async fn list_replays(
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
-
-    let rows = match sqlx::query_as::<_, RaceReplayRow>(
-        r#"
-        SELECT replay_id, account_id, race_kind, race_id, cm_id,
-               round_no, race_num, room_id, course_id, random_seed,
-               r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
-               CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
-                          OR jsonb_typeof(summary) <> 'object' THEN summary
-                    ELSE summary || jsonb_build_object('overview', owner_overview)
-               END AS summary,
-               share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
-        FROM race_replays
-        WHERE account_id = $1
-          AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
-          AND ($3::int IS NULL OR cm_id = $3)
-        ORDER BY recorded_at DESC
-        LIMIT $4 OFFSET $5
-        "#,
+    let rows = list_replays_with_tables(
+        &state.db,
+        &account_id,
+        query.race_kind.as_deref(),
+        query.cm_id,
+        limit,
+        offset,
+        race_storage::read_new_race_tables(),
     )
-    .bind(&account_id)
-    .bind(query.race_kind.clone())
-    .bind(query.cm_id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-            sqlx::query_as::<_, RaceReplayRow>(
-                r#"
-                SELECT replay_id, account_id, race_kind, race_id, cm_id,
-                       r2_key, r2_size_bytes,
-                       CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
-                                  OR jsonb_typeof(summary) <> 'object' THEN summary
-                            ELSE summary || jsonb_build_object('overview', owner_overview)
-                       END AS summary,
-                       share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
-                FROM race_replays
-                WHERE account_id = $1
-                  AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
-                  AND ($3::int IS NULL OR cm_id = $3)
-                ORDER BY recorded_at DESC
-                LIMIT $4 OFFSET $5
-                "#,
-            )
-            .bind(&account_id)
-            .bind(query.race_kind)
-            .bind(query.cm_id)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&state.db)
-            .await?
-        }
-        Err(err) => return Err(err.into()),
-    };
-
-    let rows = rows
-        .into_iter()
-        .map(|mut replay| {
-            replay.share_id =
-                (replay.visibility != "private").then(|| replay.replay_id.to_string());
-            verified_runs::describe_race(&mut replay);
-            replay
-        })
-        .collect();
+    .await?;
 
     Ok(Json(rows))
 }
@@ -1968,19 +2069,9 @@ async fn export_companion_data(
     .fetch_all(&state.db)
     .await?;
 
-    let race_replays = sqlx::query_as::<_, RaceReplayRow>(
-        r#"
-        SELECT replay_id, account_id, race_kind, race_id, cm_id,
-               r2_key, r2_size_bytes, summary, share_id, visibility,
-               redact_trainer, recorded_at, created_at, updated_at
-        FROM race_replays
-        WHERE account_id = $1
-        ORDER BY recorded_at DESC
-        "#,
-    )
-    .bind(&account_id)
-    .fetch_all(&state.db)
-    .await?;
+    let race_replays =
+        export_replays_with_tables(&state.db, &account_id, race_storage::read_new_race_tables())
+            .await?;
 
     let analytics_rollup = sqlx::query_as::<_, AnalyticsRollupRow>(
         r#"
@@ -2565,11 +2656,63 @@ struct OwnedReplayWithSetup {
     setup_json: Option<serde_json::Value>,
 }
 
-async fn fetch_owned_replay_with_setup(
+pub(super) async fn export_replays_with_tables(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    use_new_tables: bool,
+) -> Result<Vec<RaceReplayRow>, AppError> {
+    if use_new_tables {
+        let sql = format!(
+            "SELECT {} FROM races r WHERE r.account_id = $1 ORDER BY r.recorded_at DESC",
+            race_storage::RACES_SELECT_COLUMNS
+        );
+        return Ok(sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
+            .bind(account_id)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(race_storage::RaceFromRacesRow::into_export_race_replay_row)
+            .collect());
+    }
+    Ok(sqlx::query_as::<_, RaceReplayRow>(
+        r#"
+        SELECT replay_id, account_id, race_kind, race_id, cm_id,
+               r2_key, r2_size_bytes, summary, share_id, visibility,
+               redact_trainer, recorded_at, created_at, updated_at
+        FROM race_replays
+        WHERE account_id = $1
+        ORDER BY recorded_at DESC
+        "#,
+    )
+    .bind(account_id)
+    .fetch_all(db)
+    .await?)
+}
+
+pub(super) async fn fetch_owned_replay_with_setup_tables(
     db: &sqlx::PgPool,
     account_id: &str,
     replay_id: Uuid,
+    use_new_tables: bool,
 ) -> Result<(RaceReplayRow, Option<serde_json::Value>), AppError> {
+    if use_new_tables {
+        let sql = format!(
+            "SELECT {} FROM races r WHERE r.account_id = $1 AND r.replay_id = $2",
+            race_storage::RACES_SELECT_COLUMNS
+        );
+        let row = sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
+            .bind(account_id)
+            .bind(replay_id)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
+        let replay = row.into_race_replay_row(false);
+        let setup_json = race_storage::load_race_setup(db, replay_id)
+            .await
+            .map_err(|e| AppError::DatabaseError(format!("Corrupt race setup: {e}")))?;
+        return Ok((replay, setup_json));
+    }
+
     let entry = match sqlx::query_as::<_, OwnedReplayWithSetup>(
         r#"
         SELECT replay_id, account_id, race_kind, race_id, cm_id,
@@ -2611,6 +2754,20 @@ async fn fetch_owned_replay_with_setup(
     .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
 
     Ok((entry.replay, entry.setup_json))
+}
+
+async fn fetch_owned_replay_with_setup(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    replay_id: Uuid,
+) -> Result<(RaceReplayRow, Option<serde_json::Value>), AppError> {
+    fetch_owned_replay_with_setup_tables(
+        db,
+        account_id,
+        replay_id,
+        race_storage::read_new_race_tables(),
+    )
+    .await
 }
 
 async fn fetch_owned_replay(

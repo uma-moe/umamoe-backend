@@ -1,16 +1,212 @@
 #![allow(dead_code)]
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::collections::HashSet;
 use std::io::Read;
+use uuid::Uuid;
+
+use crate::models::companion::RaceReplayRow;
 
 pub(crate) const SETUP_FORMAT_ZSTD: i16 = 1;
 pub(crate) const SETUP_ZSTD_LEVEL: i32 = 5;
 pub(crate) const RACE_DICTIONARY_BYTES: usize = 112_640;
+const READ_NEW_RACE_TABLES_ENV: &str = "READ_NEW_RACE_TABLES";
 const MAX_SETUP_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_DICT_SAMPLE_LIMIT: i64 = 5_000;
+
+pub(crate) fn read_new_race_tables_from(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|val| val.eq_ignore_ascii_case("true") || val == "1")
+}
+
+pub(crate) fn read_new_race_tables() -> bool {
+    read_new_race_tables_from(std::env::var(READ_NEW_RACE_TABLES_ENV).ok().as_deref())
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct RaceSetupWithDictRow {
+    pub format: i16,
+    pub dictionary_id: Option<i16>,
+    pub setup: Vec<u8>,
+    pub dict_data: Option<Vec<u8>>,
+}
+
+pub(crate) async fn load_race_setup(db: &PgPool, replay_id: Uuid) -> anyhow::Result<Option<Value>> {
+    let row: Option<RaceSetupWithDictRow> = sqlx::query_as(
+        "SELECT rs.format, rs.dictionary_id, rs.setup, rd.data AS dict_data
+         FROM race_setups rs
+         LEFT JOIN race_dictionaries rd ON rd.dictionary_id = rs.dictionary_id
+         WHERE rs.replay_id = $1",
+    )
+    .bind(replay_id)
+    .fetch_optional(db)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let setup_row = RaceSetupRow {
+        format: row.format,
+        dictionary_id: row.dictionary_id,
+        setup: row.setup,
+    };
+    unpack_setup(&setup_row, row.dict_data.as_deref()).map(Some)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct RaceFromRacesRow {
+    pub replay_id: Uuid,
+    pub account_id: String,
+    pub race_kind: String,
+    pub race_id: Option<i64>,
+    pub cm_id: Option<i32>,
+    pub round_no: Option<i16>,
+    pub race_num: Option<i16>,
+    pub room_id: Option<i64>,
+    pub course_id: Option<i32>,
+    pub random_seed: Option<i32>,
+    pub r2_key: Option<String>,
+    pub r2_size_bytes: Option<i64>,
+    pub sim_status: Option<String>,
+    pub signed: bool,
+    pub race_findings: Option<Vec<String>>,
+    pub race_confirmed: bool,
+    pub auto_shared: bool,
+    pub share_id: Option<String>,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub recorded_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub has_overview: bool,
+    pub race_instance_id: Option<i32>,
+    pub distance: Option<i16>,
+    pub runner_count: Option<i16>,
+    pub won: Option<bool>,
+    pub best_rank: Option<i16>,
+    pub best_card_id: Option<i32>,
+    pub winner_card_id: Option<i32>,
+    pub margin_ms: Option<i32>,
+    pub average_finish_ms: Option<i32>,
+    pub lineup_card_ids: Option<Vec<i32>>,
+    pub lineup_ranks: Option<Vec<Option<i16>>>,
+    pub rounds: Option<i16>,
+    pub total_score: Option<i64>,
+    pub own_gates: Option<Vec<i16>>,
+    pub extra: Option<Value>,
+}
+
+impl RaceFromRacesRow {
+    pub(crate) fn rebuilt_fields(&self) -> RaceRebuiltFields {
+        RaceRebuiltFields {
+            cm_id: self.cm_id,
+            round_no: self.round_no,
+            race_num: self.race_num,
+            room_id: self.room_id,
+            course_id: self.course_id,
+            random_seed: self.random_seed,
+            has_overview: self.has_overview,
+            race_instance_id: self.race_instance_id,
+            distance: self.distance,
+            runner_count: self.runner_count,
+            won: self.won,
+            best_rank: self.best_rank,
+            best_card_id: self.best_card_id,
+            winner_card_id: self.winner_card_id,
+            margin_ms: self.margin_ms,
+            average_finish_ms: self.average_finish_ms,
+            lineup_card_ids: self.lineup_card_ids.clone(),
+            lineup_ranks: self.lineup_ranks.clone(),
+            rounds: self.rounds,
+            total_score: self.total_score,
+            own_gates: self.own_gates.clone(),
+            extra: self.extra.clone(),
+        }
+    }
+
+    pub(crate) fn into_race_replay_row(self, include_overview: bool) -> RaceReplayRow {
+        let fields = self.rebuilt_fields();
+        let summary = if include_overview {
+            rebuild_summary_with_overview(&fields)
+        } else {
+            rebuild_summary(&fields)
+        };
+        RaceReplayRow {
+            replay_id: self.replay_id,
+            account_id: self.account_id,
+            race_kind: self.race_kind,
+            race_id: self.race_id,
+            cm_id: self.cm_id,
+            round_no: self.round_no,
+            race_num: self.race_num,
+            room_id: self.room_id,
+            course_id: self.course_id,
+            random_seed: self.random_seed,
+            r2_key: self.r2_key,
+            r2_size_bytes: self.r2_size_bytes,
+            sim_status: self.sim_status,
+            signed: self.signed,
+            race_findings: self.race_findings,
+            race_confirmed: self.race_confirmed,
+            verification: None,
+            verification_reason: None,
+            summary,
+            auto_shared: self.auto_shared,
+            share_id: self.share_id,
+            visibility: self.visibility,
+            redact_trainer: self.redact_trainer,
+            recorded_at: self.recorded_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    pub(crate) fn into_export_race_replay_row(self) -> RaceReplayRow {
+        let fields = self.rebuilt_fields();
+        RaceReplayRow {
+            replay_id: self.replay_id,
+            account_id: self.account_id,
+            race_kind: self.race_kind,
+            race_id: self.race_id,
+            cm_id: self.cm_id,
+            round_no: None,
+            race_num: None,
+            room_id: None,
+            course_id: None,
+            random_seed: None,
+            r2_key: self.r2_key,
+            r2_size_bytes: self.r2_size_bytes,
+            sim_status: None,
+            signed: false,
+            race_findings: None,
+            race_confirmed: false,
+            verification: None,
+            verification_reason: None,
+            summary: rebuild_summary(&fields),
+            auto_shared: false,
+            share_id: self.share_id,
+            visibility: self.visibility,
+            redact_trainer: self.redact_trainer,
+            recorded_at: self.recorded_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+pub(crate) const RACES_SELECT_COLUMNS: &str =
+    "r.replay_id, r.account_id, r.race_kind, r.race_id, r.cm_id,
+       r.round_no, r.race_num, r.room_id, r.course_id, r.random_seed,
+       r.recording_key AS r2_key, r.recording_bytes AS r2_size_bytes,
+       r.sim_status, r.signed, r.race_findings, r.race_confirmed,
+       r.auto_shared, r.share_id, r.visibility, r.redact_trainer,
+       r.recorded_at, r.created_at, r.updated_at,
+       r.has_overview, r.race_instance_id, r.distance, r.runner_count, r.won,
+       r.best_rank, r.best_card_id, r.winner_card_id, r.margin_ms, r.average_finish_ms,
+       r.lineup_card_ids, r.lineup_ranks, r.rounds, r.total_score, r.own_gates, r.extra";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct RaceSetupRow {
@@ -313,6 +509,20 @@ pub(crate) fn rebuild_overview(row: &RaceRebuiltFields) -> Option<Value> {
     Some(Value::Object(map))
 }
 
+pub(crate) fn rebuild_summary_with_overview(row: &RaceRebuiltFields) -> Value {
+    let mut summary = rebuild_summary(row);
+    let Some(overview) = rebuild_overview(row) else {
+        return summary;
+    };
+    if overview.as_object().is_some_and(|m| m.is_empty()) {
+        return summary;
+    }
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("overview".into(), overview);
+    }
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +694,7 @@ mod tests {
             include_str!("../../../migrations/20261207030000_add_inventory_source.sql"),
             include_str!("../../../migrations/20261223000000_cm_win_rates.sql"),
             include_str!("../../../migrations/20261223000002_replay_overviews.sql"),
+            include_str!("../../../migrations/20261223000005_cm_mood_draws.sql"),
             include_str!(
                 "../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
             ),
@@ -721,6 +932,420 @@ mod tests {
                 .await?;
         assert_eq!(races_left, 0);
         assert_eq!(setups_left, 0);
+
+        schema.drop().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_new_race_tables_defaults_off_and_rebuilds_summary_with_overview() {
+        assert!(!read_new_race_tables_from(None));
+        assert!(!read_new_race_tables_from(Some("")));
+        assert!(!read_new_race_tables_from(Some("false")));
+        assert!(!read_new_race_tables_from(Some("0")));
+        assert!(read_new_race_tables_from(Some("true")));
+        assert!(read_new_race_tables_from(Some("TRUE")));
+        assert!(read_new_race_tables_from(Some("1")));
+
+        let fields = RaceRebuiltFields {
+            cm_id: Some(25),
+            round_no: Some(1),
+            race_num: Some(2),
+            room_id: None,
+            course_id: Some(10301),
+            random_seed: Some(42),
+            has_overview: true,
+            race_instance_id: Some(10301),
+            distance: Some(1600),
+            runner_count: Some(9),
+            won: Some(true),
+            best_rank: Some(1),
+            best_card_id: Some(100101),
+            winner_card_id: Some(100101),
+            margin_ms: Some(120),
+            average_finish_ms: Some(95120),
+            lineup_card_ids: Some(vec![100101, 100201]),
+            lineup_ranks: Some(vec![Some(1), Some(2)]),
+            rounds: None,
+            total_score: None,
+            own_gates: Some(vec![1, 4, 7]),
+            extra: None,
+        };
+        let combined = rebuild_summary_with_overview(&fields);
+        assert_eq!(combined["cm_id"], 25);
+        assert_eq!(combined["overview"]["won"], true);
+        assert_eq!(combined["overview"]["course_id"], 10301);
+        assert_eq!(
+            combined["overview"]["lineup_card_ids"],
+            json!([100101, 100201])
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn races_read_cutover_parity_end_to_end() -> anyhow::Result<()> {
+        use crate::handlers::companion::{
+            cm_replay_recaps_with_tables, cm_win_rates, competition_logs,
+            export_replays_with_tables, fetch_owned_replay_with_setup_tables,
+            list_replays_with_tables, profile_records, race_backfill, race_rooms, replay_shares,
+        };
+        use crate::handlers::test_support::insert_user;
+        use crate::models::region::Region;
+
+        let schema = TestSchema::create().await?;
+        let db = &schema.db;
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS trainer (account_id VARCHAR(255) PRIMARY KEY, name TEXT);",
+            "CREATE TABLE IF NOT EXISTS team_stadium (
+                 trainer_id VARCHAR(255), trained_chara_id INT, card_id BIGINT, scenario_id INT,
+                 speed INT, stamina INT, power INT, guts INT, wiz INT, rank_score INT
+             );",
+            include_str!("../../../migrations/20261202000001_add_companion_tables.sql"),
+            include_str!(
+                "../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+            ),
+            include_str!("../../../migrations/20261207000000_add_trainer_trainees.sql"),
+            include_str!("../../../migrations/20261207030000_add_inventory_source.sql"),
+            include_str!("../../../migrations/20261223000000_cm_win_rates.sql"),
+            include_str!("../../../migrations/20261223000002_replay_overviews.sql"),
+            include_str!("../../../migrations/20261223000005_cm_mood_draws.sql"),
+            include_str!(
+                "../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+            ),
+            include_str!(
+                "../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+            ),
+            include_str!("../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"),
+            include_str!("../../../migrations/20261223020003_idx_race_replays_cm_slot.sql"),
+            include_str!("../../../migrations/20261223020004_record_sharing.sql"),
+            include_str!("../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+            include_str!("../../../migrations/20261227000001_signed_companion_records.sql"),
+            include_str!("../../../migrations/20261227110000_race_checks.sql"),
+            include_str!("../../../migrations/20261231000000_races_and_race_setups.sql"),
+            include_str!("../../../migrations/20261231000001_reset_matched_unverifiable_replays.sql"),
+            include_str!("../../../migrations/20261231020000_storage_copy_tables.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(db).await?;
+        }
+
+        let account = "123456789012";
+        let viewer_user_id = insert_user(db, "owner").await?;
+        let stranger_user_id = insert_user(db, "stranger").await?;
+        sqlx::query("INSERT INTO trainer (account_id, name) VALUES ($1, 'OwnerName')")
+            .bind(account)
+            .execute(db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO linked_accounts (user_id, account_id, verification_status, verification_method)
+             VALUES ($1, $2, 'verified', 'comment')",
+        )
+        .bind(viewer_user_id)
+        .bind(account)
+        .execute(db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO companion_sessions (user_id, device_name, token_prefix, token_hash, scopes, last_used_at)
+             VALUES ($1, 'pc', 'uma_s_01', $2, ARRAY['companion:ingest'], NOW())",
+        )
+        .bind(viewer_user_id)
+        .bind("01".repeat(32))
+        .execute(db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO training_runs (run_id, account_id, region, run_mode, status, scenario_id, has_turn_log, turn_count, r2_key)
+             VALUES ($1, $2, 'global', 'independent', 'completed', 4, FALSE, 0, 'u/123456789012/runs/independent/2026-12/meta.json.gz')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        let cm_verified_id = Uuid::new_v4();
+        let cm_private_id = Uuid::new_v4();
+        let room_id_1 = Uuid::new_v4();
+        let room_id_2 = Uuid::new_v4();
+
+        let setup_cm = json!({
+            "course_id": 10301,
+            "random_seed": 777,
+            "race_horse_data_array": [{"frame_order": 1, "card_id": 100101}]
+        });
+        let setup_private = json!({
+            "course_id": 10401,
+            "random_seed": 888,
+            "race_horse_data_array": [{"frame_order": 2, "card_id": 100201}]
+        });
+
+        sqlx::query(
+            "INSERT INTO race_replays (
+                 replay_id, account_id, race_kind, cm_id, round_no, race_num,
+                 course_id, random_seed, summary, owner_overview, setup_json,
+                 sim_status, signed, race_confirmed, visibility, redact_trainer,
+                 sharing_decided, share_id, recorded_at, created_at, updated_at
+             ) VALUES (
+                 $1, $2, 'cm', 30, 1, 1,
+                 10301, 777,
+                 '{\"cm_id\":30,\"round_no\":1,\"race_num\":1,\"own_gates\":[1,4,7]}'::jsonb,
+                 '{\"won\":true,\"course_id\":10301,\"best_rank\":1,\"lineup_card_ids\":[100101,100201],\"lineup_ranks\":[1,2]}'::jsonb,
+                 $3, 'verified', TRUE, TRUE, 'public', FALSE,
+                 TRUE, 'share-cm-30',
+                 date_trunc('second', NOW()) - INTERVAL '10 minutes',
+                 date_trunc('second', NOW()) - INTERVAL '10 minutes',
+                 date_trunc('second', NOW()) - INTERVAL '10 minutes'
+             )",
+        )
+        .bind(cm_verified_id)
+        .bind(account)
+        .bind(&setup_cm)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO race_replays (
+                 replay_id, account_id, race_kind, cm_id, round_no, race_num,
+                 course_id, random_seed, summary, owner_overview, setup_json,
+                 sim_status, signed, visibility, redact_trainer, sharing_decided,
+                 recorded_at, created_at, updated_at
+             ) VALUES (
+                 $1, $2, 'cm', 30, 1, 2,
+                 10401, 888,
+                 '{\"cm_id\":30,\"round_no\":1,\"race_num\":2}'::jsonb,
+                 '{\"won\":false,\"course_id\":10401,\"best_rank\":3}'::jsonb,
+                 $3, 'mismatch', TRUE, 'private', TRUE, TRUE,
+                 date_trunc('second', NOW()) - INTERVAL '5 minutes',
+                 date_trunc('second', NOW()) - INTERVAL '5 minutes',
+                 date_trunc('second', NOW()) - INTERVAL '5 minutes'
+             )",
+        )
+        .bind(cm_private_id)
+        .bind(account)
+        .bind(&setup_private)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO race_replays (
+                 replay_id, account_id, race_kind, race_room, race_print,
+                 sim_status, race_confirmed, race_findings, visibility, sharing_decided,
+                 recorded_at, created_at, updated_at
+             ) VALUES
+             (
+                 $1, $3, 'room_match', 'room-a'::bytea, 'print-good'::bytea,
+                 'verified', TRUE, '{}', 'public', TRUE,
+                 date_trunc('second', NOW()) - INTERVAL '2 minutes',
+                 date_trunc('second', NOW()) - INTERVAL '2 minutes',
+                 date_trunc('second', NOW()) - INTERVAL '2 minutes'
+             ),
+             (
+                 $2, '999999', 'room_match', 'room-a'::bytea, 'print-bad'::bytea,
+                 'mismatch', TRUE, '{}', 'public', TRUE,
+                 date_trunc('second', NOW()) - INTERVAL '1 minute',
+                 date_trunc('second', NOW()) - INTERVAL '1 minute',
+                 date_trunc('second', NOW()) - INTERVAL '1 minute'
+             )",
+        )
+        .bind(room_id_1)
+        .bind(room_id_2)
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        let runners_json = Value::Array(
+            (1..=9)
+                .map(|g| {
+                    json!({
+                        "frame_order": g,
+                        "card_id": 100101 + g - 1,
+                        "chara_id": 1001,
+                        "team_id": (g - 1) % 3 + 1,
+                        "is_self": g <= 3,
+                        "rank": g,
+                        "running_style": 2
+                    })
+                })
+                .collect(),
+        );
+        sqlx::query(
+            "INSERT INTO trainer_cm_win_rates (
+                 account_id, user_id, cm_id, round_no, race_num, replay_id,
+                 team_wins, runs, won, runners
+             ) VALUES ($1, $2, 30, 1, 1, $3, 600, 1000, TRUE, $4)",
+        )
+        .bind(account)
+        .bind(viewer_user_id)
+        .bind(cm_verified_id)
+        .bind(&runners_json)
+        .execute(db)
+        .await?;
+
+        let outcome = race_backfill::process_batch_with_limit(db, None, None, 200).await?;
+        assert!(matches!(
+            outcome,
+            race_backfill::BackfillBatchOutcome::Processed(4)
+        ));
+
+        let old_list = list_replays_with_tables(db, account, None, None, 50, 0, false).await?;
+        let new_list = list_replays_with_tables(db, account, None, None, 50, 0, true).await?;
+        assert_eq!(json!(old_list), json!(new_list));
+        assert_eq!(old_list.len(), 3);
+
+        let (old_detail, old_setup) =
+            fetch_owned_replay_with_setup_tables(db, account, cm_verified_id, false).await?;
+        let (new_detail, new_setup) =
+            fetch_owned_replay_with_setup_tables(db, account, cm_verified_id, true).await?;
+        assert_eq!(json!(old_detail), json!(new_detail));
+        assert_eq!(old_setup, new_setup);
+        assert_eq!(new_setup, Some(setup_cm.clone()));
+
+        let old_export = export_replays_with_tables(db, account, false).await?;
+        let new_export = export_replays_with_tables(db, account, true).await?;
+        assert_eq!(json!(old_export), json!(new_export));
+
+        let old_recaps = cm_replay_recaps_with_tables(db, account, false).await?;
+        let new_recaps = cm_replay_recaps_with_tables(db, account, true).await?;
+        assert_eq!(json!(old_recaps), json!(new_recaps));
+
+        let old_share_pub =
+            replay_shares::fetch_shareable_with_tables(db, "share-cm-30", stranger_user_id, false)
+                .await?
+                .unwrap();
+        let new_share_pub =
+            replay_shares::fetch_shareable_with_tables(db, "share-cm-30", stranger_user_id, true)
+                .await?
+                .unwrap();
+        assert_eq!(json!(old_share_pub.row), json!(new_share_pub.row));
+        assert_eq!(old_share_pub.setup_json, new_share_pub.setup_json);
+        assert!(replay_shares::fetch_shareable_with_tables(
+            db,
+            &cm_private_id.to_string(),
+            stranger_user_id,
+            true,
+        )
+        .await?
+        .is_none());
+        assert!(replay_shares::fetch_shareable_with_tables(
+            db,
+            &cm_private_id.to_string(),
+            viewer_user_id,
+            true,
+        )
+        .await?
+        .is_some());
+
+        let old_profile =
+            profile_records::replays_with_tables(db, account, None, None, 50, 0, false).await?;
+        let new_profile =
+            profile_records::replays_with_tables(db, account, None, None, 50, 0, true).await?;
+        assert_eq!(old_profile, new_profile);
+
+        let old_events =
+            competition_logs::cm_events_with_tables(db, Some(Region::Global), false).await?;
+        let new_events =
+            competition_logs::cm_events_with_tables(db, Some(Region::Global), true).await?;
+        assert_eq!(old_events, new_events);
+        assert_eq!(new_events, vec![30]);
+
+        let filter = competition_logs::Filter {
+            kind: competition_logs::Competition::Cm,
+            region: Some(Region::Global),
+            event: Some(30),
+            trainer: None,
+            finalists: false,
+            offset: 0,
+            limit: Some(26),
+        };
+        let old_fast =
+            competition_logs::fast_cm_reports_with_tables(db, &filter, None, None, 26, false)
+                .await?
+                .unwrap();
+        let new_fast =
+            competition_logs::fast_cm_reports_with_tables(db, &filter, None, None, 26, true)
+                .await?
+                .unwrap();
+        assert_eq!(old_fast, new_fast);
+        let old_fallback =
+            competition_logs::fallback_cm_reports_with_tables(db, &filter, None, None, 26, false)
+                .await?;
+        let new_fallback =
+            competition_logs::fallback_cm_reports_with_tables(db, &filter, None, None, 26, true)
+                .await?;
+        assert_eq!(old_fallback, new_fallback);
+
+        let old_outcomes =
+            cm_win_rates::outcomes_with_tables(db, account, Some(30), stranger_user_id, false)
+                .await?;
+        let new_outcomes =
+            cm_win_rates::outcomes_with_tables(db, account, Some(30), stranger_user_id, true)
+                .await?;
+        assert_eq!(json!(old_outcomes), json!(new_outcomes));
+
+        type PendingRow = (
+            String,
+            i32,
+            i16,
+            i16,
+            serde_json::Value,
+            Option<Uuid>,
+            Option<String>,
+            Option<serde_json::Value>,
+            DateTime<Utc>,
+            Uuid,
+        );
+        let pending_old: Vec<PendingRow> = sqlx::query_as(include_str!("cm_win_rates/pending.sql"))
+            .bind("")
+            .bind(0_i32)
+            .bind(0_i16)
+            .bind(0_i16)
+            .bind(false)
+            .bind(Uuid::nil())
+            .bind(None::<DateTime<Utc>>)
+            .fetch_all(db)
+            .await?;
+        let pending_new_rows: Vec<PendingRow> =
+            sqlx::query_as(include_str!("cm_win_rates/pending_races.sql"))
+                .bind("")
+                .bind(0_i32)
+                .bind(0_i16)
+                .bind(0_i16)
+                .bind(false)
+                .bind(Uuid::nil())
+                .bind(None::<DateTime<Utc>>)
+                .fetch_all(db)
+                .await?;
+        assert_eq!(pending_old.len(), 1);
+        assert_eq!(pending_new_rows.len(), 1);
+        assert_eq!(pending_old[0].0, pending_new_rows[0].0);
+        assert_eq!(pending_old[0].1, pending_new_rows[0].1);
+        assert_eq!(pending_old[0].2, pending_new_rows[0].2);
+        assert_eq!(pending_old[0].3, pending_new_rows[0].3);
+        assert_eq!(pending_old[0].4, pending_new_rows[0].4);
+        assert_eq!(pending_old[0].5, Some(cm_private_id));
+        assert_eq!(pending_new_rows[0].5, Some(cm_private_id));
+        assert_eq!(pending_old[0].8, pending_new_rows[0].8);
+        assert_eq!(pending_old[0].9, pending_new_rows[0].9);
+
+        race_rooms::settle_with_tables(db, room_id_1, true).await?;
+        let (conf_1, findings_1, conf_2, findings_2): (
+            bool,
+            Option<Vec<String>>,
+            bool,
+            Option<Vec<String>>,
+        ) = sqlx::query_as(
+            "SELECT r1.race_confirmed, r1.race_findings, r2.race_confirmed, r2.race_findings
+                 FROM races r1, races r2
+                 WHERE r1.replay_id = $1 AND r2.replay_id = $2",
+        )
+        .bind(room_id_1)
+        .bind(room_id_2)
+        .fetch_one(db)
+        .await?;
+        assert!(conf_1);
+        assert_eq!(findings_1.unwrap_or_default(), Vec::<String>::new());
+        assert!(!conf_2);
+        assert_eq!(
+            findings_2.unwrap_or_default(),
+            vec!["room_differs".to_string()]
+        );
 
         schema.drop().await?;
         Ok(())
