@@ -454,6 +454,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(companion::process_replay_overviews(state.clone()));
         tokio::spawn(companion::check_runs(state.clone()));
         tokio::spawn(companion::abandon_stale_runs(pool.clone()));
+        tokio::spawn(companion::backfill_races(state.clone()));
     }
     if user_writes_disabled || db_background_jobs_disabled {
         warn!(
