@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 #[derive(Default, Deserialize)]
@@ -92,24 +92,14 @@ pub(super) const FULL_REPLAY: &str = r#"
     r.share_scope = 'full_replay' AND r.has_turn_log AND r.turn_count > 0 AND r.run_mode = 'manual'
 "#;
 
-// Keep the browser and the best-per-trainer board on the same deck formats and filters.
-pub(super) const INDEXED_LOG_FILTERS: &str = r#"
-    ($2::text IS NULL OR r.region = $2)
-    AND ($3::int IS NULL OR r.scenario_id = $3)
-    AND ($4::int IS NULL OR r.card_id = $4)
-    AND ($5::text IS NULL OR t.name ~* $5)
-    AND ($8::int IS NULL OR r.deck_card_ids @> ARRAY[$8::int])
-"#;
-
+// The `@>` of `intarray` cannot use the index, so the built-in one is written out.
 pub(super) const LOG_FILTERS: &str = r#"
     ($2::text IS NULL OR r.region = $2)
     AND ($3::int IS NULL OR r.scenario_id = $3)
     AND ($4::int IS NULL OR r.card_id = $4)
     AND ($5::text IS NULL OR t.name ~* $5)
-    AND ($8::int IS NULL OR r.deck @> jsonb_build_array($8::int)
-        OR r.deck @> jsonb_build_array(jsonb_build_object('card_id', $8::int))
-        OR r.deck @> jsonb_build_array(jsonb_build_object('support_card_id', $8::int))
-        OR r.deck @> jsonb_build_array(jsonb_build_object('id', $8::int)))
+    AND ($8::int IS NULL OR r.deck_card_ids OPERATOR(pg_catalog.@>) ARRAY[$8::int])
+    AND ($10::text[] IS NULL OR r.account_id = ANY($10))
 "#;
 
 // The veteran and its captured deck share the same visibility gate. The roster can change later.
@@ -350,6 +340,13 @@ enum Listing<'a> {
     Owner(&'a str),
 }
 
+const PAGE_SIZE: i64 = 26;
+const ROLLING_RUNS: i64 = 100;
+// With more trainers of that name, the newest logs are searched by name instead.
+const MAX_NAMED_TRAINERS: usize = 200;
+
+// Only the filters in use become part of the query. Each list then follows an index in its own
+// order and stops after one page, however many runs there are.
 async fn list(
     db: &PgPool,
     query: LogFilter,
@@ -361,90 +358,120 @@ async fn list(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(name_search::name_contains_regex);
-
-    let rolling = matches!(listing, Listing::RollingLuck(_));
-    let (owner, public_trainer) = match listing {
-        Listing::Community => (None, None),
-        Listing::Trainer(account_id) | Listing::RollingLuck(account_id) => (None, Some(account_id)),
-        Listing::Owner(account_id) => (Some(account_id), None),
+    let regions = match query.region {
+        Some(region) => vec![region],
+        None => vec![Region::Global, Region::Jp],
+    };
+    let is_owner = matches!(listing, Listing::Owner(_));
+    let is_rolling = matches!(listing, Listing::RollingLuck(_));
+    let limit = if is_rolling { ROLLING_RUNS } else { PAGE_SIZE };
+    let offset = i64::from(query.offset);
+    let order = if query.best {
+        "r.rank_score DESC, r.completed_at DESC, r.run_id"
+    } else {
+        "r.completed_at DESC, r.run_id"
     };
 
-    // Resolve veteran builds only for the selected page of eligible logs.
-    let order = "CASE WHEN $6 THEN r.rank_score END DESC NULLS LAST, r.completed_at DESC NULLS LAST, r.run_id";
-    let build_sql = |filters: &str, score_cols: &str| {
-        format!(
-            r#"
-            WITH page AS (
-                SELECT r.*, t.name, {VETERAN_VISIBLE} AS show_build,
-                       ($1::text IS NOT NULL OR ({FULL_REPLAY})) AS can_view_log
+    let mut sql = QueryBuilder::<Postgres>::new(
+        "WITH page AS (
+            SELECT r.* FROM unnest(",
+    );
+    sql.push_bind(regions);
+    sql.push(
+        "::text[]) area(region)
+            CROSS JOIN LATERAL (
+                SELECT r.run_id, r.rank_score, r.completed_at
                 FROM training_runs r
-                LEFT JOIN trainer t ON t.account_id = r.account_id
                 LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
                 LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-                WHERE r.status = 'completed'
-                  AND (($1 IS NOT NULL AND r.account_id = $1 AND r.has_turn_log
-                        AND r.turn_count > 0 AND r.run_mode = 'manual')
-                       OR ($1 IS NULL AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER}
-                           AND (($9::text IS NULL AND {FULL_REPLAY}) OR r.account_id = $9)))
-                  AND {filters}
-                ORDER BY {order}
-                LIMIT (CASE WHEN $10::boolean THEN 100 ELSE 26 END) OFFSET $7
-            )
-            SELECT r.run_id::text AS reference,
-                   CASE WHEN $1 IS NULL THEN r.account_id END AS account_id,
-                   r.run_mode, r.can_view_log AS has_turn_log,
-                   CASE WHEN $1 IS NOT NULL THEN r.visibility END AS visibility,
-                   CASE WHEN $1 IS NOT NULL AND r.visibility <> 'private' THEN r.run_id::text END AS share_id,
-                   CASE WHEN $1 IS NOT NULL THEN r.share_scope END AS share_scope,
-                   CASE WHEN $1 IS NOT NULL THEN r.redact_trainer END AS redact_trainer,
-                   r.name, r.card_id, r.scenario_id, r.region, r.rank_score, r.turn_count, r.completed_at,
-                   CASE WHEN $10 THEN r.sparks END AS sparks,
-                   r.final_stats, r.deck, {score_cols}build.*
-            FROM page r
-            {BUILD_JOIN} ON r.show_build AND r.can_view_log
-            ORDER BY {order}
-            "#
+                WHERE r.region = area.region AND r.status = 'completed' AND r.completed_at IS NOT NULL",
+    );
+    match listing {
+        Listing::Community => {
+            sql.push(format!(
+                " AND r.run_mode = 'manual' AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}"
+            ));
+        }
+        Listing::Trainer(account_id) | Listing::RollingLuck(account_id) => {
+            sql.push(" AND r.account_id = ").push_bind(account_id);
+            sql.push(format!(" AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER}"));
+        }
+        Listing::Owner(account_id) => {
+            sql.push(" AND r.account_id = ").push_bind(account_id);
+            sql.push(" AND r.run_mode = 'manual' AND r.has_turn_log AND r.turn_count > 0");
+        }
+    }
+    if query.best {
+        sql.push(" AND r.rank_score > 0");
+    }
+    if let Some(scenario) = query.scenario {
+        sql.push(" AND r.scenario_id = ").push_bind(scenario);
+    }
+    if let Some(card) = query.card {
+        sql.push(" AND r.card_id = ").push_bind(card);
+    }
+    if let Some(support) = query.support {
+        sql.push(" AND r.deck_card_ids OPERATOR(pg_catalog.@>) ")
+            .push_bind(vec![support]);
+    }
+    if let Some(regex) = trainer_regex {
+        let named = match listing {
+            Listing::Community => trainers_named(db, &regex).await?,
+            _ => None,
+        };
+        if let Some(accounts) = named {
+            sql.push(" AND r.account_id = ANY(")
+                .push_bind(accounts)
+                .push(")");
+        } else {
+            sql.push(" AND EXISTS (SELECT 1 FROM trainer t WHERE t.account_id = r.account_id AND t.name ~* ");
+            sql.push_bind(regex).push(")");
+        }
+    }
+    sql.push(format!(" ORDER BY {order} LIMIT "));
+    sql.push_bind(offset + limit);
+    sql.push(format!(") r ORDER BY {order} LIMIT "));
+    sql.push_bind(limit).push(" OFFSET ").push_bind(offset);
+
+    let shown = if is_owner {
+        "NULL::text AS account_id, TRUE AS has_turn_log, r.visibility, r.share_scope, r.redact_trainer,
+         CASE WHEN r.visibility <> 'private' THEN r.run_id::text END AS share_id"
+            .to_string()
+    } else {
+        format!(
+            "r.account_id, ({FULL_REPLAY}) AS has_turn_log, NULL::text AS visibility,
+             NULL::text AS share_scope, NULL::boolean AS redact_trainer, NULL::text AS share_id"
         )
     };
-
-    let indexed_sql = build_sql(
-        INDEXED_LOG_FILTERS,
-        "r.historical_log_score, r.historical_log_score_runs, r.current_log_score, r.log_score_locked_at, ",
-    );
-    let rows = match sqlx::query_as::<_, WithBuild<LogSummary>>(&indexed_sql)
-        .bind(owner)
-        .bind(query.region)
-        .bind(query.scenario)
-        .bind(query.card)
-        .bind(trainer_regex.as_deref())
-        .bind(query.best)
-        .bind(i64::from(query.offset))
-        .bind(query.support)
-        .bind(public_trainer)
-        .bind(rolling)
-        .fetch_all(db)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-            let legacy_sql = build_sql(LOG_FILTERS, "");
-            sqlx::query_as::<_, WithBuild<LogSummary>>(&legacy_sql)
-                .bind(owner)
-                .bind(query.region)
-                .bind(query.scenario)
-                .bind(query.card)
-                .bind(trainer_regex.as_deref())
-                .bind(query.best)
-                .bind(i64::from(query.offset))
-                .bind(query.support)
-                .bind(public_trainer)
-                .bind(rolling)
-                .fetch_all(db)
-                .await?
-        }
-        Err(err) => return Err(err.into()),
+    let sparks = if is_rolling {
+        "r.sparks"
+    } else {
+        "NULL::jsonb"
     };
-    let logs = rows
+    let has_build = if is_owner {
+        "TRUE".to_string()
+    } else {
+        format!("NOT COALESCE('veterans' = ANY(p.hidden_sections), FALSE) AND {FULL_REPLAY}")
+    };
+    // Resolve veteran builds only for the selected page of eligible logs.
+    sql.push(format!(
+        ")
+        SELECT r.run_id::text AS reference, {shown}, {sparks} AS sparks,
+               r.run_mode, t.name, r.card_id, r.scenario_id, r.region, r.rank_score, r.turn_count,
+               r.completed_at, r.final_stats, r.deck, r.historical_log_score,
+               r.historical_log_score_runs, r.current_log_score, r.log_score_locked_at, build.*
+        FROM page
+        JOIN training_runs r ON r.run_id = page.run_id
+        LEFT JOIN trainer t ON t.account_id = r.account_id
+        LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+        {BUILD_JOIN} ON {has_build}
+        ORDER BY {order}"
+    ));
+
+    let logs = sql
+        .build_query_as::<WithBuild<LogSummary>>()
+        .fetch_all(db)
+        .await?
         .into_iter()
         .map(|mut row| {
             row.run.deck = row.supports.public_deck(&row.run.deck);
@@ -455,6 +482,25 @@ async fn list(
         })
         .collect();
     Ok(Json(logs))
+}
+
+/// `None` when the name is too common for a list of trainers.
+pub(super) async fn trainers_named(
+    db: &PgPool,
+    regex: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let accounts: Vec<String> = sqlx::query_scalar(
+        "SELECT t.account_id FROM trainer t
+         WHERE t.name ~* $1
+           AND EXISTS (SELECT 1 FROM linked_accounts l WHERE l.account_id = t.account_id
+                       AND l.verification_status = 'verified')
+         LIMIT $2",
+    )
+    .bind(regex)
+    .bind(MAX_NAMED_TRAINERS as i64 + 1)
+    .fetch_all(db)
+    .await?;
+    Ok((accounts.len() <= MAX_NAMED_TRAINERS).then_some(accounts))
 }
 
 fn visible_sparks(mut sparks: serde_json::Value) -> serde_json::Value {

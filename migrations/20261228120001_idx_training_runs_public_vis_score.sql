@@ -1,0 +1,5 @@
+-- no-transaction
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_training_runs_public_vis_score
+    ON training_runs (region, run_mode, rank_score DESC, completed_at DESC, run_id)
+    WHERE status = 'completed' AND visibility = 'public' AND rank_score > 0;
