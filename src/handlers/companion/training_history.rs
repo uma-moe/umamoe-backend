@@ -1,13 +1,12 @@
 use super::training_logs::{DISCOVERABLE_RUN, FULL_REPLAY, IDENTIFIED_TRAINER};
 use super::{fetch_run_turn_log_from_r2, require_owner, AppError, AppState, TrainingRunRow};
-use crate::models::companion::TrainingRunDerivedEntry;
+use crate::models::companion::{TrainingRunDerivedEntry, TurnLogPayload};
 use axum::{
     extract::{Path, Query, State},
     Json,
 };
 use futures::{stream, StreamExt};
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -42,7 +41,7 @@ pub(super) async fn public_history(
     Path(account_id): Path<String>,
     Query(query): Query<HistoryQuery>,
     _: super::RecordsViewer,
-) -> Result<Json<BTreeMap<String, Option<Value>>>, AppError> {
+) -> Result<Json<BTreeMap<String, Option<TurnLogPayload>>>, AppError> {
     super::profile_records::require_visible(&state.db, &account_id, "rolling_luck").await?;
     let mut ids = BTreeSet::new();
     let mut uuids = Vec::new();
@@ -92,13 +91,14 @@ pub(super) async fn public_history(
         .r2
         .as_deref()
         .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
+    let work_dir = state.work_dir.as_deref();
     let requested: BTreeSet<String> = ids.into_iter().map(str::to_owned).collect();
     let mut logs = stream::iter(rows)
         .map(|run| {
             let run_id_key = run.run_id.to_string();
             let legacy_key = run.share_id.clone();
             async move {
-                let log = super::read_shared_run_log(r2, &run, false).await;
+                let log = super::read_shared_run_log(Some(r2), work_dir, &run, false).await;
                 (run_id_key, legacy_key, log)
             }
         })
@@ -120,7 +120,7 @@ pub(super) async fn history(
     Path(account_id): Path<String>,
     Query(query): Query<HistoryQuery>,
     super::RecordsViewer(auth_user): super::RecordsViewer,
-) -> Result<Json<BTreeMap<Uuid, Option<Value>>>, AppError> {
+) -> Result<Json<BTreeMap<Uuid, Option<TurnLogPayload>>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     let ids = parse_ids(&query.ids)?;
     let rows = sqlx::query_as::<_, TrainingRunRow>(
@@ -144,8 +144,14 @@ pub(super) async fn history(
         .as_deref()
         .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
 
+    let work_dir = state.work_dir.as_deref();
     let mut logs = stream::iter(rows)
-        .map(|row| async move { (row.run_id, fetch_run_turn_log_from_r2(r2, &row).await) })
+        .map(|row| async move {
+            (
+                row.run_id,
+                fetch_run_turn_log_from_r2(Some(r2), work_dir, &row).await,
+            )
+        })
         .buffer_unordered(4);
     let mut result = BTreeMap::new();
     while let Some((id, log)) = logs.next().await {

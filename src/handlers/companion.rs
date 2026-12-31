@@ -76,10 +76,11 @@ use crate::{
         ReplayListQuery, RunListQuery, RunShareResponse, SupportRosterEntry, TrainerEventRecord,
         TrainerTraineeEntry, TrainingRunDetailResponse, TrainingRunRow, TtClassCutoffSummary,
         TtCutoffRow, TtCutoffsQuery, TtCutoffsResponse, TtVolumeQuery, TtVolumeResponse,
-        TtVolumeTermSummary, UpdateCompanionSyncPrefsRequest, UpdateRunShareRequest,
+        TtVolumeTermSummary, TurnLogPayload, UpdateCompanionSyncPrefsRequest,
+        UpdateRunShareRequest,
     },
     models::profile::ProfileVisibility,
-    r2::{self, R2Client, R2Error},
+    r2::{R2Client, R2Error},
     AppState,
 };
 
@@ -193,10 +194,11 @@ pub fn protected_router() -> Router<AppState> {
 const RUN_SHARE_CACHE_POLICY: &str = "private, no-store";
 
 async fn read_shared_run_log(
-    r2: &R2Client,
+    r2: Option<&R2Client>,
+    work_dir: Option<&work_dir::WorkDir>,
     run: &TrainingRunRow,
     is_owner: bool,
-) -> Result<Option<serde_json::Value>, AppError> {
+) -> Result<Option<TurnLogPayload>, AppError> {
     if !is_owner {
         if run.share_scope != "full_replay" || !run.has_turn_log || run.run_mode != "manual" {
             return Ok(None);
@@ -209,21 +211,27 @@ async fn read_shared_run_log(
         }
     }
 
-    if let Some(log) = fetch_run_turn_log_from_r2(r2, run).await? {
+    if let Some(log) = fetch_run_turn_log_from_r2(r2, work_dir, run).await? {
         return Ok(Some(log));
     }
 
-    if let Some(share_id) = run.share_id.as_deref().filter(|_| !run.auto_shared) {
-        let key = format!("runs/{share_id}.json.gz");
-        if let Some(gz) = r2
-            .get_object(&r2.config.shares_bucket, &key)
-            .await
-            .map_err(map_r2_err)?
-        {
-            let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-            let mut snapshot = serde_json::from_slice::<serde_json::Value>(&raw)
-                .map_err(|_| AppError::BadRequest("Unreadable run share".into()))?;
-            return Ok(snapshot.get_mut("turn_log").map(serde_json::Value::take));
+    if let Some(r2) = r2 {
+        if let Some(share_id) = run.share_id.as_deref().filter(|_| !run.auto_shared) {
+            let key = format!("runs/{share_id}.json.gz");
+            if let Some(gz) = r2
+                .get_object(&r2.config.shares_bucket, &key)
+                .await
+                .map_err(map_r2_err)?
+            {
+                let raw = work_dir::decompress_recording_bytes(&gz, work_dir::MAX_WORK_FILE_BYTES)
+                    .ok_or_else(|| AppError::BadRequest("Unreadable run share".into()))?;
+                let mut snapshot = serde_json::from_slice::<serde_json::Value>(&raw)
+                    .map_err(|_| AppError::BadRequest("Unreadable run share".into()))?;
+                return Ok(snapshot
+                    .get_mut("turn_log")
+                    .map(serde_json::Value::take)
+                    .map(TurnLogPayload::Value));
+            }
         }
     }
 
@@ -248,9 +256,13 @@ async fn get_public_run_share(
     };
     let mut turn_log = None;
     if query.include_log.unwrap_or(false) && has_turn_log {
-        if let Some(r2) = state.r2.as_deref() {
-            turn_log = read_shared_run_log(r2, &run, is_owner).await?;
-        }
+        turn_log = read_shared_run_log(
+            state.r2.as_deref(),
+            state.work_dir.as_deref(),
+            &run,
+            is_owner,
+        )
+        .await?;
     }
 
     if !is_owner && run.redact_trainer {
@@ -265,7 +277,8 @@ async fn get_public_run_share(
         }
 
         if let Some(log) = &mut turn_log {
-            run_privacy::redact_trainer(log);
+            log.redact_with(run_privacy::redact_trainer)
+                .map_err(|e| AppError::DatabaseError(format!("Corrupt turn log JSON: {e}")))?;
         }
     }
 
@@ -1461,11 +1474,12 @@ async fn get_run_detail(
     .await?;
 
     let turn_log = if query.include_log.unwrap_or(false) && run.has_turn_log {
-        let r2 = state
-            .r2
-            .as_deref()
-            .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
-        fetch_run_turn_log_from_r2(r2, &run).await?
+        if state.r2.is_none() && state.work_dir.is_none() {
+            return Err(AppError::ServiceUnavailable(
+                "R2 storage is not configured".into(),
+            ));
+        }
+        fetch_run_turn_log_from_r2(state.r2.as_deref(), state.work_dir.as_deref(), &run).await?
     } else {
         None
     };
@@ -1550,7 +1564,53 @@ async fn delete_run(
     ))
 }
 
-/// Deletes a run with its logs and its shared copy.
+async fn delete_run_storage_files(
+    r2: Option<&R2Client>,
+    work_dir: Option<&work_dir::WorkDir>,
+    run: &TrainingRunRow,
+) {
+    if let Some(wd) = work_dir {
+        if let Some(prefix) = work_dir::run_folder_prefix(
+            &run.account_id,
+            run.r2_prefix.as_deref(),
+            run.r2_log_key.as_deref(),
+            run.r2_turns_prefix.as_deref(),
+            run.r2_key.as_deref(),
+        ) {
+            let _ = wd.delete_run_files(&prefix).await;
+        }
+    }
+
+    if let Some(r2) = r2 {
+        if run.r2_archived_key.is_none() {
+            if let Some(log_key) = run.r2_log_key.as_deref() {
+                let _ = r2.delete_object(&r2.config.runs_bucket, log_key).await;
+            }
+            if let Some(prefix) = run.r2_prefix.as_deref() {
+                let normalized = format!("{}/", prefix.trim_end_matches('/'));
+                let _ = r2.delete_prefix(&r2.config.runs_bucket, &normalized).await;
+                if let Some(raw_key) = run
+                    .r2_key
+                    .as_deref()
+                    .filter(|key| !key.starts_with(&normalized))
+                {
+                    let _ = r2.delete_object(&r2.config.runs_bucket, raw_key).await;
+                }
+            } else if let Some(raw_key) = run.r2_key.as_deref() {
+                let _ = r2.delete_object(&r2.config.runs_bucket, raw_key).await;
+            }
+        }
+        if let Some(share_id) = run.share_id.as_deref() {
+            let _ = r2
+                .delete_object(
+                    &r2.config.shares_bucket,
+                    &format!("runs/{share_id}.json.gz"),
+                )
+                .await;
+        }
+    }
+}
+
 async fn remove_run(state: &AppState, run: &TrainingRunRow) -> Result<(), AppError> {
     sqlx::query(
         "WITH removed AS (
@@ -1565,27 +1625,7 @@ async fn remove_run(state: &AppState, run: &TrainingRunRow) -> Result<(), AppErr
         .execute(&state.db)
         .await?;
 
-    if let Some(r2) = state.r2.as_deref() {
-        if run.r2_archived_key.is_none() {
-            if let Some(log_key) = run.r2_log_key.as_deref() {
-                let _ = r2.delete_object(&r2.config.runs_bucket, log_key).await;
-            }
-            if let Some(prefix) = run.r2_prefix.as_deref() {
-                let normalized = format!("{}/", prefix.trim_end_matches('/'));
-                let _ = r2.delete_prefix(&r2.config.runs_bucket, &normalized).await;
-            } else if let Some(raw_key) = run.r2_key.as_deref() {
-                let _ = r2.delete_object(&r2.config.runs_bucket, raw_key).await;
-            }
-        }
-        if let Some(share_id) = run.share_id.as_deref() {
-            let _ = r2
-                .delete_object(
-                    &r2.config.shares_bucket,
-                    &format!("runs/{share_id}.json.gz"),
-                )
-                .await;
-        }
-    }
+    delete_run_storage_files(state.r2.as_deref(), state.work_dir.as_deref(), run).await;
 
     Ok(())
 }
@@ -2530,99 +2570,395 @@ async fn fetch_owned_replay(
         .0)
 }
 
-async fn fetch_run_turn_log_from_r2(
-    r2: &R2Client,
-    run: &TrainingRunRow,
-) -> Result<Option<serde_json::Value>, AppError> {
-    if let Some(log_key) = run.r2_log_key.as_deref() {
-        if let Some(gz) = r2
-            .get_object(&r2.config.runs_bucket, log_key)
-            .await
-            .map_err(map_r2_err)?
-        {
-            let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-            let parsed: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
-                AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}"))
-            })?;
-            return Ok(Some(parsed));
-        }
-    }
+#[derive(serde::Deserialize)]
+struct CompactLogRaw {
+    v: Option<u32>,
+    run_id: Option<serde_json::Value>,
+    account_id: Option<serde_json::Value>,
+    region: Option<serde_json::Value>,
+    scenario_id: Option<serde_json::Value>,
+    run_mode: Option<serde_json::Value>,
+    turn_count: Option<serde_json::Value>,
+    turns: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    run: Option<Box<serde_json::value::RawValue>>,
+}
 
-    if let Some(archive_key) = run.r2_archived_key.as_deref() {
-        if let Some(gz) = r2
-            .get_object(&r2.config.runs_bucket, archive_key)
-            .await
-            .map_err(map_r2_err)?
-        {
-            let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-            let text = String::from_utf8(raw)
-                .map_err(|e| AppError::DatabaseError(format!("Invalid UTF-8 in archive: {e}")))?;
-            if let Some(found) = extract_run_from_archive_jsonl(&text, run.run_id) {
-                return Ok(Some(found));
+#[derive(serde::Serialize)]
+struct StrippedCompactLog<'a> {
+    v: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scenario_id: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_mode: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_count: Option<&'a serde_json::Value>,
+    turns: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct CompactLogTurnsOnly {
+    #[serde(default)]
+    turns: Vec<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct CompactLogRunOnly {
+    #[serde(default)]
+    run: Option<serde_json::Value>,
+}
+
+fn compact_log_key(run: &TrainingRunRow) -> Option<&str> {
+    run.r2_log_key.as_deref().or_else(|| {
+        (run.run_mode == "independent")
+            .then_some(run.r2_key.as_deref())
+            .flatten()
+            .filter(|k| k.ends_with(".zst"))
+    })
+}
+
+fn turn_captured_at(doc: &serde_json::Value) -> Option<chrono::DateTime<Utc>> {
+    doc.get("captured_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn turn_number(doc: &serde_json::Value) -> Option<i64> {
+    doc.get("turn")
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            doc.get("payload")
+                .and_then(|p| p.get("turn"))
+                .and_then(serde_json::Value::as_i64)
+        })
+}
+
+fn merge_turn_docs(sources: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut keyed: BTreeMap<i64, (Option<chrono::DateTime<Utc>>, usize, serde_json::Value)> =
+        BTreeMap::new();
+    let mut untagged: Vec<serde_json::Value> = Vec::new();
+
+    for (seq, doc) in sources.into_iter().enumerate() {
+        let Some(turn) = turn_number(&doc) else {
+            untagged.push(doc);
+            continue;
+        };
+        let captured = turn_captured_at(&doc);
+        match keyed.get(&turn) {
+            Some((existing_ts, existing_seq, _)) => {
+                let replace = match (captured, *existing_ts) {
+                    (Some(cand), Some(prev)) => (cand, seq) >= (prev, *existing_seq),
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => seq >= *existing_seq,
+                };
+                if replace {
+                    keyed.insert(turn, (captured, seq, doc));
+                }
+            }
+            None => {
+                keyed.insert(turn, (captured, seq, doc));
             }
         }
     }
 
-    if let Some(turns_prefix) = run.r2_turns_prefix.as_deref() {
-        let normalized = if turns_prefix.ends_with('/') {
-            turns_prefix.to_string()
+    let mut out: Vec<serde_json::Value> = keyed.into_values().map(|(_, _, doc)| doc).collect();
+    out.extend(untagged);
+    out
+}
+
+fn strip_compact_log_to_raw(raw: &[u8], zstd_source: bool) -> Result<TurnLogPayload, AppError> {
+    let parsed: CompactLogRaw = serde_json::from_slice(raw)
+        .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+    if !zstd_source && parsed.run.is_none() && parsed.v != Some(3) {
+        let text = String::from_utf8(raw.to_vec()).map_err(|e| {
+            AppError::DatabaseError(format!("Invalid UTF-8 in compact turn log: {e}"))
+        })?;
+        let raw_val = serde_json::value::RawValue::from_string(text)
+            .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+        return Ok(TurnLogPayload::Raw(raw_val));
+    }
+
+    let empty_turns = serde_json::value::RawValue::from_string("[]".to_string())
+        .map_err(|e| AppError::DatabaseError(format!("Corrupt turn log JSON: {e}")))?;
+    let turns_ref = parsed.turns.as_deref().unwrap_or(empty_turns.as_ref());
+    let stripped = StrippedCompactLog {
+        v: 2,
+        run_id: parsed.run_id.as_ref(),
+        account_id: parsed.account_id.as_ref(),
+        region: parsed.region.as_ref(),
+        scenario_id: parsed.scenario_id.as_ref(),
+        run_mode: parsed.run_mode.as_ref(),
+        turn_count: parsed.turn_count.as_ref(),
+        turns: turns_ref,
+    };
+    let raw_val = serde_json::value::to_raw_value(&stripped)
+        .map_err(|e| AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}")))?;
+    Ok(TurnLogPayload::Raw(raw_val))
+}
+
+fn strip_turn_log_value(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("run");
+        if obj.get("v").and_then(serde_json::Value::as_u64) == Some(3) {
+            obj.insert("v".into(), serde_json::Value::from(2));
+        }
+    }
+    val
+}
+
+fn build_turn_log_envelope(
+    run: &TrainingRunRow,
+    turns: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "v": 2,
+        "run_id": run.run_id,
+        "account_id": run.account_id,
+        "region": run.region,
+        "scenario_id": run.scenario_id,
+        "run_mode": run.run_mode,
+        "turn_count": turns.len(),
+        "turns": turns,
+    })
+}
+
+async fn fetch_r2_turns_from_prefix(
+    r2: &R2Client,
+    turns_prefix: &str,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    let normalized = if turns_prefix.ends_with('/') {
+        turns_prefix.to_string()
+    } else {
+        format!("{turns_prefix}/")
+    };
+    let mut keys: Vec<String> = r2
+        .list_keys(&r2.config.runs_bucket, &normalized)
+        .await
+        .map_err(map_r2_err)?
+        .into_iter()
+        .filter(|k| k.ends_with(".json.gz") || k.ends_with(".json.zst"))
+        .collect();
+    keys.sort();
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let bucket = r2.config.runs_bucket.as_str();
+    let mut indexed: Vec<(usize, serde_json::Value)> =
+        stream::iter(keys.into_iter().enumerate().map(|(idx, key)| async move {
+            let bytes = r2.get_object(bucket, &key).await.map_err(map_r2_err)?;
+            let Some(bytes) = bytes else {
+                return Ok::<Option<(usize, serde_json::Value)>, AppError>(None);
+            };
+            let raw = work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                .ok_or_else(|| {
+                AppError::DatabaseError("Corrupt or oversized turn file".into())
+            })?;
+            let parsed: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|e| AppError::DatabaseError(format!("Corrupt turn JSON: {e}")))?;
+            Ok(Some((idx, parsed)))
+        }))
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, v)| v).collect())
+}
+
+async fn fetch_run_turn_log_from_r2(
+    r2: Option<&R2Client>,
+    work_dir: Option<&work_dir::WorkDir>,
+    run: &TrainingRunRow,
+) -> Result<Option<TurnLogPayload>, AppError> {
+    let prefix = work_dir::run_folder_prefix(
+        &run.account_id,
+        run.r2_prefix.as_deref(),
+        run.r2_log_key.as_deref(),
+        run.r2_turns_prefix.as_deref(),
+        run.r2_key.as_deref(),
+    );
+    let work_jsonl = match (work_dir, prefix.as_deref()) {
+        (Some(wd), Some(p)) => wd.read_run_jsonl_files(p).await.ok().flatten(),
+        _ => None,
+    };
+
+    if let Some(log_key) = compact_log_key(run) {
+        if work_jsonl.is_none() {
+            if let Some(client) = r2 {
+                if let Some(bytes) = client
+                    .get_object(&client.config.runs_bucket, log_key)
+                    .await
+                    .map_err(map_r2_err)?
+                {
+                    let zstd_source = work_dir::is_zstd(&bytes);
+                    let raw =
+                        work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                            .ok_or_else(|| {
+                                AppError::DatabaseError("Corrupt compact turn log archive".into())
+                            })?;
+                    return strip_compact_log_to_raw(&raw, zstd_source).map(Some);
+                }
+            }
         } else {
-            format!("{turns_prefix}/")
-        };
-        let mut keys: Vec<String> = r2
-            .list_keys(&r2.config.runs_bucket, &normalized)
-            .await
-            .map_err(map_r2_err)?
-            .into_iter()
-            .filter(|k| k.ends_with(".json.gz"))
-            .collect();
-        keys.sort();
-        if !keys.is_empty() {
-            let bucket = r2.config.runs_bucket.as_str();
-            let mut indexed: Vec<(usize, serde_json::Value)> =
-                stream::iter(keys.into_iter().enumerate().map(|(idx, key)| async move {
-                    let gz = r2.get_object(bucket, &key).await.map_err(map_r2_err)?;
-                    let Some(gz) = gz else {
-                        return Ok::<Option<(usize, serde_json::Value)>, AppError>(None);
-                    };
-                    let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
-                    let parsed: serde_json::Value = serde_json::from_slice(&raw)
-                        .map_err(|e| AppError::DatabaseError(format!("Corrupt turn JSON: {e}")))?;
-                    Ok(Some((idx, parsed)))
-                }))
-                .buffer_unordered(16)
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            indexed.sort_by_key(|(idx, _)| *idx);
-            let turns: Vec<serde_json::Value> = indexed.into_iter().map(|(_, v)| v).collect();
-            return Ok(Some(serde_json::json!({
-                "v": 2,
-                "run_id": run.run_id,
-                "account_id": run.account_id,
-                "region": run.region,
-                "scenario_id": run.scenario_id,
-                "run_mode": run.run_mode,
-                "turn_count": turns.len(),
-                "turns": turns,
-            })));
+            let mut combined_turns = Vec::new();
+            if let Some(client) = r2 {
+                if let Some(bytes) = client
+                    .get_object(&client.config.runs_bucket, log_key)
+                    .await
+                    .map_err(map_r2_err)?
+                {
+                    let raw =
+                        work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                            .ok_or_else(|| {
+                                AppError::DatabaseError("Corrupt compact turn log archive".into())
+                            })?;
+                    let parsed: CompactLogTurnsOnly =
+                        serde_json::from_slice(&raw).map_err(|e| {
+                            AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}"))
+                        })?;
+                    combined_turns.extend(parsed.turns);
+                }
+            }
+            if let Some(local) = work_jsonl {
+                combined_turns.extend(local.turns);
+            }
+            let merged = merge_turn_docs(combined_turns);
+            return Ok(Some(TurnLogPayload::Value(build_turn_log_envelope(
+                run, merged,
+            ))));
         }
     }
 
-    if let Some(raw_key) = run.r2_key.as_deref() {
-        if let Some(gz) = r2
-            .get_object(&r2.config.runs_bucket, raw_key)
+    if work_jsonl.as_ref().is_none_or(|w| w.turns.is_empty()) {
+        if let (Some(archive_key), Some(client)) = (run.r2_archived_key.as_deref(), r2) {
+            if let Some(bytes) = client
+                .get_object(&client.config.runs_bucket, archive_key)
+                .await
+                .map_err(map_r2_err)?
+            {
+                let raw =
+                    work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                        .ok_or_else(|| {
+                            AppError::DatabaseError("Corrupt or oversized archive".into())
+                        })?;
+                let text = String::from_utf8(raw).map_err(|e| {
+                    AppError::DatabaseError(format!("Invalid UTF-8 in archive: {e}"))
+                })?;
+                if let Some(found) = extract_run_from_archive_jsonl(&text, run.run_id) {
+                    return Ok(Some(TurnLogPayload::Value(strip_turn_log_value(found))));
+                }
+            }
+        }
+    }
+
+    let mut combined_turns = Vec::new();
+    if let (Some(turns_prefix), Some(client)) = (run.r2_turns_prefix.as_deref(), r2) {
+        combined_turns.extend(fetch_r2_turns_from_prefix(client, turns_prefix).await?);
+    }
+    if let Some(local) = work_jsonl {
+        combined_turns.extend(local.turns);
+    }
+    if !combined_turns.is_empty() {
+        let merged = merge_turn_docs(combined_turns);
+        return Ok(Some(TurnLogPayload::Value(build_turn_log_envelope(
+            run, merged,
+        ))));
+    }
+
+    if let (Some(raw_key), Some(client)) = (run.r2_key.as_deref(), r2) {
+        if let Some(bytes) = client
+            .get_object(&client.config.runs_bucket, raw_key)
             .await
             .map_err(map_r2_err)?
         {
-            let raw = r2::gunzip_bytes(&gz).map_err(map_r2_err)?;
+            let raw = work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                .ok_or_else(|| {
+                AppError::DatabaseError("Corrupt or oversized turn log archive".into())
+            })?;
             let parsed: serde_json::Value = serde_json::from_slice(&raw)
                 .map_err(|e| AppError::DatabaseError(format!("Corrupt turn log JSON: {e}")))?;
-            return Ok(Some(parsed));
+            return Ok(Some(TurnLogPayload::Value(strip_turn_log_value(parsed))));
+        }
+    }
+
+    Ok(None)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn fetch_run_document(
+    r2: Option<&R2Client>,
+    work_dir: Option<&work_dir::WorkDir>,
+    run: &TrainingRunRow,
+) -> Result<Option<serde_json::Value>, AppError> {
+    if let (Some(log_key), Some(client)) = (compact_log_key(run), r2) {
+        if let Some(bytes) = client
+            .get_object(&client.config.runs_bucket, log_key)
+            .await
+            .map_err(map_r2_err)?
+        {
+            let raw = work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                .ok_or_else(|| {
+                AppError::DatabaseError("Corrupt compact turn log archive".into())
+            })?;
+            let parsed: CompactLogRunOnly = serde_json::from_slice(&raw).map_err(|e| {
+                AppError::DatabaseError(format!("Corrupt compact turn log JSON: {e}"))
+            })?;
+            if let Some(run_doc) = parsed.run {
+                return Ok(Some(run_doc));
+            }
+        }
+    }
+
+    if let Some(wd) = work_dir {
+        if let Some(prefix) = work_dir::run_folder_prefix(
+            &run.account_id,
+            run.r2_prefix.as_deref(),
+            run.r2_log_key.as_deref(),
+            run.r2_turns_prefix.as_deref(),
+            run.r2_key.as_deref(),
+        ) {
+            if let Some(local) = wd.read_run_jsonl_files(&prefix).await.ok().flatten() {
+                if let Some(run_doc) = local.last_run_doc {
+                    return Ok(Some(run_doc));
+                }
+            }
+        }
+    }
+
+    if let (Some(raw_key), Some(client)) = (run.r2_key.as_deref(), r2) {
+        if !raw_key.ends_with(".zst") {
+            if let Some(bytes) = client
+                .get_object(&client.config.runs_bucket, raw_key)
+                .await
+                .map_err(map_r2_err)?
+            {
+                let raw =
+                    work_dir::decompress_recording_bytes(&bytes, work_dir::MAX_WORK_FILE_BYTES)
+                        .ok_or_else(|| {
+                            AppError::DatabaseError("Corrupt or oversized run document".into())
+                        })?;
+                let mut parsed: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+                    AppError::DatabaseError(format!("Corrupt run document JSON: {e}"))
+                })?;
+                if let Some(embedded) = parsed.get_mut("run").map(serde_json::Value::take) {
+                    return Ok(Some(embedded));
+                }
+                return Ok(Some(parsed));
+            }
         }
     }
 
@@ -2765,6 +3101,7 @@ fn map_r2_err(err: R2Error) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::r2;
 
     pub(super) fn sample_run(run_mode: &str, redact_trainer: bool) -> TrainingRunRow {
         let now = Utc::now();
@@ -2996,5 +3333,322 @@ mod tests {
         )
         .await;
         assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
+    }
+
+    async fn spawn_mock_r2_runs_server(
+        objects: std::collections::HashMap<String, Vec<u8>>,
+        deletes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (R2Client, tokio::task::JoinHandle<()>) {
+        use axum::{
+            extract::{Path as AxumPath, Query as AxumQuery, State as AxumState},
+            http::StatusCode,
+            routing::get,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct MockState {
+            objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+            deletes: Arc<Mutex<Vec<String>>>,
+        }
+
+        async fn list_bucket(
+            AxumState(state): AxumState<MockState>,
+            AxumQuery(params): AxumQuery<HashMap<String, String>>,
+        ) -> String {
+            let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+            let objs = state.objects.lock().unwrap();
+            let mut xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated>"#,
+            );
+            for key in objs.keys().filter(|k| k.starts_with(prefix)) {
+                xml.push_str(&format!("<Contents><Key>{key}</Key></Contents>"));
+            }
+            xml.push_str("</ListBucketResult>");
+            xml
+        }
+
+        async fn get_obj(
+            AxumState(state): AxumState<MockState>,
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        ) -> Result<Vec<u8>, StatusCode> {
+            state
+                .objects
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or(StatusCode::NOT_FOUND)
+        }
+
+        async fn delete_obj(
+            AxumState(state): AxumState<MockState>,
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+        ) -> StatusCode {
+            state.deletes.lock().unwrap().push(key.clone());
+            state.objects.lock().unwrap().remove(&key);
+            StatusCode::NO_CONTENT
+        }
+
+        let state = MockState {
+            objects: Arc::new(Mutex::new(objects)),
+            deletes,
+        };
+        let app = Router::new()
+            .route("/:bucket", get(list_bucket))
+            .route("/:bucket/*key", get(get_obj).delete(delete_obj))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let r2 = R2Client::with_config(r2::R2Config {
+            endpoint: format!("http://{addr}"),
+            host: addr.to_string(),
+            access_key_id: "test".into(),
+            secret_access_key: "test".into(),
+            runs_bucket: "runs".into(),
+            replays_bucket: "replays".into(),
+            shares_bucket: "shares".into(),
+            data_bucket: "data".into(),
+            shares_public_url: "https://share.uma.moe".into(),
+            data_public_url: "https://data.uma.moe".into(),
+        });
+        (r2, handle)
+    }
+
+    #[tokio::test]
+    async fn fetch_run_turn_log_merges_zst_and_work_dir_strips_run_and_redacts() {
+        let mut run = sample_run("manual", true);
+        let prefix = format!("u/{}/runs/manual/2026-12/{}", run.account_id, run.run_id);
+        let log_key = format!("{prefix}/log.json.zst");
+        run.r2_prefix = Some(prefix.clone());
+        run.r2_log_key = Some(log_key.clone());
+        run.r2_turns_prefix = Some(format!("{prefix}/turns/"));
+
+        let zst_doc = serde_json::json!({
+            "v": 3,
+            "run_id": run.run_id,
+            "account_id": run.account_id,
+            "region": run.region,
+            "scenario_id": run.scenario_id,
+            "run_mode": run.run_mode,
+            "turn_count": 2,
+            "turns": [
+                {"turn": 1, "captured_at": "2026-12-30T10:00:00Z", "trainer_name": "Secret", "hp": 10},
+                {"turn": 2, "captured_at": "2026-12-30T10:01:00Z", "hp": 20}
+            ],
+            "run": {"private_secret": "must_never_leak", "final_stats": {"speed": 1200}}
+        });
+        let zst_bytes =
+            zstd::stream::encode_all(serde_json::to_vec(&zst_doc).unwrap().as_slice(), 4).unwrap();
+
+        let mut objects = std::collections::HashMap::new();
+        objects.insert(log_key.clone(), zst_bytes);
+        let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (r2, server) = spawn_mock_r2_runs_server(objects, deletes).await;
+
+        let raw_payload = fetch_run_turn_log_from_r2(Some(&r2), None, &run)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut share_payload = raw_payload.clone();
+        let unredacted = raw_payload.into_value().unwrap();
+        assert_eq!(unredacted["v"], 2);
+        assert!(unredacted.get("run").is_none());
+        assert_eq!(unredacted["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(unredacted["turns"][0]["trainer_name"], "Secret");
+
+        share_payload
+            .redact_with(run_privacy::redact_trainer)
+            .unwrap();
+        let redacted = share_payload.into_value().unwrap();
+        assert!(redacted.get("run").is_none());
+        assert!(redacted.get("account_id").is_none());
+        assert!(redacted["turns"][0].get("trainer_name").is_none());
+
+        let base = std::env::temp_dir().join(format!("run_logs_merge_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("runs/u/123456789012/runs/manual/2026-12")).unwrap();
+        std::fs::write(base.join(".umapyon-work-dir"), b"").unwrap();
+        std::fs::write(
+            base.join("runs").join(format!("{prefix}.packing.jsonl")),
+            concat!(
+                r#"{"turn_doc":{"turn":2,"captured_at":"2026-12-30T10:02:00Z","hp":25}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("runs").join(format!("{prefix}.jsonl")),
+            concat!(
+                r#"{"turn_doc":{"turn":1,"captured_at":"2026-12-30T09:59:00Z","hp":999}}"#,
+                "\n",
+                r#"{"turn_doc":{"turn":3,"captured_at":"2026-12-30T10:03:00Z","hp":30}}"#,
+                "\n",
+                r#"{"turn_doc":{"turn":4,"captured_at":"2026-12"#,
+            ),
+        )
+        .unwrap();
+        let wd = work_dir::WorkDir::new(base.clone());
+
+        let merged = fetch_run_turn_log_from_r2(Some(&r2), Some(&wd), &run)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(merged["v"], 2);
+        assert!(merged.get("run").is_none());
+        assert_eq!(merged["turn_count"], 3);
+        assert_eq!(merged["turns"][0]["hp"], 10);
+        assert_eq!(merged["turns"][1]["hp"], 25);
+        assert_eq!(merged["turns"][2]["hp"], 30);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fetch_run_turn_log_merges_r2_turns_and_work_dir_when_r2_log_key_absent() {
+        let mut run = sample_run("manual", false);
+        let prefix = format!("u/{}/runs/manual/2026-12/{}", run.account_id, run.run_id);
+        run.r2_prefix = Some(prefix.clone());
+        run.r2_turns_prefix = Some(format!("{prefix}/turns/"));
+        run.r2_log_key = None;
+
+        let r2_turn_1 =
+            r2::gzip_bytes(br#"{"turn":1,"captured_at":"2026-12-30T10:00:00Z","hp":10}"#).unwrap();
+        let r2_turn_2 =
+            r2::gzip_bytes(br#"{"turn":2,"captured_at":"2026-12-30T10:01:00Z","hp":20}"#).unwrap();
+        let mut objects = std::collections::HashMap::new();
+        objects.insert(format!("{prefix}/turns/001.json.gz"), r2_turn_1);
+        objects.insert(format!("{prefix}/turns/002.json.gz"), r2_turn_2);
+        let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (r2, server) = spawn_mock_r2_runs_server(objects, deletes).await;
+
+        let base = std::env::temp_dir().join(format!("run_logs_r2_turns_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("runs/u/123456789012/runs/manual/2026-12")).unwrap();
+        std::fs::write(base.join(".umapyon-work-dir"), b"").unwrap();
+        std::fs::write(
+            base.join("runs").join(format!("{prefix}.jsonl")),
+            concat!(
+                r#"{"turn_doc":{"turn":2,"captured_at":"2026-12-30T10:01:00Z","hp":22}}"#,
+                "\n",
+                r#"{"turn_doc":{"turn":3,"captured_at":"2026-12-30T10:02:00Z","hp":33}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let wd = work_dir::WorkDir::new(base.clone());
+
+        let merged = fetch_run_turn_log_from_r2(Some(&r2), Some(&wd), &run)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(merged["v"], 2);
+        assert_eq!(merged["turn_count"], 3);
+        assert_eq!(merged["turns"][0]["hp"], 10);
+        assert_eq!(merged["turns"][1]["hp"], 22);
+        assert_eq!(merged["turns"][2]["hp"], 33);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fetch_run_document_prefers_zst_then_work_dir_then_run_json_gz_and_independent_zst() {
+        let mut run = sample_run("independent", false);
+        let prefix = format!(
+            "u/{}/runs/independent/2026-12/{}",
+            run.account_id, run.run_id
+        );
+        let ind_zst_key = format!("{prefix}/log.json.zst");
+        let run_gz_key = format!("{prefix}/run.json.gz");
+        run.r2_prefix = Some(prefix.clone());
+        run.r2_key = Some(ind_zst_key.clone());
+
+        let ind_zst_doc = serde_json::json!({
+            "v": 3,
+            "run_id": run.run_id,
+            "turns": [],
+            "run": {"source": "log.json.zst", "parents": [{"card_id": 1001}]}
+        });
+        let run_gz_doc = serde_json::json!({"source": "run.json.gz"});
+
+        let mut objects = std::collections::HashMap::new();
+        objects.insert(
+            ind_zst_key.clone(),
+            zstd::stream::encode_all(serde_json::to_vec(&ind_zst_doc).unwrap().as_slice(), 4)
+                .unwrap(),
+        );
+        objects.insert(
+            run_gz_key.clone(),
+            r2::gzip_bytes(&serde_json::to_vec(&run_gz_doc).unwrap()).unwrap(),
+        );
+        let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (r2, server) = spawn_mock_r2_runs_server(objects, deletes.clone()).await;
+
+        let base = std::env::temp_dir().join(format!("run_doc_priority_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("runs/u/123456789012/runs/independent/2026-12")).unwrap();
+        std::fs::write(base.join(".umapyon-work-dir"), b"").unwrap();
+        let jsonl_path = base.join("runs").join(format!("{prefix}.jsonl"));
+        std::fs::write(
+            &jsonl_path,
+            concat!(
+                r#"{"run_doc":{"source":"work_dir_1"}}"#,
+                "\n",
+                r#"{"run_doc":{"source":"work_dir_2"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let wd = work_dir::WorkDir::new(base.clone());
+
+        let from_zst = fetch_run_document(Some(&r2), Some(&wd), &run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_zst["source"], "log.json.zst");
+
+        let stripped_ind = fetch_run_turn_log_from_r2(Some(&r2), None, &run)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(stripped_ind["v"], 2);
+        assert!(stripped_ind.get("run").is_none());
+        assert_eq!(stripped_ind["turns"], serde_json::json!([]));
+
+        run.r2_key = Some(run_gz_key.clone());
+        let from_wd = fetch_run_document(Some(&r2), Some(&wd), &run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_wd["source"], "work_dir_2");
+
+        std::fs::remove_file(&jsonl_path).unwrap();
+        let from_gz = fetch_run_document(Some(&r2), Some(&wd), &run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from_gz["source"], "run.json.gz");
+
+        std::fs::write(&jsonl_path, r#"{"run_doc":{"source":"to_delete"}}"#).unwrap();
+        let packing_path = base.join("runs").join(format!("{prefix}.packing.jsonl"));
+        std::fs::write(&packing_path, r#"{"turn_doc":{"turn":1}}"#).unwrap();
+        run.r2_key = Some(ind_zst_key.clone());
+        delete_run_storage_files(Some(&r2), Some(&wd), &run).await;
+        assert!(!jsonl_path.exists());
+        assert!(!packing_path.exists());
+        let recorded_deletes = deletes.lock().unwrap().clone();
+        assert!(recorded_deletes.contains(&ind_zst_key));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
