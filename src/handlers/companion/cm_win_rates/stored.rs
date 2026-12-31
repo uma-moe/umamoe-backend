@@ -766,6 +766,23 @@ pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db(
     payload: &Value,
     extra: &Value,
 ) -> Option<Vec<u8>> {
+    resolve_owner_gates_from_db_with_tables(
+        db,
+        account_id,
+        payload,
+        extra,
+        super::super::career_reads::read_new_career_tables(),
+    )
+    .await
+}
+
+pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db_with_tables(
+    db: &PgPool,
+    account_id: &str,
+    payload: &Value,
+    extra: &Value,
+    use_new_career_tables: bool,
+) -> Option<Vec<u8>> {
     let sources = payload_sources(payload, extra);
     let raw_runners = extract_raw_runners(&sources)?;
     let entrants: Vec<Value> = raw_runners.iter().filter_map(normalized_runner).collect();
@@ -780,11 +797,19 @@ pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db(
         .collect();
     if !trained_ids.is_empty() {
         let mut owned_ids: HashSet<i64> = HashSet::new();
+        let runs_table = if use_new_career_tables {
+            "careers"
+        } else {
+            "training_runs"
+        };
+        let owned_runs_sql = format!(
+            "SELECT trained_chara_id FROM {runs_table}
+             WHERE account_id = $1 AND trained_chara_id = ANY($2)"
+        );
         for sql in [
             "SELECT trained_chara_id FROM veteran_characters
              WHERE account_id = $1 AND trained_chara_id = ANY($2)",
-            "SELECT trained_chara_id FROM training_runs
-             WHERE account_id = $1 AND trained_chara_id = ANY($2)",
+            owned_runs_sql.as_str(),
             "SELECT trained_chara_id FROM trainer_cm_chara_stats
              WHERE account_id = $1 AND trained_chara_id = ANY($2)",
             "SELECT trained_chara_id FROM trainer_loh_chara_stats

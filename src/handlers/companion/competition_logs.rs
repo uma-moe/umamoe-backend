@@ -1,4 +1,4 @@
-use super::{community_stats::snapshot_optional, loh, RecordsViewer};
+use super::{career_reads, community_stats::snapshot_optional, loh, RecordsViewer};
 use crate::{errors::AppError, models::region::Region, name_search, AppState};
 use axum::{
     extract::{Query, State},
@@ -75,7 +75,13 @@ const LOH_ELIGIBLE: &str = r#"
       AND NOT COALESCE($1 = ANY(p.hidden_sections), FALSE)
 "#;
 
-const REPLAY_REGIONS_CTE: &str = r#"
+pub(super) fn replay_regions_cte(
+    use_new_race_tables: bool,
+    use_new_career_tables: bool,
+) -> &'static str {
+    match (use_new_race_tables, use_new_career_tables) {
+        (false, false) => {
+            r#"
     replay_regions AS (
         SELECT rr.account_id,
                CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
@@ -103,9 +109,41 @@ const REPLAY_REGIONS_CTE: &str = r#"
         )
         GROUP BY rr.account_id
     )
-"#;
-
-const REPLAY_REGIONS_CTE_RACES: &str = r#"
+"#
+        }
+        (false, true) => {
+            r#"
+    replay_regions AS (
+        SELECT rr.account_id,
+               CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
+        FROM (
+            SELECT DISTINCT account_id
+            FROM race_replays
+            WHERE race_kind IN ('cm', 'champions_meeting')
+              AND cm_id IS NOT NULL AND cm_id > 0
+              AND owner_overview IS NOT NULL
+              AND owner_overview ? 'won'
+        ) rr
+        CROSS JOIN (VALUES ('global'), ('jp')) AS server(region)
+        WHERE EXISTS (
+            SELECT 1 FROM trainer_inventory_sync i
+            WHERE i.account_id = rr.account_id AND i.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM trainer_loh_results l
+            WHERE l.account_id = rr.account_id AND l.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM careers tr
+            WHERE tr.account_id = rr.account_id AND tr.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM trainer_play_rewards pr
+            WHERE pr.account_id = rr.account_id AND pr.region = server.region
+        )
+        GROUP BY rr.account_id
+    )
+"#
+        }
+        (true, false) => {
+            r#"
     replay_regions AS (
         SELECT rr.account_id,
                CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
@@ -133,7 +171,41 @@ const REPLAY_REGIONS_CTE_RACES: &str = r#"
         )
         GROUP BY rr.account_id
     )
-"#;
+"#
+        }
+        (true, true) => {
+            r#"
+    replay_regions AS (
+        SELECT rr.account_id,
+               CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
+        FROM (
+            SELECT DISTINCT account_id
+            FROM races
+            WHERE race_kind IN ('cm', 'champions_meeting')
+              AND cm_id IS NOT NULL AND cm_id > 0
+              AND has_overview
+              AND won IS NOT NULL
+        ) rr
+        CROSS JOIN (VALUES ('global'), ('jp')) AS server(region)
+        WHERE EXISTS (
+            SELECT 1 FROM trainer_inventory_sync i
+            WHERE i.account_id = rr.account_id AND i.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM trainer_loh_results l
+            WHERE l.account_id = rr.account_id AND l.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM careers tr
+            WHERE tr.account_id = rr.account_id AND tr.region = server.region
+        ) OR EXISTS (
+            SELECT 1 FROM trainer_play_rewards pr
+            WHERE pr.account_id = rr.account_id AND pr.region = server.region
+        )
+        GROUP BY rr.account_id
+    )
+"#
+        }
+    }
+}
 
 fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
     matches!(
@@ -146,12 +218,14 @@ fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
 pub(super) async fn cm_events_with_tables(
     db: &sqlx::PgPool,
     region: Option<Region>,
-    use_new_tables: bool,
+    use_new_race_tables: bool,
+    use_new_career_tables: bool,
 ) -> Result<Vec<i32>, AppError> {
-    let with_replays_sql = if use_new_tables {
+    let replay_regions_cte = replay_regions_cte(use_new_race_tables, use_new_career_tables);
+    let with_replays_sql = if use_new_race_tables {
         format!(
             r#"
-            WITH {REPLAY_REGIONS_CTE_RACES}, sources AS (
+            WITH {replay_regions_cte}, sources AS (
                 SELECT r.account_id, r.cm_id, r.region
                 FROM trainer_cm_results_with_region r
                 WHERE r.cm_id > 0
@@ -179,7 +253,7 @@ pub(super) async fn cm_events_with_tables(
     } else {
         format!(
             r#"
-            WITH {REPLAY_REGIONS_CTE}, sources AS (
+            WITH {replay_regions_cte}, sources AS (
                 SELECT r.account_id, r.cm_id, r.region
                 FROM trainer_cm_results_with_region r
                 WHERE r.cm_id > 0
@@ -262,6 +336,7 @@ pub(super) async fn events(
                 &state.db,
                 query.region,
                 super::race_storage::read_new_race_tables(),
+                career_reads::read_new_career_tables(),
             )
             .await?,
         )),
@@ -285,12 +360,14 @@ pub(super) async fn fast_cm_reports_with_tables(
     trainer_raw: Option<&str>,
     trainer_regex: Option<&str>,
     limit: i64,
-    use_new_tables: bool,
+    use_new_race_tables: bool,
+    use_new_career_tables: bool,
 ) -> Result<Option<Vec<Report>>, AppError> {
-    let sql = if use_new_tables {
+    let replay_regions_cte = replay_regions_cte(use_new_race_tables, use_new_career_tables);
+    let sql = if use_new_race_tables {
         format!(
             r#"
-            WITH {REPLAY_REGIONS_CTE_RACES}, combined AS (
+            WITH {replay_regions_cte}, combined AS (
                 SELECT r.account_id,
                        r.cm_id AS event,
                        r.region,
@@ -383,7 +460,7 @@ pub(super) async fn fast_cm_reports_with_tables(
     } else {
         format!(
             r#"
-            WITH {REPLAY_REGIONS_CTE}, combined AS (
+            WITH {replay_regions_cte}, combined AS (
                 SELECT r.account_id,
                        r.cm_id AS event,
                        r.region,
@@ -499,12 +576,14 @@ pub(super) async fn fallback_cm_reports_with_tables(
     trainer_raw: Option<&str>,
     trainer_regex: Option<&str>,
     limit: i64,
-    use_new_tables: bool,
+    use_new_race_tables: bool,
+    use_new_career_tables: bool,
 ) -> Result<Vec<Report>, AppError> {
-    let with_replays_sql = if use_new_tables {
+    let replay_regions_cte = replay_regions_cte(use_new_race_tables, use_new_career_tables);
+    let with_replays_sql = if use_new_race_tables {
         format!(
             r#"
-            WITH {REPLAY_REGIONS_CTE_RACES}, base AS (
+            WITH {replay_regions_cte}, base AS (
                 SELECT r.account_id,
                        r.cm_id AS event,
                        r.region,
@@ -615,7 +694,7 @@ pub(super) async fn fallback_cm_reports_with_tables(
     } else {
         format!(
             r#"
-            WITH {REPLAY_REGIONS_CTE}, base AS (
+            WITH {replay_regions_cte}, base AS (
                 SELECT r.account_id,
                        r.cm_id AS event,
                        r.region,
@@ -954,7 +1033,8 @@ pub(super) async fn reports(
     let trainer_regex = trainer.map(name_search::name_contains_regex);
     let limit = i64::from(query.limit.unwrap_or(26).clamp(1, 26));
 
-    let use_new_tables = super::race_storage::read_new_race_tables();
+    let use_new_race_tables = super::race_storage::read_new_race_tables();
+    let use_new_career_tables = career_reads::read_new_career_tables();
     let rows = match query.kind {
         Competition::Cm => {
             if let Some(rows) = fast_cm_reports_with_tables(
@@ -963,7 +1043,8 @@ pub(super) async fn reports(
                 trainer,
                 trainer_regex.as_deref(),
                 limit,
-                use_new_tables,
+                use_new_race_tables,
+                use_new_career_tables,
             )
             .await?
             {
@@ -975,7 +1056,8 @@ pub(super) async fn reports(
                     trainer,
                     trainer_regex.as_deref(),
                     limit,
-                    use_new_tables,
+                    use_new_race_tables,
+                    use_new_career_tables,
                 )
                 .await?
             }

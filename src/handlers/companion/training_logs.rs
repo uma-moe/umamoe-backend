@@ -1,6 +1,6 @@
-mod deck;
+pub(super) mod deck;
 
-use super::require_owner;
+use super::{career_reads, require_owner};
 use crate::{
     errors::AppError,
     models::{companion::TrainingRunRow, region::Region},
@@ -16,61 +16,61 @@ use uuid::Uuid;
 
 #[derive(Default, Deserialize)]
 pub(super) struct LogFilter {
-    region: Option<Region>,
-    scenario: Option<i32>,
-    card: Option<i32>,
-    support: Option<i32>,
-    trainer: Option<String>,
+    pub(super) region: Option<Region>,
+    pub(super) scenario: Option<i32>,
+    pub(super) card: Option<i32>,
+    pub(super) support: Option<i32>,
+    pub(super) trainer: Option<String>,
     #[serde(default)]
-    best: bool,
+    pub(super) best: bool,
     #[serde(default)]
-    offset: u32,
+    pub(super) offset: u32,
 }
 
 #[derive(sqlx::FromRow, Serialize)]
 pub(super) struct LogSummary {
-    reference: String,
+    pub(super) reference: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    account_id: Option<String>,
-    run_mode: String,
-    has_turn_log: bool,
+    pub(super) account_id: Option<String>,
+    pub(super) run_mode: String,
+    pub(super) has_turn_log: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    visibility: Option<String>,
+    pub(super) visibility: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    share_id: Option<String>,
+    pub(super) share_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    share_scope: Option<String>,
+    pub(super) share_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    redact_trainer: Option<bool>,
-    name: Option<String>,
-    card_id: Option<i32>,
-    scenario_id: i32,
-    region: String,
-    rank_score: Option<i64>,
-    turn_count: i32,
-    final_stats: serde_json::Value,
+    pub(super) redact_trainer: Option<bool>,
+    pub(super) name: Option<String>,
+    pub(super) card_id: Option<i32>,
+    pub(super) scenario_id: i32,
+    pub(super) region: String,
+    pub(super) rank_score: Option<i64>,
+    pub(super) turn_count: i32,
+    pub(super) final_stats: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sparks: Option<serde_json::Value>,
-    deck: serde_json::Value,
+    pub(super) sparks: Option<serde_json::Value>,
+    pub(super) deck: serde_json::Value,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    talent_level: Option<i32>,
+    pub(super) talent_level: Option<i32>,
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    final_skill_ids: Option<Vec<i32>>,
+    pub(super) final_skill_ids: Option<Vec<i32>>,
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    historical_log_score: Option<i16>,
+    pub(super) historical_log_score: Option<i16>,
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    historical_log_score_runs: Option<i32>,
+    pub(super) historical_log_score_runs: Option<i32>,
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    current_log_score: Option<i16>,
+    pub(super) current_log_score: Option<i16>,
     #[sqlx(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    log_score_locked_at: Option<chrono::DateTime<chrono::Utc>>,
-    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) log_score_locked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(super) completed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub(super) const DISCOVERABLE_RUN: &str = r#"
@@ -185,9 +185,56 @@ pub(super) fn final_skill_ids(skills: Option<serde_json::Value>) -> Option<Vec<i
 }
 
 #[derive(sqlx::FromRow)]
+struct CareerLogSummarySql {
+    reference: String,
+    account_id: Option<String>,
+    run_mode: String,
+    has_turn_log: bool,
+    visibility: Option<String>,
+    share_id: Option<String>,
+    share_scope: Option<String>,
+    redact_trainer: Option<bool>,
+    name: Option<String>,
+    card_id: Option<i32>,
+    scenario_id: i32,
+    region: String,
+    rank_score: Option<i64>,
+    turn_count: i32,
+    completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    historical_log_score: Option<i16>,
+    historical_log_score_runs: Option<i32>,
+    current_log_score: Option<i16>,
+    log_score_locked_at: Option<chrono::DateTime<chrono::Utc>>,
+    include_sparks: bool,
+    speed: Option<i16>,
+    stamina: Option<i16>,
+    power: Option<i16>,
+    guts: Option<i16>,
+    wit: Option<i16>,
+    deck_card_ids: Vec<i32>,
+    extra: Option<serde_json::Value>,
+    blue_type: Option<String>,
+    blue_stars: Option<i16>,
+    pink_type: Option<String>,
+    pink_stars: Option<i16>,
+    green_stars: Option<i16>,
+    white_count: Option<i16>,
+    sparks_3star: Option<i16>,
+    factor_ids: Option<Vec<i32>>,
+    factor_levels: Option<Vec<i16>>,
+}
+
+#[derive(sqlx::FromRow)]
 struct SharedRunLookup {
     #[sqlx(flatten)]
     build: WithBuild<TrainingRunRow>,
+    viewer_is_owner: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct SharedCareerLookup {
+    #[sqlx(flatten)]
+    build: WithBuild<career_reads::CareerRow>,
     viewer_is_owner: bool,
 }
 
@@ -195,8 +242,48 @@ pub(super) enum Detail<'a> {
     Owned { account_id: &'a str, run_id: Uuid },
 }
 
-pub(super) async fn detail(db: &PgPool, lookup: Detail<'_>) -> Result<TrainingRunRow, AppError> {
+pub(super) async fn detail_with_tables(
+    db: &PgPool,
+    lookup: Detail<'_>,
+    use_new_tables: bool,
+) -> Result<(TrainingRunRow, Option<String>), AppError> {
     let Detail::Owned { account_id, run_id } = lookup;
+
+    if use_new_tables {
+        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+        let build_join = career_reads::CAREER_BUILD_JOIN;
+        let sql = format!(
+            r#"
+            SELECT {cols}, build.*
+            FROM careers r
+            LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+            LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+            {build_join}
+               ON TRUE
+            WHERE r.account_id = $1 AND r.run_id = $2
+            "#
+        );
+
+        let mut row = sqlx::query_as::<_, WithBuild<career_reads::CareerRow>>(&sql)
+            .bind(account_id)
+            .bind(run_id)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Training run not found".into()))?;
+
+        let talent = row.talent_level();
+        let skills = final_skill_ids(row.skill_array.take());
+        let (mut run, folder_prefix) = row.run.into_run_and_prefix();
+        career_reads::apply_build_to_summary_metrics(
+            &mut run.summary_metrics,
+            &run.deck,
+            &row.supports,
+            talent,
+            skills,
+            true,
+        );
+        return Ok((run, folder_prefix));
+    }
 
     let sql = format!(
         r#"
@@ -224,15 +311,81 @@ pub(super) async fn detail(db: &PgPool, lookup: Detail<'_>) -> Result<TrainingRu
         }
     }
 
-    Ok(row.into_run())
+    Ok((row.into_run(), None))
 }
 
-pub(super) async fn shared_detail(
+pub(super) async fn shared_detail_with_tables(
     db: &PgPool,
     id: &str,
     viewer_user_id: Uuid,
-) -> Result<(TrainingRunRow, bool), AppError> {
+    use_new_tables: bool,
+) -> Result<(TrainingRunRow, bool, Option<String>), AppError> {
     let parsed_uuid = Uuid::parse_str(id).ok();
+
+    if use_new_tables {
+        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+        let build_join = career_reads::CAREER_BUILD_JOIN;
+        let sql = format!(
+            r#"
+            SELECT {cols},
+                   EXISTS (
+                       SELECT 1 FROM linked_accounts l
+                       WHERE l.account_id = r.account_id
+                         AND l.user_id = $3
+                         AND l.verification_status = 'verified'
+                   ) AS viewer_is_owner,
+                   build.*
+            FROM careers r
+            LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+            LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+            {build_join}
+               ON (
+                   EXISTS (
+                       SELECT 1 FROM linked_accounts l
+                       WHERE l.account_id = r.account_id
+                         AND l.user_id = $3
+                         AND l.verification_status = 'verified'
+                   )
+                   OR (
+                       NOT COALESCE('veterans' = ANY(p.hidden_sections), FALSE)
+                       AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}
+                   )
+               )
+            WHERE (($1::uuid IS NOT NULL AND r.run_id = $1) OR r.share_id = $2)
+              AND (
+                  r.visibility IN ('unlisted', 'public')
+                  OR EXISTS (
+                      SELECT 1 FROM linked_accounts l
+                      WHERE l.account_id = r.account_id
+                        AND l.user_id = $3
+                        AND l.verification_status = 'verified'
+                  )
+              )
+            "#
+        );
+
+        let mut row = sqlx::query_as::<_, SharedCareerLookup>(&sql)
+            .bind(parsed_uuid)
+            .bind(id)
+            .bind(viewer_user_id)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Shared run not found".into()))?;
+
+        let viewer_is_owner = row.viewer_is_owner;
+        let talent = row.build.talent_level();
+        let skills = final_skill_ids(row.build.skill_array.take());
+        let (mut run, folder_prefix) = row.build.run.into_run_and_prefix();
+        career_reads::apply_build_to_summary_metrics(
+            &mut run.summary_metrics,
+            &run.deck,
+            &row.build.supports,
+            talent,
+            skills,
+            true,
+        );
+        return Ok((run, viewer_is_owner, folder_prefix));
+    }
 
     let sql = format!(
         r#"
@@ -288,7 +441,7 @@ pub(super) async fn shared_detail(
         }
     }
 
-    Ok((row.build.into_run(), row.viewer_is_owner))
+    Ok((row.build.into_run(), row.viewer_is_owner, None))
 }
 
 pub(super) async fn public_logs(
@@ -333,7 +486,7 @@ pub(super) async fn personal_logs(
     list(&state.db, query, Listing::Owner(&account_id)).await
 }
 
-enum Listing<'a> {
+pub(super) enum Listing<'a> {
     Community,
     Trainer(&'a str),
     RollingLuck(&'a str),
@@ -352,6 +505,17 @@ async fn list(
     query: LogFilter,
     listing: Listing<'_>,
 ) -> Result<Json<Vec<LogSummary>>, AppError> {
+    Ok(Json(
+        list_with_tables(db, query, listing, career_reads::read_new_career_tables()).await?,
+    ))
+}
+
+pub(super) async fn list_with_tables(
+    db: &PgPool,
+    query: LogFilter,
+    listing: Listing<'_>,
+    use_new_tables: bool,
+) -> Result<Vec<LogSummary>, AppError> {
     let trainer_regex = query
         .trainer
         .as_deref()
@@ -372,20 +536,25 @@ async fn list(
         "r.completed_at DESC, r.run_id"
     };
 
+    let table = if use_new_tables {
+        "careers"
+    } else {
+        "training_runs"
+    };
     let mut sql = QueryBuilder::<Postgres>::new(
         "WITH page AS (
             SELECT r.* FROM unnest(",
     );
     sql.push_bind(regions);
-    sql.push(
+    sql.push(format!(
         "::text[]) area(region)
             CROSS JOIN LATERAL (
                 SELECT r.run_id, r.rank_score, r.completed_at
-                FROM training_runs r
+                FROM {table} r
                 LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
                 LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-                WHERE r.region = area.region AND r.status = 'completed' AND r.completed_at IS NOT NULL",
-    );
+                WHERE r.region = area.region AND r.status = 'completed' AND r.completed_at IS NOT NULL"
+    ));
     match listing {
         Listing::Community => {
             sql.push(format!(
@@ -443,17 +612,104 @@ async fn list(
              NULL::text AS share_scope, NULL::boolean AS redact_trainer, NULL::text AS share_id"
         )
     };
-    let sparks = if is_rolling {
-        "r.sparks"
-    } else {
-        "NULL::jsonb"
-    };
     let has_build = if is_owner {
         "TRUE".to_string()
     } else {
         format!("NOT COALESCE('veterans' = ANY(p.hidden_sections), FALSE) AND {FULL_REPLAY}")
     };
-    // Resolve veteran builds only for the selected page of eligible logs.
+
+    if use_new_tables {
+        let career_build_join = career_reads::CAREER_BUILD_JOIN;
+        let include_sparks = if is_rolling { "TRUE" } else { "FALSE" };
+        sql.push(format!(
+            ")
+            SELECT r.run_id::text AS reference, {shown},
+                   r.run_mode, t.name, r.card_id, r.scenario_id, r.region,
+                   r.rank_score::bigint AS rank_score, r.turn_count::int AS turn_count,
+                   r.completed_at, r.historical_log_score, r.historical_log_score_runs,
+                   r.current_log_score, r.log_score_locked_at,
+                   {include_sparks} AS include_sparks,
+                   r.speed, r.stamina, r.power, r.guts, r.wit, r.deck_card_ids, r.extra,
+                   r.blue_type, r.blue_stars, r.pink_type, r.pink_stars, r.green_stars,
+                   r.white_count, r.sparks_3star, r.factor_ids, r.factor_levels,
+                   build.*
+            FROM page
+            JOIN careers r ON r.run_id = page.run_id
+            LEFT JOIN trainer t ON t.account_id = r.account_id
+            LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+            {career_build_join} ON {has_build}
+            ORDER BY {order}"
+        ));
+
+        let logs = sql
+            .build_query_as::<WithBuild<CareerLogSummarySql>>()
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let talent_level = row.talent_level();
+                let final_skill_ids = final_skill_ids(row.skill_array);
+                let raw = row.run;
+                let final_stats = career_reads::rebuild_final_stats(
+                    raw.speed,
+                    raw.stamina,
+                    raw.power,
+                    raw.guts,
+                    raw.wit,
+                    raw.extra.as_ref(),
+                );
+                let deck_raw = career_reads::rebuild_deck(&raw.deck_card_ids, raw.extra.as_ref());
+                let deck = row.supports.public_deck(&deck_raw);
+                let sparks = raw.include_sparks.then(|| {
+                    visible_sparks(career_reads::rebuild_sparks(
+                        raw.blue_type.as_deref(),
+                        raw.blue_stars,
+                        raw.pink_type.as_deref(),
+                        raw.pink_stars,
+                        raw.green_stars,
+                        raw.white_count,
+                        raw.sparks_3star,
+                        raw.factor_ids.as_deref(),
+                        raw.factor_levels.as_deref(),
+                        raw.extra.as_ref(),
+                    ))
+                });
+                LogSummary {
+                    reference: raw.reference,
+                    account_id: raw.account_id,
+                    run_mode: raw.run_mode,
+                    has_turn_log: raw.has_turn_log,
+                    visibility: raw.visibility,
+                    share_id: raw.share_id,
+                    share_scope: raw.share_scope,
+                    redact_trainer: raw.redact_trainer,
+                    name: raw.name,
+                    card_id: raw.card_id,
+                    scenario_id: raw.scenario_id,
+                    region: raw.region,
+                    rank_score: raw.rank_score,
+                    turn_count: raw.turn_count,
+                    final_stats,
+                    sparks,
+                    deck,
+                    talent_level,
+                    final_skill_ids,
+                    historical_log_score: raw.historical_log_score,
+                    historical_log_score_runs: raw.historical_log_score_runs,
+                    current_log_score: raw.current_log_score,
+                    log_score_locked_at: raw.log_score_locked_at,
+                    completed_at: raw.completed_at,
+                }
+            })
+            .collect();
+        return Ok(logs);
+    }
+
+    let sparks = if is_rolling {
+        "r.sparks"
+    } else {
+        "NULL::jsonb"
+    };
     sql.push(format!(
         ")
         SELECT r.run_id::text AS reference, {shown}, {sparks} AS sparks,
@@ -481,7 +737,7 @@ async fn list(
             row.run
         })
         .collect();
-    Ok(Json(logs))
+    Ok(logs)
 }
 
 /// `None` when the name is too common for a list of trainers.

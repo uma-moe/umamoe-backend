@@ -76,7 +76,7 @@ impl DeckSources {
     }
 
     // Existing Companion clients expect numeric deck IDs in run history and detail responses.
-    pub(super) fn known_levels(&self, deck: &Value) -> Option<Value> {
+    pub(in crate::handlers::companion) fn known_levels(&self, deck: &Value) -> Option<Value> {
         let deck = slots(deck);
         let levels: Vec<_> = deck
             .iter()

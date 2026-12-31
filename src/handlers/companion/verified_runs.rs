@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{fetch_owned_run, remove_run, AppState, RaceReplayRow, TrainingRunRow};
+use super::{career_reads, fetch_owned_run, remove_run, AppState, RaceReplayRow, TrainingRunRow};
 use crate::errors::AppError;
 
 const FROM_VARIABLE: &str = "COMPANION_SIGNED_FROM";
@@ -207,12 +207,24 @@ async fn remove_unverified(state: &AppState, from: DateTime<Utc>) -> Result<(), 
     Ok(())
 }
 
-/// Runs without a time were never finished.
 async fn unverified(db: &PgPool, from: DateTime<Utc>) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
-    sqlx::query_as(
+    unverified_with_tables(db, from, career_reads::read_new_career_tables()).await
+}
+
+pub(super) async fn unverified_with_tables(
+    db: &PgPool,
+    from: DateTime<Utc>,
+    use_new_tables: bool,
+) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
+    let table = if use_new_tables {
+        "careers"
+    } else {
+        "training_runs"
+    };
+    let sql = format!(
         r#"
         SELECT account_id, run_id
-        FROM training_runs
+        FROM {table}
         WHERE created_at >= $1
           AND (NOT signed OR log_verdict = 'failed' OR bot_verification = 'mismatch')
           AND (bot_verification <> 'verified' OR log_verdict = 'failed')
@@ -220,12 +232,13 @@ async fn unverified(db: &PgPool, from: DateTime<Utc>) -> Result<Vec<(String, Uui
         ORDER BY created_at
         LIMIT $3
         "#,
-    )
-    .bind(from)
-    .bind(KEPT_DAYS as i32)
-    .bind(BATCH)
-    .fetch_all(db)
-    .await
+    );
+    sqlx::query_as(&sql)
+        .bind(from)
+        .bind(KEPT_DAYS as i32)
+        .bind(BATCH)
+        .fetch_all(db)
+        .await
 }
 
 #[cfg(test)]

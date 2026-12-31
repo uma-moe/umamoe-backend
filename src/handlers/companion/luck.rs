@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
 
-use super::{community_stats::snapshot, profile_records, require_owner, training_logs};
+use super::{
+    career_reads, community_stats::snapshot, profile_records, require_owner, training_logs,
+};
 use crate::{errors::AppError, AppState};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -103,7 +105,7 @@ fn is_missing_relation_or_column(error: &sqlx::Error) -> bool {
 }
 
 impl Kind {
-    fn source(self, view: View) -> String {
+    fn source_with_tables(self, view: View, use_new_tables: bool) -> String {
         match self {
             Self::Pulls => r#"
                 SELECT account_id, banner_id AS group_id, gacha_type AS metric,
@@ -121,20 +123,37 @@ impl Kind {
                         training_logs::IDENTIFIED_TRAINER,
                     ),
                 };
-                format!(
-                    r#"
-                SELECT r.account_id, r.scenario_id AS group_id, metric, r.run_mode AS mode,
-                       r.region, stars = '3' AS hit, NULL::int AS second_tier
-                FROM training_runs r
-                LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
-                LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-                CROSS JOIN LATERAL (VALUES
-                    ('blue', sparks->>'blue_stars'),
-                    ('pink', sparks->>'pink_stars')
-                ) AS spark(metric, stars)
-                WHERE r.status = 'completed' AND stars IN ('1', '2', '3') {shared}
-            "#
-                )
+                if use_new_tables {
+                    format!(
+                        r#"
+                    SELECT r.account_id, r.scenario_id AS group_id, metric, r.run_mode AS mode,
+                           r.region, stars = 3 AS hit, NULL::int AS second_tier
+                    FROM careers r
+                    LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+                    LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+                    CROSS JOIN LATERAL (VALUES
+                        ('blue', r.blue_stars),
+                        ('pink', r.pink_stars)
+                    ) AS spark(metric, stars)
+                    WHERE r.status = 'completed' AND stars BETWEEN 1 AND 3 {shared}
+                "#
+                    )
+                } else {
+                    format!(
+                        r#"
+                    SELECT r.account_id, r.scenario_id AS group_id, metric, r.run_mode AS mode,
+                           r.region, stars = '3' AS hit, NULL::int AS second_tier
+                    FROM training_runs r
+                    LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+                    LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+                    CROSS JOIN LATERAL (VALUES
+                        ('blue', sparks->>'blue_stars'),
+                        ('pink', sparks->>'pink_stars')
+                    ) AS spark(metric, stars)
+                    WHERE r.status = 'completed' AND stars IN ('1', '2', '3') {shared}
+                "#
+                    )
+                }
             }
         }
     }
@@ -206,13 +225,23 @@ impl Kind {
         account: &str,
         view: View,
     ) -> Result<Vec<Sample>, AppError> {
-        // Training rollups include the owner's private runs.
         if matches!(view, View::Owner) || matches!(self, Self::Pulls) {
             if let Some(rolled) = self.personal_from_rollups(db, account).await? {
                 return Ok(rolled);
             }
         }
 
+        self.personal_raw_with_tables(db, account, view, career_reads::read_new_career_tables())
+            .await
+    }
+
+    pub(super) async fn personal_raw_with_tables(
+        self,
+        db: &PgPool,
+        account: &str,
+        view: View,
+        use_new_tables: bool,
+    ) -> Result<Vec<Sample>, AppError> {
         let sql = format!(
             r#"
             SELECT group_id, metric, mode, region, COUNT(*) AS attempts,
@@ -223,14 +252,14 @@ impl Kind {
             GROUP BY group_id, metric, mode, region
             ORDER BY group_id DESC, metric, mode, region
         "#,
-            self.source(view)
+            self.source_with_tables(view, use_new_tables)
         );
 
         Ok(sqlx::query_as(&sql).bind(account).fetch_all(db).await?)
     }
 }
 
-enum View {
+pub(super) enum View {
     Owner,
     Visitor,
 }
