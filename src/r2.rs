@@ -182,6 +182,44 @@ impl R2Client {
         Ok(Some(resp.bytes().await?.to_vec()))
     }
 
+    pub async fn get_object_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>, R2Error> {
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        let canonical_uri = build_canonical_uri(bucket, key);
+        let url = format!("{}{}", self.config.endpoint, canonical_uri);
+        let mut headers =
+            self.signed_headers(Method::GET.as_str(), &canonical_uri, &[], &[], Utc::now())?;
+        let end = offset.saturating_add(len - 1);
+        let range_val = format!("bytes={offset}-{end}");
+        headers.insert(
+            reqwest::header::RANGE,
+            HeaderValue::from_str(&range_val).map_err(|e| R2Error::InvalidHeader(e.to_string()))?,
+        );
+
+        let resp = self.http.get(&url).headers(headers).send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(R2Error::Upstream {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+
+        Ok(Some(resp.bytes().await?.to_vec()))
+    }
+
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), R2Error> {
         let canonical_uri = build_canonical_uri(bucket, key);
         let url = format!("{}{}", self.config.endpoint, canonical_uri);
@@ -517,5 +555,67 @@ mod tests {
         let (keys, token) = parse_list_objects_v2_xml(xml);
         assert_eq!(keys, vec!["u/1/raw/a&b.json.gz", "u/1/raw/c.json.gz"]);
         assert_eq!(token.as_deref(), Some("tok%2B1"));
+    }
+
+    #[tokio::test]
+    async fn get_object_range_sends_inclusive_byte_range_and_handles_missing() {
+        use axum::{
+            extract::Path as AxumPath, http::HeaderMap, http::StatusCode, routing::get, Router,
+        };
+
+        async fn serve(
+            AxumPath((_bucket, key)): AxumPath<(String, String)>,
+            headers: HeaderMap,
+        ) -> Result<(StatusCode, Vec<u8>), StatusCode> {
+            if key == "missing.zst" {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let payload = b"0123456789abcdef";
+            if let Some(range) = headers
+                .get(reqwest::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                let spec = range.strip_prefix("bytes=").unwrap();
+                let (s, e) = spec.split_once('-').unwrap();
+                let start: usize = s.parse().unwrap();
+                let end: usize = e.parse().unwrap();
+                return Ok((StatusCode::PARTIAL_CONTENT, payload[start..=end].to_vec()));
+            }
+            Ok((StatusCode::OK, payload.to_vec()))
+        }
+
+        let app = Router::new().route("/:bucket/*key", get(serve));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut cfg = test_config();
+        cfg.endpoint = format!("http://{addr}");
+        cfg.host = addr.to_string();
+        let client = R2Client::with_config(cfg);
+
+        assert_eq!(
+            client
+                .get_object_range("umamoe-replays", "file.zst", 3, 5)
+                .await
+                .unwrap(),
+            Some(b"34567".to_vec())
+        );
+        assert_eq!(
+            client
+                .get_object_range("umamoe-replays", "file.zst", 3, 0)
+                .await
+                .unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            client
+                .get_object_range("umamoe-replays", "missing.zst", 0, 4)
+                .await
+                .unwrap(),
+            None
+        );
+
+        server.abort();
     }
 }

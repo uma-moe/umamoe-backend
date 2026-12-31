@@ -600,6 +600,8 @@ pub struct CompanionExportBundle {
     pub loh_chara_stats: Vec<LohCharaStatEntry>,
     pub cm_chara_stats: Vec<CmCharaStatEntry>,
     pub event_records: Vec<TrainerEventRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub career_race_sets: Vec<CareerRaceSetSummary>,
     pub automation_attested: bool,
     pub r2_objects: CompanionR2Manifest,
 }
@@ -925,4 +927,88 @@ pub struct EconomyResponse {
     pub region: String,
     pub balances: Option<EconomyBalancesRow>,
     pub daily: Vec<EconomyDailyRow>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CareerRaceSetListQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CareerRaceSetSummary {
+    pub set_id: Uuid,
+    pub account_id: String,
+    pub is_career_known: bool,
+    pub region: String,
+    pub recorded_at: DateTime<Utc>,
+    pub signed: bool,
+    pub replay_ids: Vec<Uuid>,
+    pub turns: Vec<i16>,
+    pub race_ids: Vec<i32>,
+    pub ranks: Vec<i16>,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub packed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CareerRaceItem {
+    pub replay_id: Uuid,
+    pub turn: i16,
+    pub race_id: i32,
+    pub rank: i16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CareerRaceSetDetailResponse {
+    #[serde(flatten)]
+    pub set: CareerRaceSetSummary,
+    pub races: Vec<CareerRaceItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CareerRaceDetailResponse {
+    pub set_id: Uuid,
+    pub replay_id: Uuid,
+    pub account_id: String,
+    pub region: String,
+    pub turn: Option<i16>,
+    pub race_id: Option<i32>,
+    pub rank: Option<i16>,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_engine_build: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CareerRaceShareResponse {
+    pub set_id: Uuid,
+    pub visibility: String,
+    pub redact_trainer: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublicCareerRaceShareResponse {
+    pub set_id: Uuid,
+    pub replay_id: Uuid,
+    pub account_id: Option<String>,
+    pub region: String,
+    pub turn: Option<i16>,
+    pub race_id: Option<i32>,
+    pub rank: Option<i16>,
+    pub visibility: String,
+    pub redact_trainer: bool,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_status: Option<String>,
+    pub is_owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
 }

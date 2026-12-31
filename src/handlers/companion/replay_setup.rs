@@ -556,6 +556,23 @@ pub(in crate::handlers::companion) async fn verify_recording(
     payload: &Value,
     resolved_course_id: Option<u32>,
 ) -> VerifyOutcome {
+    verify_recording_with_career(simulator, payload, resolved_course_id, false).await
+}
+
+pub(in crate::handlers::companion) async fn verify_career_recording(
+    simulator: &Simulator,
+    payload: &Value,
+    resolved_course_id: Option<u32>,
+) -> VerifyOutcome {
+    verify_recording_with_career(simulator, payload, resolved_course_id, true).await
+}
+
+async fn verify_recording_with_career(
+    simulator: &Simulator,
+    payload: &Value,
+    resolved_course_id: Option<u32>,
+    is_career: bool,
+) -> VerifyOutcome {
     if !has_any_scenario(payload) {
         return VerifyOutcome::Unverifiable {
             reason: "no_scenario".into(),
@@ -603,7 +620,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
                 round_course,
                 None,
                 true,
-                false,
+                is_career,
                 "uma.moe/replay-verify",
             ) else {
                 return VerifyOutcome::Unverifiable {
@@ -663,7 +680,7 @@ pub(in crate::handlers::companion) async fn verify_recording(
         course_hint,
         None,
         true,
-        false,
+        is_career,
         "uma.moe/replay-verify",
     ) else {
         return VerifyOutcome::Unverifiable {
@@ -713,6 +730,39 @@ pub(in crate::handlers::companion) async fn reconstruct_payload(
     setup_json: &Value,
     course_id_hint: Option<u32>,
     race_instance_id_hint: Option<u32>,
+) -> Result<Value, AppError> {
+    reconstruct_payload_with_career(
+        simulator,
+        setup_json,
+        course_id_hint,
+        race_instance_id_hint,
+        false,
+    )
+    .await
+}
+
+pub(in crate::handlers::companion) async fn reconstruct_career_payload(
+    simulator: &Simulator,
+    setup_json: &Value,
+    course_id_hint: Option<u32>,
+    race_instance_id_hint: Option<u32>,
+) -> Result<Value, AppError> {
+    reconstruct_payload_with_career(
+        simulator,
+        setup_json,
+        course_id_hint,
+        race_instance_id_hint,
+        true,
+    )
+    .await
+}
+
+async fn reconstruct_payload_with_career(
+    simulator: &Simulator,
+    setup_json: &Value,
+    course_id_hint: Option<u32>,
+    race_instance_id_hint: Option<u32>,
+    is_career: bool,
 ) -> Result<Value, AppError> {
     let mut reconstructed = setup_json.clone();
 
@@ -795,7 +845,7 @@ pub(in crate::handlers::companion) async fn reconstruct_payload(
         course_hint,
         race_instance_id_hint,
         false,
-        false,
+        is_career,
         "uma.moe/replay-playback",
     )
     .ok_or_else(|| AppError::BadRequest("Incomplete race setup".into()))?;

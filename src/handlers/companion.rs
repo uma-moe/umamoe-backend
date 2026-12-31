@@ -1,6 +1,7 @@
 mod access;
 mod benchmarks;
 mod career_backfill;
+mod career_races;
 mod career_reads;
 mod career_storage;
 mod cm_win_rates;
@@ -43,6 +44,7 @@ use axum::{
 pub(crate) use career_backfill::{
     run_compaction as backfill_career_compaction, run_copy as backfill_careers,
 };
+pub(crate) use career_races::run_checker as process_career_races;
 use chrono::Utc;
 pub(crate) use cm_win_rates::process_cm_uploads;
 use futures::stream::{self, StreamExt};
@@ -107,6 +109,10 @@ pub fn public_router() -> Router<AppState> {
         .route("/rankings", get(rankings::rankings))
         .route("/shares/runs/:share_id", get(get_public_run_share))
         .route("/shares/replays/:share_id", get(replay_shares::get))
+        .route(
+            "/shares/career-races/:set_id/:replay_id",
+            get(career_races::get_shared_race),
+        )
         .route("/cm/:account_id", get(get_cm_results))
         .route("/cm/:account_id/win-rates", get(cm_win_rates::list))
         .route(
@@ -189,6 +195,19 @@ pub fn protected_router() -> Router<AppState> {
         .route(
             "/replays/:account_id/:replay_id/share",
             patch(replay_shares::update),
+        )
+        .route("/career-races/:account_id", get(career_races::list_sets))
+        .route(
+            "/career-races/:account_id/:set_id",
+            get(career_races::get_set).delete(career_races::delete_set),
+        )
+        .route(
+            "/career-races/:account_id/:set_id/:replay_id",
+            get(career_races::get_race),
+        )
+        .route(
+            "/career-races/:account_id/:set_id/share",
+            patch(career_races::update_share),
         )
         .route(
             "/automation/attestation/:account_id",
@@ -2305,10 +2324,14 @@ async fn export_companion_data(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let replay_keys: Vec<String> = race_replays
+    let (career_race_sets, career_waiting_keys) =
+        career_races::export_sets_for_account(&state.db, &account_id).await?;
+
+    let mut replay_keys: Vec<String> = race_replays
         .iter()
         .filter_map(|r| r.r2_key.clone())
         .collect();
+    replay_keys.extend(career_waiting_keys);
 
     Ok(Json(CompanionExportBundle {
         account_id: account_id.clone(),
@@ -2328,6 +2351,7 @@ async fn export_companion_data(
         loh_chara_stats,
         cm_chara_stats,
         event_records,
+        career_race_sets,
         automation_attested,
         r2_objects: CompanionR2Manifest {
             runs_prefix: format!("u/{account_id}/"),
@@ -2569,6 +2593,10 @@ async fn delete_companion_data(
         }
     }
 
+    let (career_deleted, career_recording_keys) =
+        career_races::delete_account_career_races(&mut tx, &account_id).await?;
+    deleted_postgres_rows += career_deleted;
+
     if let Ok(pepper) = attestation_pepper() {
         let account_hash = compute_account_hash(&pepper, &account_id);
         let res = sqlx::query("DELETE FROM automation_attestations WHERE account_hash = $1")
@@ -2582,6 +2610,9 @@ async fn delete_companion_data(
 
     if let Some(wd) = state.work_dir.as_deref() {
         let _ = wd.delete_account_dirs(&account_id).await;
+        for key in &career_recording_keys {
+            let _ = wd.delete_replay_file(key).await;
+        }
     }
 
     let mut deleted_r2_objects = 0usize;
