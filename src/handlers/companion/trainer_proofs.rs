@@ -48,8 +48,10 @@ const MOST_PROOFS_PER_DAY: i64 = 20;
 const MOST_TRUSTED: i64 = 5;
 /// Everything a linked trainer opens to its owner. Unlinking keeps these rows, so a login alone must
 /// not open them. A new table with data of a trainer belongs in here.
-const OWNER_TABLES: [&str; 20] = [
+const OWNER_TABLES: [&str; 22] = [
     "career_plans",
+    "career_race_sets",
+    "career_races_waiting",
     "careers",
     "race_replays",
     "race_schedules",
@@ -1250,5 +1252,7 @@ mod tests {
     #[test]
     fn owner_tables_includes_races() {
         assert!(OWNER_TABLES.contains(&"races"));
+        assert!(OWNER_TABLES.contains(&"career_races_waiting"));
+        assert!(OWNER_TABLES.contains(&"career_race_sets"));
     }
 }

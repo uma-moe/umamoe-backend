@@ -16,17 +16,17 @@ const BATCH_SIZE: i64 = 8;
 const MAX_RECORDING_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
-struct OptionADecision {
-    next_status: Option<&'static str>,
-    engine_build: Option<String>,
-    validation_json: Option<Value>,
-    mark_verified: bool,
-    clear_recording: bool,
-    preserve_to_r2: bool,
-    retry_later: bool,
+pub(super) struct OptionADecision {
+    pub(super) next_status: Option<&'static str>,
+    pub(super) engine_build: Option<String>,
+    pub(super) validation_json: Option<Value>,
+    pub(super) mark_verified: bool,
+    pub(super) clear_recording: bool,
+    pub(super) preserve_to_r2: bool,
+    pub(super) retry_later: bool,
 }
 
-fn evaluate_option_a_outcome(
+pub(super) fn evaluate_option_a_outcome(
     verify_result: Option<VerifyOutcome>,
     playable: bool,
 ) -> OptionADecision {
@@ -102,7 +102,7 @@ fn evaluate_option_a_outcome(
     }
 }
 
-async fn preserve_recording_to_r2_and_verify(
+pub(super) async fn preserve_recording_to_r2_and_verify(
     storage: &R2Client,
     r2_key: &str,
     local_bytes: &[u8],

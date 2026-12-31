@@ -452,6 +452,7 @@ async fn main() -> anyhow::Result<()> {
     if companion_workers_enabled {
         tokio::spawn(companion::process_cm_uploads(state.clone()));
         tokio::spawn(companion::process_replay_overviews(state.clone()));
+        tokio::spawn(companion::process_career_races(state.clone()));
         tokio::spawn(companion::check_runs(state.clone()));
         tokio::spawn(companion::abandon_stale_runs(pool.clone()));
         tokio::spawn(companion::backfill_races(state.clone()));
