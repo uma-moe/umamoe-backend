@@ -995,6 +995,7 @@ mod tests {
             user_writes_disabled: false,
             simulator: Some(Arc::new(Simulator::new(url, "unused-keys.txt").unwrap())),
             r2: None,
+            work_dir: None,
         }
     }
 
@@ -1206,6 +1207,7 @@ mod tests {
             user_writes_disabled: false,
             simulator: Some(Arc::new(simulator)),
             r2: None,
+            work_dir: None,
         };
         let app = routes().with_state(state);
         let request = || {

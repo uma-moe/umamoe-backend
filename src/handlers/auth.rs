@@ -1887,6 +1887,7 @@ mod tests {
             user_writes_disabled: false,
             simulator: None,
             r2: None,
+            work_dir: None,
         };
         let request = axum::http::Request::builder()
             .method(method)

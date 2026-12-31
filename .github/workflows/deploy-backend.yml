@@ -437,6 +437,13 @@ jobs:
             echo "Publift site-check network file not found at $publift_networks_file; exception disabled." >&2
           fi
 
+          if [ -d "/mnt/storagebox-umapyon" ]; then
+            docker_args+=(
+              --mount
+              "type=bind,source=/mnt/storagebox-umapyon,target=/mnt/storagebox-umapyon,bind-propagation=rslave"
+            )
+          fi
+
           if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then
             docker_args+=(--env-file "$companion_env_file")
           fi
@@ -868,6 +875,13 @@ jobs:
             )
           else
             echo "Publift site-check network file not found at $publift_networks_file; exception disabled." >&2
+          fi
+
+          if [ -d "/mnt/storagebox-umapyon" ]; then
+            docker_args+=(
+              --mount
+              "type=bind,source=/mnt/storagebox-umapyon,target=/mnt/storagebox-umapyon,bind-propagation=rslave"
+            )
           fi
 
           if [ -n "$companion_env_file" ] && [ -s "$companion_env_file" ]; then

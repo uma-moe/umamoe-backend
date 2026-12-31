@@ -711,6 +711,7 @@ mod tests {
             user_writes_disabled: false,
             simulator: None,
             r2: None,
+            work_dir: None,
         };
         let mut hashless = requested.clone();
         for key in ["id", "user_id", "content_hash", "created_at", "updated_at"] {
