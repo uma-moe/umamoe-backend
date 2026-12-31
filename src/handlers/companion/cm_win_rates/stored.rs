@@ -438,21 +438,27 @@ async fn resolve_replay_race_num(
         recorded_at: DateTime<Utc>,
     }
 
-    let existing_replays = sqlx::query_as::<_, ReplaySlotRow>(
+    let table = if super::super::race_storage::read_new_race_tables() {
+        "races"
+    } else {
+        "race_replays"
+    };
+    let slot_sql = format!(
         "SELECT replay_id, round_no, race_num, recorded_at
-         FROM race_replays
+         FROM {table}
          WHERE account_id = $1
            AND cm_id = $2
            AND race_kind IN ('cm', 'champions_meeting')
            AND (round_no = $3 OR round_no IS NULL)
-         ORDER BY recorded_at ASC, replay_id ASC",
-    )
-    .bind(account_id)
-    .bind(cm_id)
-    .bind(round_no)
-    .fetch_all(db)
-    .await
-    .ok()?;
+         ORDER BY recorded_at ASC, replay_id ASC"
+    );
+    let existing_replays = sqlx::query_as::<_, ReplaySlotRow>(&slot_sql)
+        .bind(account_id)
+        .bind(cm_id)
+        .bind(round_no)
+        .fetch_all(db)
+        .await
+        .ok()?;
 
     let mut used: HashSet<i16> = sqlx::query_scalar::<_, i16>(
         "SELECT race_num FROM trainer_cm_win_rates
@@ -1093,7 +1099,21 @@ impl Lobby {
     }
 
     pub(super) async fn load(&self, state: &AppState) -> Result<Upload, AppError> {
-        let payload = if let Some(setup) = &self.setup_json {
+        let loaded_race_setup =
+            if self.setup_json.is_none() && super::super::race_storage::read_new_race_tables() {
+                if let Some(replay_id) = self.replay_id {
+                    super::super::race_storage::load_race_setup(&state.db, replay_id)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let setup_ref = self.setup_json.as_ref().or(loaded_race_setup.as_ref());
+        let payload = if let Some(setup) = setup_ref {
             for source in [
                 setup,
                 &setup["race"],
@@ -1478,8 +1498,13 @@ pub(crate) async fn run(state: AppState) {
     let mut since: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut sweep_start = chrono::Utc::now();
     let mut next_retry = sweep_start + chrono::Duration::hours(1);
+    let pending_sql = if super::super::race_storage::read_new_race_tables() {
+        include_str!("pending_races.sql")
+    } else {
+        include_str!("pending.sql")
+    };
     loop {
-        let page = match sqlx::query_as::<_, Lobby>(include_str!("pending.sql"))
+        let page = match sqlx::query_as::<_, Lobby>(pending_sql)
             .bind(&cursor.0)
             .bind(cursor.1)
             .bind(cursor.2)

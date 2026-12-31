@@ -1,6 +1,6 @@
 use super::{
-    map_r2_err, replay_setup, require_owner, validate_visibility, work_dir, AppError, AppState,
-    AuthenticatedUser, RaceReplayRow, RecordsViewer,
+    map_r2_err, race_storage, replay_setup, require_owner, validate_visibility, work_dir, AppError,
+    AppState, AuthenticatedUser, RaceReplayRow, RecordsViewer,
 };
 use crate::{
     handlers::simulator_guard::{Refused, RouteLimit},
@@ -25,21 +25,71 @@ mod tests;
 const CACHE_POLICY: &str = "private, no-store";
 
 #[derive(sqlx::FromRow)]
-struct ShareableReplayRow {
+pub(super) struct ShareableReplayRow {
     #[sqlx(flatten)]
-    row: RaceReplayRow,
+    pub(super) row: RaceReplayRow,
     #[sqlx(default)]
-    setup_json: Option<Value>,
+    pub(super) setup_json: Option<Value>,
     #[sqlx(default)]
+    pub(super) viewer_is_owner: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ShareableRaceRow {
+    #[sqlx(flatten)]
+    race: race_storage::RaceFromRacesRow,
     viewer_is_owner: bool,
 }
 
-async fn fetch_shareable(
-    state: &AppState,
+pub(super) async fn fetch_shareable_with_tables(
+    db: &sqlx::PgPool,
     id: &str,
     viewer_user_id: Uuid,
+    use_new_tables: bool,
 ) -> Result<Option<ShareableReplayRow>, sqlx::Error> {
     let parsed_uuid = Uuid::parse_str(id).ok();
+    if use_new_tables {
+        let sql = format!(
+            "SELECT {},
+                    EXISTS (
+                        SELECT 1 FROM linked_accounts l
+                        WHERE l.account_id = r.account_id
+                          AND l.user_id = $3
+                          AND l.verification_status = 'verified'
+                    ) AS viewer_is_owner
+             FROM races r
+             WHERE (($1::uuid IS NOT NULL AND r.replay_id = $1) OR r.share_id = $2)
+               AND (
+                   r.visibility IN ('unlisted', 'public')
+                   OR EXISTS (
+                       SELECT 1 FROM linked_accounts l
+                       WHERE l.account_id = r.account_id
+                         AND l.user_id = $3
+                         AND l.verification_status = 'verified'
+                   )
+               )",
+            race_storage::RACES_SELECT_COLUMNS
+        );
+        let found: Option<ShareableRaceRow> = sqlx::query_as(&sql)
+            .bind(parsed_uuid)
+            .bind(id)
+            .bind(viewer_user_id)
+            .fetch_optional(db)
+            .await?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let replay = found.race.into_race_replay_row(false);
+        let setup_json = race_storage::load_race_setup(db, replay.replay_id)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("Corrupt race setup: {e}")))?;
+        return Ok(Some(ShareableReplayRow {
+            row: replay,
+            setup_json,
+            viewer_is_owner: found.viewer_is_owner,
+        }));
+    }
+
     match sqlx::query_as::<_, ShareableReplayRow>(
         "SELECT r.*,
                 EXISTS (
@@ -63,7 +113,7 @@ async fn fetch_shareable(
     .bind(parsed_uuid)
     .bind(id)
     .bind(viewer_user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await
     {
         Ok(row) => Ok(row),
@@ -99,7 +149,7 @@ async fn fetch_shareable(
             .bind(parsed_uuid)
             .bind(id)
             .bind(viewer_user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(db)
             .await?;
             Ok(row.map(|found| ShareableReplayRow {
                 row: found.row,
@@ -109,6 +159,20 @@ async fn fetch_shareable(
         }
         Err(err) => Err(err),
     }
+}
+
+async fn fetch_shareable(
+    state: &AppState,
+    id: &str,
+    viewer_user_id: Uuid,
+) -> Result<Option<ShareableReplayRow>, sqlx::Error> {
+    fetch_shareable_with_tables(
+        &state.db,
+        id,
+        viewer_user_id,
+        race_storage::read_new_race_tables(),
+    )
+    .await
 }
 
 pub(super) async fn get(
@@ -250,11 +314,22 @@ pub(super) async fn update(
     entry.row.redact_trainer = body.redact_trainer.unwrap_or(entry.row.redact_trainer);
     if body.visibility != "private" {
         let has_r2 = entry.row.r2_key.is_some();
-        let has_setup = entry
+        let has_setup_json = entry
             .setup_json
             .as_ref()
             .is_some_and(replay_setup::has_playable_setup);
-        if !has_r2 && !has_setup {
+        let has_packed_setup = if !has_r2 && !has_setup_json && race_storage::read_new_race_tables()
+        {
+            race_storage::load_race_setup(&state.db, replay_id)
+                .await
+                .ok()
+                .flatten()
+                .as_ref()
+                .is_some_and(replay_setup::has_playable_setup)
+        } else {
+            false
+        };
+        if !has_r2 && !has_setup_json && !has_packed_setup {
             return Err(AppError::BadRequest("No playable recording found".into()));
         }
     }

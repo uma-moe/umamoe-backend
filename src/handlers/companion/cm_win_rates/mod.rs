@@ -61,12 +61,43 @@ pub(super) async fn list(
     ))
 }
 
-pub(super) async fn outcomes(
+pub(super) async fn outcomes_with_tables(
     db: &PgPool,
     account: &str,
     cm_id: Option<i32>,
     viewer: Uuid,
+    use_new_tables: bool,
 ) -> Result<Vec<CmWinRate>, sqlx::Error> {
+    if use_new_tables {
+        return sqlx::query_as(
+            "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won,
+                    (w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)) AS race_details_visible,
+                    CASE
+                        WHEN w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)
+                        THEN w.runners
+                        ELSE '[]'::jsonb
+                    END AS runners,
+                    w.user_id=$3 AND w.round_no < 3 AND w.dealt_team_wins IS NULL AND (
+                        w.replay_input IS NOT NULL OR w.replay_id IS NOT NULL OR w.has_mood_draw_source
+                    ) AS can_draw_moods,
+                    CASE WHEN w.user_id=$3 THEN w.replay_id END AS replay_id,
+                    w.replay_input IS NOT NULL AND (
+                        w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)
+                    ) AS replay_available
+             FROM trainer_cm_win_rates w
+             JOIN linked_accounts l ON l.account_id=w.account_id AND l.user_id=w.user_id
+             LEFT JOIN races r ON r.replay_id=w.replay_id AND r.account_id=w.account_id
+             WHERE w.account_id=$1 AND ($2::int IS NULL OR w.cm_id=$2)
+               AND l.verification_status='verified'
+             ORDER BY w.cm_id DESC, w.round_no, w.race_num",
+        )
+        .bind(account)
+        .bind(cm_id)
+        .bind(viewer)
+        .fetch_all(db)
+        .await;
+    }
+
     let fast = sqlx::query_as(
         "SELECT w.cm_id, w.round_no, w.race_num, w.team_wins, w.dealt_team_wins, w.runs, w.won,
                 (w.user_id=$3 OR (w.replay_id IS NOT NULL AND r.visibility='public' AND NOT r.redact_trainer)) AS race_details_visible,
@@ -135,6 +166,22 @@ pub(super) async fn outcomes(
         }
         Err(err) => Err(err),
     }
+}
+
+pub(super) async fn outcomes(
+    db: &PgPool,
+    account: &str,
+    cm_id: Option<i32>,
+    viewer: Uuid,
+) -> Result<Vec<CmWinRate>, sqlx::Error> {
+    outcomes_with_tables(
+        db,
+        account,
+        cm_id,
+        viewer,
+        super::race_storage::read_new_race_tables(),
+    )
+    .await
 }
 
 fn busy(seconds: u64) -> Response {

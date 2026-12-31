@@ -8,8 +8,35 @@ use uuid::Uuid;
 
 /// Call this when the engine is done with a race. Two versions that both come out right stay
 /// doubtful, because then one of them was rolled again.
-pub(super) async fn settle(db: &PgPool, replay_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+pub(super) async fn settle_with_tables(
+    db: &PgPool,
+    replay_id: Uuid,
+    use_new_tables: bool,
+) -> Result<(), sqlx::Error> {
+    let sql = if use_new_tables {
+        r#"
+        WITH room AS (
+            SELECT replay_id, race_print, sim_status
+            FROM races
+            WHERE race_room = (SELECT race_room FROM races WHERE replay_id = $1)
+              AND NOT race_findings && ARRAY['not_in_race', 'runner_differs']
+        ), replayed AS (
+            SELECT race_print FROM room WHERE sim_status = 'verified' GROUP BY race_print
+        ), winner AS (
+            SELECT race_print FROM replayed
+            WHERE (SELECT COUNT(*) FROM replayed) = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM room
+                  WHERE sim_status = 'pending' AND room.race_print <> replayed.race_print)
+        )
+        UPDATE race_replays
+        SET race_confirmed = race_confirmed AND race_replays.race_print = winner.race_print,
+            race_findings = CASE WHEN race_replays.race_print = winner.race_print
+                THEN '{}' ELSE ARRAY['room_differs'] END
+        FROM room, winner
+        WHERE race_replays.replay_id = room.replay_id
+        "#
+    } else {
         r#"
         WITH room AS (
             SELECT replay_id, race_print, sim_status
@@ -31,12 +58,14 @@ pub(super) async fn settle(db: &PgPool, replay_id: Uuid) -> Result<(), sqlx::Err
                 THEN '{}' ELSE ARRAY['room_differs'] END
         FROM room, winner
         WHERE race_replays.replay_id = room.replay_id
-        "#,
-    )
-    .bind(replay_id)
-    .execute(db)
-    .await?;
+        "#
+    };
+    sqlx::query(sql).bind(replay_id).execute(db).await?;
     Ok(())
+}
+
+pub(super) async fn settle(db: &PgPool, replay_id: Uuid) -> Result<(), sqlx::Error> {
+    settle_with_tables(db, replay_id, super::race_storage::read_new_race_tables()).await
 }
 
 #[cfg(test)]
