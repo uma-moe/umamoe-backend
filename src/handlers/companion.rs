@@ -1282,7 +1282,7 @@ async fn get_analytics(
                COALESCE(SUM(luck_score_count), 0)::bigint AS luck_score_count,
                MAX(last_run_at) AS last_run_at,
                MAX(updated_at) AS updated_at
-        FROM trainer_run_analytics_rollup
+        FROM trainer_run_region_rollup
         WHERE account_id = $1
         GROUP BY account_id, scenario_id, run_mode
         ORDER BY scenario_id ASC, run_mode ASC
@@ -1336,13 +1336,14 @@ async fn get_economy(
 
     let balances_fut = sqlx::query_as::<_, EconomyBalancesRow>(
         r#"
-        SELECT account_id, region, carats_free, carats_paid, monies,
-               support_points, friend_points, club_points,
-               tp, max_tp, tp_max_recovery_time,
-               rp, max_rp, rp_max_recovery_time,
-               fans, items_json, observed_at, updated_at
-        FROM trainer_economy_balances
-        WHERE account_id = $1 AND region = $2
+        SELECT b.account_id, b.region, b.carats_free, b.carats_paid, b.monies,
+               b.support_points, b.friend_points, b.club_points,
+               b.tp, b.max_tp, b.tp_max_recovery_time,
+               b.rp, b.max_rp, b.rp_max_recovery_time,
+               t.fans, b.items_json, b.observed_at, b.updated_at
+        FROM trainer_economy_balances b
+        LEFT JOIN trainer t ON t.account_id = b.account_id
+        WHERE b.account_id = $1 AND b.region = $2
         "#,
     )
     .bind(&account_id)
@@ -1926,7 +1927,7 @@ async fn export_companion_data(
                COALESCE(SUM(luck_score_count), 0)::bigint AS luck_score_count,
                MAX(last_run_at) AS last_run_at,
                MAX(updated_at) AS updated_at
-        FROM trainer_run_analytics_rollup
+        FROM trainer_run_region_rollup
         WHERE account_id = $1
         GROUP BY account_id, scenario_id, run_mode
         ORDER BY scenario_id, run_mode
@@ -2930,5 +2931,277 @@ mod tests {
         )
         .await;
         assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn region_rollup_and_trainer_fans_reads_work_end_to_end() -> anyhow::Result<()> {
+        use crate::handlers::test_support::{
+            insert_user, send, session_of, state_with, TestSchema,
+        };
+        use axum::http::StatusCode;
+
+        let schema = TestSchema::create().await?;
+        let db = &schema.db;
+
+        for sql in [
+            include_str!("../../migrations/20260617000000_add_borrow_interaction_tracking.sql"),
+            include_str!("../../migrations/20260627000000_add_borrow_interaction_keys.sql"),
+            include_str!("../../migrations/20261202000001_add_companion_tables.sql"),
+            include_str!(
+                "../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+            ),
+            include_str!("../../migrations/20261207000000_add_trainer_trainees.sql"),
+            include_str!("../../migrations/20261207030000_add_inventory_source.sql"),
+            include_str!("../../migrations/20261207040000_add_roster_region.sql"),
+            include_str!("../../migrations/20261223000000_cm_win_rates.sql"),
+            include_str!("../../migrations/20261223000001_trainee_upgrades.sql"),
+            include_str!("../../migrations/20261223000004_cm_result_regions.sql"),
+            include_str!("../../migrations/20261223000005_cm_mood_draws.sql"),
+            include_str!(
+                "../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+            ),
+            include_str!(
+                "../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+            ),
+            r#"
+            CREATE TABLE IF NOT EXISTS trainer (
+                account_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                follower_num INT,
+                fans BIGINT,
+                best_team_class INT,
+                team_class INT,
+                team_evaluation_point BIGINT,
+                leader_chara_dress_id INT,
+                rank_score BIGINT,
+                release_num_info JSONB,
+                trophy_num_info JSONB,
+                team_stadium_user JSONB,
+                own_follow_num INT,
+                enable_circle_scout INT,
+                comment TEXT
+            );
+            CREATE TABLE IF NOT EXISTS viewer_suspicion_scores (
+                viewer_id BIGINT PRIMARY KEY,
+                suspicion_score DOUBLE PRECISION
+            );
+            CREATE TABLE IF NOT EXISTS inheritance (
+                inheritance_id SERIAL PRIMARY KEY,
+                account_id TEXT,
+                main_parent_id INT,
+                parent_left_id INT,
+                parent_right_id INT,
+                parent_rank INT,
+                parent_rarity INT,
+                blue_sparks INT[],
+                pink_sparks INT[],
+                green_sparks INT[],
+                white_sparks INT[],
+                win_count INT,
+                white_count INT,
+                main_blue_factors INT,
+                main_pink_factors INT,
+                main_green_factors INT,
+                main_white_factors INT[],
+                main_white_count INT,
+                left_blue_factors INT,
+                left_pink_factors INT,
+                left_green_factors INT,
+                left_white_factors INT[],
+                left_white_count INT,
+                right_blue_factors INT,
+                right_pink_factors INT,
+                right_green_factors INT,
+                right_white_factors INT[],
+                right_white_count INT,
+                main_win_saddles INT[],
+                left_win_saddles INT[],
+                right_win_saddles INT[],
+                race_results INT[],
+                blue_stars_sum INT,
+                pink_stars_sum INT,
+                green_stars_sum INT,
+                white_stars_sum INT,
+                scenario_id INT,
+                extended_factors INT[]
+            );
+            CREATE TABLE IF NOT EXISTS support_card (
+                account_id TEXT,
+                support_card_id INT,
+                limit_break_count INT,
+                experience INT
+            );
+            CREATE TABLE IF NOT EXISTS team_stadium (
+                id INT,
+                trainer_id TEXT,
+                distance_type INT,
+                member_id INT,
+                trained_chara_id INT,
+                running_style INT,
+                card_id BIGINT,
+                speed INT,
+                power INT,
+                stamina INT,
+                wiz INT,
+                guts INT,
+                fans INT,
+                rank_score BIGINT,
+                skills INT[],
+                creation_time TIMESTAMP,
+                scenario_id INT,
+                factors INT[],
+                support_cards INT[],
+                proper_ground_turf INT,
+                proper_ground_dirt INT,
+                proper_running_style_nige INT,
+                proper_running_style_senko INT,
+                proper_running_style_sashi INT,
+                proper_running_style_oikomi INT,
+                proper_distance_short INT,
+                proper_distance_mile INT,
+                proper_distance_middle INT,
+                proper_distance_long INT,
+                rarity INT,
+                talent_level INT,
+                team_rating INT
+            );
+            "#,
+        ] {
+            sqlx::raw_sql(sql).execute(db).await?;
+        }
+
+        let owner_user_id = insert_user(db, "owner").await?;
+        let viewer_user_id = insert_user(db, "viewer").await?;
+        let account = "999888777111";
+
+        sqlx::query(
+            "INSERT INTO companion_sessions (user_id, token_prefix, token_hash, scopes, last_used_at)
+             VALUES ($1, 'umamoe_t', $2, ARRAY[$3], NOW())",
+        )
+        .bind(viewer_user_id)
+        .bind("ab".repeat(32))
+        .bind(crate::middleware::companion_session::SCOPE_INGEST)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO linked_accounts (user_id, account_id, verification_status)
+             VALUES ($1, $2, 'verified')",
+        )
+        .bind(owner_user_id)
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO user_privacy_settings (account_id, profile_hidden, hidden_sections)
+             VALUES ($1, FALSE, ARRAY['circle', 'fan_history', 'veterans', 'cm_results', 'achievements', 'loh_results'])",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO trainer (account_id, name, fans) VALUES ($1, 'RegionTester', 987654321)",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO trainer_economy_balances (account_id, region, carats_free, monies, fans)
+             VALUES ($1, 'global', 1500, 25000, 111)",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO trainer_run_region_rollup (
+                account_id, region, scenario_id, run_mode,
+                run_count, best_rank_score, rank_score_sum, total_sparks_3star,
+                luck_score_sum, luck_score_count, last_run_at
+             ) VALUES
+             ($1, 'global', 1, 'manual', 2, 18000, 34000, 3, 1.5, 2, TIMESTAMPTZ '2026-12-20T10:00:00Z'),
+             ($1, 'jp', 1, 'manual', 3, 21000, 57000, 4, 2.5, 2, TIMESTAMPTZ '2026-12-22T12:00:00Z'),
+             ($1, 'jp', 2, 'independent', 4, 15000, 52000, 1, 0.0, 0, TIMESTAMPTZ '2026-12-23T14:00:00Z')",
+        )
+        .bind(account)
+        .execute(db)
+        .await?;
+
+        let app = Router::new()
+            .nest("/api/v4/companion", protected_router())
+            .nest("/api/v4/user/profile", crate::handlers::profile::router())
+            .with_state(state_with(db.clone()));
+
+        let analytics = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/companion/analytics/{account}"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(analytics.status, StatusCode::OK);
+        assert_eq!(analytics.body["manual"][0]["scenario_id"], 1);
+        assert_eq!(analytics.body["manual"][0]["run_count"], 5);
+        assert_eq!(analytics.body["manual"][0]["best_rank_score"], 21000);
+        assert_eq!(analytics.body["manual"][0]["total_sparks_3star"], 7);
+        assert_eq!(analytics.body["manual"][0]["avg_luck_score"], 1.0);
+        assert_eq!(analytics.body["independent"][0]["scenario_id"], 2);
+        assert_eq!(analytics.body["independent"][0]["run_count"], 4);
+
+        let economy = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/companion/economy/{account}?region=global"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(economy.status, StatusCode::OK);
+        assert_eq!(economy.body["balances"]["carats_free"], 1500);
+        assert_eq!(economy.body["balances"]["fans"], 987654321);
+
+        let exported = send(
+            app.clone(),
+            "GET",
+            &format!("/api/v4/companion/export/{account}"),
+            session_of(owner_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(exported.status, StatusCode::OK);
+        assert_eq!(
+            exported.body["analytics_rollup"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(exported.body["analytics_rollup"][0]["run_count"], 5);
+        assert_eq!(
+            exported.body["analytics_rollup"][0]["total_sparks_3star"],
+            7
+        );
+
+        let profile = send(
+            app,
+            "GET",
+            &format!("/api/v4/user/profile/{account}"),
+            session_of(viewer_user_id),
+            None,
+        )
+        .await;
+        assert_eq!(profile.status, StatusCode::OK);
+        assert_eq!(profile.body["companion_summary"]["manual_runs"], 5);
+        assert_eq!(profile.body["companion_summary"]["independent_runs"], 4);
+        assert_eq!(
+            profile.body["companion_summary"]["best_manual_rank_score"],
+            21000
+        );
+        assert_eq!(profile.body["companion_summary"]["total_sparks_3star"], 8);
+
+        schema.drop().await?;
+        Ok(())
     }
 }
