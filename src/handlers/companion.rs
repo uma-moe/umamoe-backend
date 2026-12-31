@@ -1,5 +1,6 @@
 mod access;
 mod benchmarks;
+mod career_storage;
 mod cm_win_rates;
 mod community_stats;
 mod competition_logs;
@@ -2060,12 +2061,27 @@ async fn delete_companion_data(
 ) -> Result<Json<CompanionDeleteSummary>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    let run_share_ids: Vec<String> = sqlx::query_scalar(
+    let mut run_share_ids: BTreeSet<String> = sqlx::query_scalar::<_, String>(
         "SELECT share_id FROM training_runs WHERE account_id = $1 AND share_id IS NOT NULL",
     )
     .bind(&account_id)
     .fetch_all(&state.db)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
+
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('careers') IS NOT NULL")
+        .fetch_one(&state.db)
+        .await?
+    {
+        let career_share_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT share_id FROM careers WHERE account_id = $1 AND share_id IS NOT NULL",
+        )
+        .bind(&account_id)
+        .fetch_all(&state.db)
+        .await?;
+        run_share_ids.extend(career_share_ids);
+    }
 
     let mut replay_share_ids: Vec<String> = sqlx::query_scalar(
         "SELECT share_id FROM race_replays WHERE account_id = $1 AND share_id IS NOT NULL",
@@ -2093,6 +2109,34 @@ async fn delete_companion_data(
 
     let mut tx = state.db.begin().await?;
     let mut deleted_postgres_rows = 0u64;
+
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('career_checks') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        let res = sqlx::query(
+            "DELETE FROM career_checks
+             WHERE run_id IN (SELECT run_id FROM training_runs WHERE account_id = $1)",
+        )
+        .bind(&account_id)
+        .execute(&mut *tx)
+        .await?;
+        deleted_postgres_rows += res.rows_affected();
+
+        if sqlx::query_scalar::<_, bool>("SELECT to_regclass('careers') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            let res = sqlx::query(
+                "DELETE FROM career_checks
+                 WHERE run_id IN (SELECT run_id FROM careers WHERE account_id = $1)",
+            )
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+            deleted_postgres_rows += res.rows_affected();
+        }
+    }
 
     let race_setups_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('race_setups') IS NOT NULL")
@@ -2141,6 +2185,7 @@ async fn delete_companion_data(
     }
 
     for optional_table in [
+        "careers",
         "trainer_award_summary",
         "trainer_gacha_banner_summary",
         "trainer_cm_event_summary",
