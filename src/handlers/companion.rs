@@ -1,6 +1,7 @@
 mod access;
 mod benchmarks;
 mod career_backfill;
+mod career_reads;
 mod career_storage;
 mod cm_win_rates;
 mod community_stats;
@@ -253,7 +254,40 @@ async fn get_public_run_share(
     Path(id): Path<String>,
     Query(query): Query<IncludeLogQuery>,
 ) -> Result<Response, AppError> {
-    let (mut run, is_owner) = training_logs::shared_detail(&state.db, &id, viewer.user_id).await?;
+    let response = get_public_run_share_with_tables(
+        &state,
+        &id,
+        viewer.user_id,
+        query.include_log.unwrap_or(false),
+        career_reads::read_new_career_tables(),
+    )
+    .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, RUN_SHARE_CACHE_POLICY)],
+        Json(response),
+    )
+        .into_response())
+}
+
+async fn get_public_run_share_with_tables(
+    state: &AppState,
+    id: &str,
+    viewer_user_id: Uuid,
+    include_log: bool,
+    use_new_tables: bool,
+) -> Result<PublicRunShareResponse, AppError> {
+    let (mut run, is_owner, work_dir_prefix) =
+        training_logs::shared_detail_with_tables(&state.db, id, viewer_user_id, use_new_tables)
+            .await?;
+
+    let storage_run = career_reads::storage_view_for_run(&run, work_dir_prefix.as_deref());
+    if use_new_tables {
+        if let Some(run_doc) =
+            fetch_run_document(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await?
+        {
+            career_reads::apply_run_document(&mut run, &run_doc);
+        }
+    }
 
     let has_turn_log = if is_owner {
         run.has_turn_log && run.turn_count > 0
@@ -264,11 +298,11 @@ async fn get_public_run_share(
             && run.run_mode == "manual"
     };
     let mut turn_log = None;
-    if query.include_log.unwrap_or(false) && has_turn_log {
+    if include_log && has_turn_log {
         turn_log = read_shared_run_log(
             state.r2.as_deref(),
             state.work_dir.as_deref(),
-            &run,
+            &storage_run,
             is_owner,
         )
         .await?;
@@ -291,7 +325,7 @@ async fn get_public_run_share(
         }
     }
 
-    let response = PublicRunShareResponse {
+    Ok(PublicRunShareResponse {
         share_id: run.run_id.to_string(),
         run_id: run.run_id,
         account_id: (is_owner || !run.redact_trainer).then_some(run.account_id),
@@ -323,12 +357,7 @@ async fn get_public_run_share(
         cdn_url: String::new(),
         is_owner,
         turn_log,
-    };
-    Ok((
-        [(axum::http::header::CACHE_CONTROL, RUN_SHARE_CACHE_POLICY)],
-        Json(response),
-    )
-        .into_response())
+    })
 }
 
 async fn get_cm_results(
@@ -343,13 +372,18 @@ async fn get_cm_results(
     Ok(Json(rows))
 }
 
-pub(super) async fn cm_replay_recaps_with_tables(
-    db: &sqlx::PgPool,
-    account_id: &str,
-    use_new_tables: bool,
-) -> Result<Vec<CmResultEntry>, sqlx::Error> {
-    let sql = if use_new_tables {
-        r#"
+pub(super) fn cm_replay_recaps_sql(
+    use_new_race_tables: bool,
+    use_new_career_tables: bool,
+) -> String {
+    let career_table = if use_new_career_tables {
+        "careers"
+    } else {
+        "training_runs"
+    };
+    if use_new_race_tables {
+        format!(
+            r#"
         WITH account_region AS (
             SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
             FROM (VALUES ('global'), ('jp')) AS server(region)
@@ -360,7 +394,7 @@ pub(super) async fn cm_replay_recaps_with_tables(
                 SELECT 1 FROM trainer_loh_results l
                 WHERE l.account_id = $1 AND l.region = server.region
             ) OR EXISTS (
-                SELECT 1 FROM training_runs t
+                SELECT 1 FROM {career_table} t
                 WHERE t.account_id = $1 AND t.region = server.region
             ) OR EXISTS (
                 SELECT 1 FROM trainer_play_rewards p
@@ -395,8 +429,10 @@ pub(super) async fn cm_replay_recaps_with_tables(
         HAVING COUNT(*) FILTER (WHERE r.won IS NOT NULL) > 0
         ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
         "#
+        )
     } else {
-        r#"
+        format!(
+            r#"
         WITH account_region AS (
             SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
             FROM (VALUES ('global'), ('jp')) AS server(region)
@@ -407,7 +443,7 @@ pub(super) async fn cm_replay_recaps_with_tables(
                 SELECT 1 FROM trainer_loh_results l
                 WHERE l.account_id = $1 AND l.region = server.region
             ) OR EXISTS (
-                SELECT 1 FROM training_runs t
+                SELECT 1 FROM {career_table} t
                 WHERE t.account_id = $1 AND t.region = server.region
             ) OR EXISTS (
                 SELECT 1 FROM trainer_play_rewards p
@@ -442,9 +478,18 @@ pub(super) async fn cm_replay_recaps_with_tables(
         HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
         ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
         "#
-    };
+        )
+    }
+}
 
-    let result = sqlx::query_as::<_, CmResultEntry>(sql)
+pub(super) async fn cm_replay_recaps_with_tables(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    use_new_race_tables: bool,
+    use_new_career_tables: bool,
+) -> Result<Vec<CmResultEntry>, sqlx::Error> {
+    let sql = cm_replay_recaps_sql(use_new_race_tables, use_new_career_tables);
+    let result = sqlx::query_as::<_, CmResultEntry>(&sql)
         .bind(account_id)
         .fetch_all(db)
         .await;
@@ -464,7 +509,13 @@ async fn cm_replay_recaps(
     db: &sqlx::PgPool,
     account_id: &str,
 ) -> Result<Vec<CmResultEntry>, sqlx::Error> {
-    cm_replay_recaps_with_tables(db, account_id, race_storage::read_new_race_tables()).await
+    cm_replay_recaps_with_tables(
+        db,
+        account_id,
+        race_storage::read_new_race_tables(),
+        career_reads::read_new_career_tables(),
+    )
+    .await
 }
 
 pub(super) async fn cm_account_results(
@@ -1477,9 +1528,77 @@ async fn list_runs(
     auth_user: AuthenticatedUser,
 ) -> Result<Json<Vec<TrainingRunRow>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
+    Ok(Json(
+        list_runs_with_tables(
+            &state.db,
+            &account_id,
+            &query,
+            career_reads::read_new_career_tables(),
+        )
+        .await?,
+    ))
+}
 
+async fn list_runs_with_tables(
+    db: &sqlx::PgPool,
+    account_id: &str,
+    query: &RunListQuery,
+    use_new_tables: bool,
+) -> Result<Vec<TrainingRunRow>, AppError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
+
+    if use_new_tables {
+        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+        let build_join = career_reads::CAREER_BUILD_JOIN;
+        let sql = format!(
+            r#"
+            SELECT {cols}, build.talent_level, build.support_card_list, build.captured_supports
+            FROM (
+                SELECT * FROM careers
+                WHERE account_id = $1
+                  AND ($2::int IS NULL OR scenario_id = $2)
+                  AND ($3::text IS NULL OR region = $3)
+                  AND ($4::text IS NULL OR run_mode = $4)
+                  AND ($5::text IS NULL OR status = $5)
+                  AND ($6::text IS NULL OR visibility = $6)
+                ORDER BY created_at DESC
+                LIMIT $7 OFFSET $8
+            ) r
+            {build_join} ON TRUE
+            ORDER BY r.created_at DESC
+            "#
+        );
+        let rows = sqlx::query_as::<_, training_logs::WithBuild<career_reads::CareerRow>>(&sql)
+            .bind(account_id)
+            .bind(query.scenario_id)
+            .bind(query.region.as_deref())
+            .bind(query.run_mode.as_deref())
+            .bind(query.status.as_deref())
+            .bind(query.visibility.as_deref())
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(db)
+            .await?;
+
+        return Ok(rows
+            .into_iter()
+            .map(|row| {
+                let talent = row.talent_level();
+                let (mut run, _) = row.run.into_run_and_prefix();
+                career_reads::apply_build_to_summary_metrics(
+                    &mut run.summary_metrics,
+                    &run.deck,
+                    &row.supports,
+                    talent,
+                    None,
+                    false,
+                );
+                run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
+                run
+            })
+            .collect());
+    }
 
     let sql = format!(
         r#"
@@ -1501,26 +1620,25 @@ async fn list_runs(
         build_join = training_logs::BUILD_JOIN
     );
     let rows = sqlx::query_as::<_, training_logs::WithBuild<TrainingRunRow>>(&sql)
-        .bind(&account_id)
+        .bind(account_id)
         .bind(query.scenario_id)
-        .bind(query.region)
-        .bind(query.run_mode)
-        .bind(query.status)
-        .bind(query.visibility)
+        .bind(query.region.as_deref())
+        .bind(query.run_mode.as_deref())
+        .bind(query.status.as_deref())
+        .bind(query.visibility.as_deref())
         .bind(limit)
         .bind(offset)
-        .fetch_all(&state.db)
+        .fetch_all(db)
         .await?;
 
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                let mut run = row.into_run();
-                run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
-                run
-            })
-            .collect(),
-    ))
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let mut run = row.into_run();
+            run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
+            run
+        })
+        .collect())
 }
 
 async fn get_run_detail(
@@ -1530,34 +1648,60 @@ async fn get_run_detail(
     auth_user: AuthenticatedUser,
 ) -> Result<Json<TrainingRunDetailResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-
-    let mut run = training_logs::detail(
-        &state.db,
-        training_logs::Detail::Owned {
-            account_id: &account_id,
+    Ok(Json(
+        get_run_detail_with_tables(
+            &state,
+            &account_id,
             run_id,
-        },
+            query.include_log.unwrap_or(false),
+            career_reads::read_new_career_tables(),
+        )
+        .await?,
+    ))
+}
+
+async fn get_run_detail_with_tables(
+    state: &AppState,
+    account_id: &str,
+    run_id: Uuid,
+    include_log: bool,
+    use_new_tables: bool,
+) -> Result<TrainingRunDetailResponse, AppError> {
+    let (mut run, work_dir_prefix) = training_logs::detail_with_tables(
+        &state.db,
+        training_logs::Detail::Owned { account_id, run_id },
+        use_new_tables,
     )
     .await?;
 
-    let turn_log = if query.include_log.unwrap_or(false) && run.has_turn_log {
+    let storage_run = career_reads::storage_view_for_run(&run, work_dir_prefix.as_deref());
+    if use_new_tables {
+        if let Some(run_doc) =
+            fetch_run_document(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await?
+        {
+            career_reads::apply_run_document(&mut run, &run_doc);
+        }
+    }
+
+    let turn_log = if include_log && run.has_turn_log {
         if state.r2.is_none() && state.work_dir.is_none() {
             return Err(AppError::ServiceUnavailable(
                 "R2 storage is not configured".into(),
             ));
         }
-        fetch_run_turn_log_from_r2(state.r2.as_deref(), state.work_dir.as_deref(), &run).await?
+        fetch_run_turn_log_from_r2(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run)
+            .await?
     } else {
         None
     };
 
     run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
 
-    Ok(Json(TrainingRunDetailResponse {
+    Ok(TrainingRunDetailResponse {
         run,
         turn_log,
         share_cdn_url: None,
-    }))
+    })
 }
 
 async fn update_run_share(
@@ -2057,16 +2201,11 @@ async fn export_companion_data(
     .fetch_all(&state.db)
     .await?;
 
-    let training_runs = sqlx::query_as::<_, TrainingRunRow>(
-        r#"
-        SELECT *
-        FROM training_runs
-        WHERE account_id = $1
-        ORDER BY created_at DESC
-        "#,
+    let training_runs = export_training_runs_with_tables(
+        &state,
+        &account_id,
+        career_reads::read_new_career_tables(),
     )
-    .bind(&account_id)
-    .fetch_all(&state.db)
     .await?;
 
     let race_replays =
@@ -2198,6 +2337,78 @@ async fn export_companion_data(
             replay_keys,
         },
     }))
+}
+
+async fn export_training_runs_with_tables(
+    state: &AppState,
+    account_id: &str,
+    use_new_tables: bool,
+) -> Result<Vec<TrainingRunRow>, AppError> {
+    if !use_new_tables {
+        return Ok(sqlx::query_as::<_, TrainingRunRow>(
+            r#"
+            SELECT *
+            FROM training_runs
+            WHERE account_id = $1
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(account_id)
+        .fetch_all(&state.db)
+        .await?);
+    }
+
+    let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+    let build_join = career_reads::CAREER_BUILD_JOIN;
+    let sql = format!(
+        r#"
+        SELECT {cols}, build.talent_level, build.support_card_list, build.captured_supports
+        FROM careers r
+        {build_join} ON TRUE
+        WHERE r.account_id = $1
+        ORDER BY r.created_at DESC
+        "#
+    );
+    let rows = sqlx::query_as::<_, training_logs::WithBuild<career_reads::CareerRow>>(&sql)
+        .bind(account_id)
+        .fetch_all(&state.db)
+        .await?;
+
+    let mut prepared: Vec<(usize, (TrainingRunRow, Option<String>))> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let talent = row.talent_level();
+            let (mut run, prefix) = row.run.into_run_and_prefix();
+            career_reads::apply_build_to_summary_metrics(
+                &mut run.summary_metrics,
+                &run.deck,
+                &row.supports,
+                talent,
+                None,
+                false,
+            );
+            (idx, (run, prefix))
+        })
+        .collect();
+
+    let r2 = state.r2.as_deref();
+    let work_dir = state.work_dir.as_deref();
+    let mut loaded: Vec<(usize, TrainingRunRow)> = stream::iter(prepared.drain(..))
+        .map(|(idx, (mut run, prefix))| async move {
+            let storage_run = career_reads::storage_view_for_run(&run, prefix.as_deref());
+            if let Some(run_doc) = fetch_run_document(r2, work_dir, &storage_run).await? {
+                career_reads::apply_run_document(&mut run, &run_doc);
+            }
+            Ok::<_, AppError>((idx, run))
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    loaded.sort_by_key(|(idx, _)| *idx);
+    Ok(loaded.into_iter().map(|(_, run)| run).collect())
 }
 
 async fn delete_companion_data(

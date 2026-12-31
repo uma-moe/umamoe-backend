@@ -1201,8 +1201,8 @@ mod tests {
         let new_export = export_replays_with_tables(db, account, true).await?;
         assert_eq!(json!(old_export), json!(new_export));
 
-        let old_recaps = cm_replay_recaps_with_tables(db, account, false).await?;
-        let new_recaps = cm_replay_recaps_with_tables(db, account, true).await?;
+        let old_recaps = cm_replay_recaps_with_tables(db, account, false, false).await?;
+        let new_recaps = cm_replay_recaps_with_tables(db, account, true, false).await?;
         assert_eq!(json!(old_recaps), json!(new_recaps));
 
         let old_share_pub =
@@ -1239,9 +1239,9 @@ mod tests {
         assert_eq!(old_profile, new_profile);
 
         let old_events =
-            competition_logs::cm_events_with_tables(db, Some(Region::Global), false).await?;
+            competition_logs::cm_events_with_tables(db, Some(Region::Global), false, false).await?;
         let new_events =
-            competition_logs::cm_events_with_tables(db, Some(Region::Global), true).await?;
+            competition_logs::cm_events_with_tables(db, Some(Region::Global), true, false).await?;
         assert_eq!(old_events, new_events);
         assert_eq!(new_events, vec![30]);
 
@@ -1254,21 +1254,24 @@ mod tests {
             offset: 0,
             limit: Some(26),
         };
-        let old_fast =
-            competition_logs::fast_cm_reports_with_tables(db, &filter, None, None, 26, false)
-                .await?
-                .unwrap();
+        let old_fast = competition_logs::fast_cm_reports_with_tables(
+            db, &filter, None, None, 26, false, false,
+        )
+        .await?
+        .unwrap();
         let new_fast =
-            competition_logs::fast_cm_reports_with_tables(db, &filter, None, None, 26, true)
+            competition_logs::fast_cm_reports_with_tables(db, &filter, None, None, 26, true, false)
                 .await?
                 .unwrap();
         assert_eq!(old_fast, new_fast);
-        let old_fallback =
-            competition_logs::fallback_cm_reports_with_tables(db, &filter, None, None, 26, false)
-                .await?;
-        let new_fallback =
-            competition_logs::fallback_cm_reports_with_tables(db, &filter, None, None, 26, true)
-                .await?;
+        let old_fallback = competition_logs::fallback_cm_reports_with_tables(
+            db, &filter, None, None, 26, false, false,
+        )
+        .await?;
+        let new_fallback = competition_logs::fallback_cm_reports_with_tables(
+            db, &filter, None, None, 26, true, false,
+        )
+        .await?;
         assert_eq!(old_fallback, new_fallback);
 
         let old_outcomes =

@@ -1,5 +1,7 @@
 use super::training_logs::{DISCOVERABLE_RUN, FULL_REPLAY, IDENTIFIED_TRAINER};
-use super::{fetch_run_turn_log_from_r2, require_owner, AppError, AppState, TrainingRunRow};
+use super::{
+    career_reads, fetch_run_turn_log_from_r2, require_owner, AppError, AppState, TrainingRunRow,
+};
 use crate::models::companion::{TrainingRunDerivedEntry, TurnLogPayload};
 use axum::{
     extract::{Path, Query, State},
@@ -43,10 +45,27 @@ pub(super) async fn public_history(
     _: super::RecordsViewer,
 ) -> Result<Json<BTreeMap<String, Option<TurnLogPayload>>>, AppError> {
     super::profile_records::require_visible(&state.db, &account_id, "rolling_luck").await?;
+    Ok(Json(
+        public_history_with_tables(
+            &state,
+            &account_id,
+            &query.ids,
+            career_reads::read_new_career_tables(),
+        )
+        .await?,
+    ))
+}
+
+pub(super) async fn public_history_with_tables(
+    state: &AppState,
+    account_id: &str,
+    ids_param: &str,
+    use_new_tables: bool,
+) -> Result<BTreeMap<String, Option<TurnLogPayload>>, AppError> {
     let mut ids = BTreeSet::new();
     let mut uuids = Vec::new();
     let mut legacy_share_ids = Vec::new();
-    for token in query.ids.split(',') {
+    for token in ids_param.split(',') {
         if token.is_empty()
             || token.len() > 36
             || !token
@@ -67,24 +86,49 @@ pub(super) async fn public_history(
         }
     }
 
-    let sql = format!(
-        "SELECT r.* FROM training_runs r
-         LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
-         LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-         WHERE r.account_id = $1
-           AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
-           AND r.status = 'completed'
-           AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
-    );
-    let rows = sqlx::query_as::<_, TrainingRunRow>(&sql)
-        .bind(account_id)
-        .bind(&uuids)
-        .bind(&legacy_share_ids)
-        .fetch_all(&state.db)
-        .await?;
+    let entries: Vec<(TrainingRunRow, Option<String>)> = if use_new_tables {
+        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+        let sql = format!(
+            "SELECT {cols} FROM careers r
+             LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+             LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+             WHERE r.account_id = $1
+               AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
+               AND r.status = 'completed'
+               AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
+        );
+        sqlx::query_as::<_, career_reads::CareerRow>(&sql)
+            .bind(account_id)
+            .bind(&uuids)
+            .bind(&legacy_share_ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .map(career_reads::CareerRow::into_run_and_prefix)
+            .collect()
+    } else {
+        let sql = format!(
+            "SELECT r.* FROM training_runs r
+             LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+             LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+             WHERE r.account_id = $1
+               AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
+               AND r.status = 'completed'
+               AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
+        );
+        sqlx::query_as::<_, TrainingRunRow>(&sql)
+            .bind(account_id)
+            .bind(&uuids)
+            .bind(&legacy_share_ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .map(|row| (row, None))
+            .collect()
+    };
 
-    if rows.is_empty() {
-        return Ok(Json(BTreeMap::new()));
+    if entries.is_empty() {
+        return Ok(BTreeMap::new());
     }
 
     let r2 = state
@@ -93,12 +137,13 @@ pub(super) async fn public_history(
         .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
     let work_dir = state.work_dir.as_deref();
     let requested: BTreeSet<String> = ids.into_iter().map(str::to_owned).collect();
-    let mut logs = stream::iter(rows)
-        .map(|run| {
+    let mut logs = stream::iter(entries)
+        .map(|(run, prefix)| {
             let run_id_key = run.run_id.to_string();
             let legacy_key = run.share_id.clone();
+            let storage_run = career_reads::storage_view_for_run(&run, prefix.as_deref());
             async move {
-                let log = super::read_shared_run_log(Some(r2), work_dir, &run, false).await;
+                let log = super::read_shared_run_log(Some(r2), work_dir, &storage_run, false).await;
                 (run_id_key, legacy_key, log)
             }
         })
@@ -112,7 +157,7 @@ pub(super) async fn public_history(
             result.insert(key, log);
         }
     }
-    Ok(Json(result))
+    Ok(result)
 }
 
 pub(super) async fn history(
@@ -122,35 +167,76 @@ pub(super) async fn history(
     super::RecordsViewer(auth_user): super::RecordsViewer,
 ) -> Result<Json<BTreeMap<Uuid, Option<TurnLogPayload>>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let ids = parse_ids(&query.ids)?;
-    let rows = sqlx::query_as::<_, TrainingRunRow>(
-        r#"
-        SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
-               run_mode, status, has_turn_log, turn_count, last_turn,
-               r2_key, r2_prefix, r2_turns_prefix, r2_log_key, r2_archived_key, r2_size_bytes,
-               rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
-               share_id, visibility, share_scope, redact_trainer,
-               started_at, completed_at, created_at, updated_at
-        FROM training_runs
-        WHERE account_id = $1 AND run_id = ANY($2) AND status = 'completed' AND has_turn_log
-        "#,
-    )
-    .bind(account_id)
-    .bind(&ids)
-    .fetch_all(&state.db)
-    .await?;
+    Ok(Json(
+        history_with_tables(
+            &state,
+            &account_id,
+            &query.ids,
+            career_reads::read_new_career_tables(),
+        )
+        .await?,
+    ))
+}
+
+pub(super) async fn history_with_tables(
+    state: &AppState,
+    account_id: &str,
+    ids_param: &str,
+    use_new_tables: bool,
+) -> Result<BTreeMap<Uuid, Option<TurnLogPayload>>, AppError> {
+    let ids = parse_ids(ids_param)?;
+    let entries: Vec<(TrainingRunRow, Option<String>)> = if use_new_tables {
+        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+        let sql = format!(
+            "SELECT {cols}
+             FROM careers r
+             WHERE r.account_id = $1 AND r.run_id = ANY($2) AND r.status = 'completed' AND r.has_turn_log"
+        );
+        sqlx::query_as::<_, career_reads::CareerRow>(&sql)
+            .bind(account_id)
+            .bind(&ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .map(career_reads::CareerRow::into_run_and_prefix)
+            .collect()
+    } else {
+        sqlx::query_as::<_, TrainingRunRow>(
+            r#"
+            SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
+                   run_mode, status, has_turn_log, turn_count, last_turn,
+                   r2_key, r2_prefix, r2_turns_prefix, r2_log_key, r2_archived_key, r2_size_bytes,
+                   rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
+                   share_id, visibility, share_scope, redact_trainer,
+                   started_at, completed_at, created_at, updated_at
+            FROM training_runs
+            WHERE account_id = $1 AND run_id = ANY($2) AND status = 'completed' AND has_turn_log
+            "#,
+        )
+        .bind(account_id)
+        .bind(&ids)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| (row, None))
+        .collect()
+    };
     let r2 = state
         .r2
         .as_deref()
         .ok_or_else(|| AppError::ServiceUnavailable("R2 storage is not configured".into()))?;
 
     let work_dir = state.work_dir.as_deref();
-    let mut logs = stream::iter(rows)
-        .map(|row| async move {
-            (
-                row.run_id,
-                fetch_run_turn_log_from_r2(Some(r2), work_dir, &row).await,
-            )
+    let mut logs = stream::iter(entries)
+        .map(|(row, prefix)| {
+            let run_id = row.run_id;
+            let storage_row = career_reads::storage_view_for_run(&row, prefix.as_deref());
+            async move {
+                (
+                    run_id,
+                    fetch_run_turn_log_from_r2(Some(r2), work_dir, &storage_row).await,
+                )
+            }
         })
         .buffer_unordered(4);
     let mut result = BTreeMap::new();
@@ -163,7 +249,7 @@ pub(super) async fn history(
         }
     }
 
-    Ok(Json(result))
+    Ok(result)
 }
 
 pub(super) async fn derived(

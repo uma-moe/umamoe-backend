@@ -5,7 +5,7 @@ use axum::{
 use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serialize};
 use std::time::Duration;
 
-use super::training_logs;
+use super::{career_reads, training_logs};
 use crate::{cache, errors::AppError, models::region::Region, name_search, AppState};
 
 const PAGE_SIZE: i64 = 50;
@@ -14,9 +14,27 @@ const RANKINGS_L2_TTL_SECS: u64 = 45;
 // A board for one trainee or support card is built from all of its runs.
 const FILTERED_TTL: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Deserialize, Default)]
+pub(super) struct RankingsQuery {
+    pub(super) board: Board,
+    #[serde(default = "default_region", deserialize_with = "ranking_region")]
+    pub(super) region: Option<Region>,
+    pub(super) scenario: Option<i32>,
+    pub(super) card: Option<i32>,
+    pub(super) trainer: Option<String>,
+    pub(super) support: Option<i32>,
+    #[serde(default)]
+    pub(super) newest: bool,
+    #[serde(default)]
+    pub(super) independent: bool,
+    #[serde(default)]
+    pub(super) offset: u32,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Board {
+pub(super) enum Board {
+    #[default]
     Runs,
     Awards,
     Titles,
@@ -47,23 +65,6 @@ fn ranking_region<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<R
     }
 
     Region::deserialize(value.into_deserializer()).map(Some)
-}
-
-#[derive(Deserialize)]
-pub(super) struct RankingsQuery {
-    board: Board,
-    #[serde(default = "default_region", deserialize_with = "ranking_region")]
-    region: Option<Region>,
-    scenario: Option<i32>,
-    card: Option<i32>,
-    trainer: Option<String>,
-    support: Option<i32>,
-    #[serde(default)]
-    newest: bool,
-    #[serde(default)]
-    independent: bool,
-    #[serde(default)]
-    offset: u32,
 }
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
@@ -257,6 +258,187 @@ async fn precomputed_runs(
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct CareerStandingWithStats {
+    #[sqlx(flatten)]
+    standing: Standing,
+    has_career_row: bool,
+    #[sqlx(flatten)]
+    stats: career_reads::CareerStandingStatsRow,
+}
+
+#[cfg(test)]
+pub(super) async fn best_runs_with_tables(
+    db: &sqlx::PgPool,
+    query: &RankingsQuery,
+    use_new_tables: bool,
+) -> Result<Vec<Standing>, AppError> {
+    let mode = if query.independent {
+        "independent"
+    } else {
+        "manual"
+    };
+    let trainer_regex = query
+        .trainer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(name_search::name_contains_regex);
+    let accounts = match trainer_regex.as_deref() {
+        Some(regex) => training_logs::trainers_named(db, regex).await?,
+        None => None,
+    };
+    best_runs_query(
+        db,
+        query,
+        mode,
+        trainer_regex.as_deref(),
+        accounts,
+        use_new_tables,
+    )
+    .await
+}
+
+async fn best_runs_query(
+    db: &sqlx::PgPool,
+    query: &RankingsQuery,
+    mode: &str,
+    trainer_regex: Option<&str>,
+    accounts: Option<Vec<String>>,
+    use_new_tables: bool,
+) -> Result<Vec<Standing>, AppError> {
+    if use_new_tables {
+        let sql = format!(
+            include_str!("rankings/runs_careers.sql"),
+            identified_trainer = training_logs::IDENTIFIED_TRAINER,
+            discoverable_run = training_logs::DISCOVERABLE_RUN,
+            filters = training_logs::LOG_FILTERS,
+            full_replay = training_logs::FULL_REPLAY,
+            build_join = career_reads::CAREER_BUILD_JOIN,
+            veteran_visible = training_logs::VETERAN_VISIBLE,
+            page_size = PAGE_SIZE,
+        );
+
+        let rows = sqlx::query_as::<_, training_logs::WithBuild<CareerStandingWithStats>>(&sql)
+            .persistent(false)
+            .bind(None::<&str>)
+            .bind(query.region)
+            .bind(query.scenario)
+            .bind(query.card)
+            .bind(trainer_regex)
+            .bind(query.newest)
+            .bind(i64::from(query.offset))
+            .bind(query.support)
+            .bind(mode)
+            .bind(accounts)
+            .fetch_all(db)
+            .await?;
+
+        return Ok(rows
+            .into_iter()
+            .map(|row| {
+                let talent_level = row.talent_level();
+                let final_skill_ids = training_logs::final_skill_ids(row.skill_array);
+                let mut standing = row.run.standing;
+                if row.run.has_career_row {
+                    let s = &row.run.stats;
+                    standing.final_stats = Some(career_reads::rebuild_final_stats(
+                        s.speed,
+                        s.stamina,
+                        s.power,
+                        s.guts,
+                        s.wit,
+                        s.extra.as_ref(),
+                    ));
+                    let raw_deck = career_reads::rebuild_deck(
+                        s.deck_card_ids.as_deref().unwrap_or(&[]),
+                        s.extra.as_ref(),
+                    );
+                    standing.deck = Some(row.supports.public_deck(&raw_deck));
+                } else {
+                    standing.final_stats = None;
+                    standing.deck = None;
+                }
+                standing.talent_level = talent_level;
+                standing.final_skill_ids = final_skill_ids;
+                standing
+            })
+            .collect());
+    }
+
+    let sql = format!(
+        include_str!("rankings/runs.sql"),
+        identified_trainer = training_logs::IDENTIFIED_TRAINER,
+        discoverable_run = training_logs::DISCOVERABLE_RUN,
+        filters = training_logs::LOG_FILTERS,
+        score_cols = "r.historical_log_score, r.historical_log_score_runs, r.current_log_score, r.log_score_locked_at, ",
+        full_replay = training_logs::FULL_REPLAY,
+        build_join = training_logs::BUILD_JOIN,
+        veteran_visible = training_logs::VETERAN_VISIBLE,
+        page_size = PAGE_SIZE,
+    );
+
+    let rows = match sqlx::query_as::<_, training_logs::WithBuild<Standing>>(&sql)
+        .persistent(false)
+        .bind(None::<&str>)
+        .bind(query.region)
+        .bind(query.scenario)
+        .bind(query.card)
+        .bind(trainer_regex)
+        .bind(query.newest)
+        .bind(i64::from(query.offset))
+        .bind(query.support)
+        .bind(mode)
+        .bind(&accounts)
+        .fetch_all(db)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) if is_missing_relation_or_column(&err) => {
+            let legacy_sql = format!(
+                include_str!("rankings/runs.sql"),
+                identified_trainer = training_logs::IDENTIFIED_TRAINER,
+                discoverable_run = training_logs::DISCOVERABLE_RUN,
+                filters = training_logs::LOG_FILTERS,
+                score_cols = "",
+                full_replay = training_logs::FULL_REPLAY,
+                build_join = training_logs::BUILD_JOIN,
+                veteran_visible = training_logs::VETERAN_VISIBLE,
+                page_size = PAGE_SIZE,
+            );
+            sqlx::query_as::<_, training_logs::WithBuild<Standing>>(&legacy_sql)
+                .persistent(false)
+                .bind(None::<&str>)
+                .bind(query.region)
+                .bind(query.scenario)
+                .bind(query.card)
+                .bind(trainer_regex)
+                .bind(query.newest)
+                .bind(i64::from(query.offset))
+                .bind(query.support)
+                .bind(mode)
+                .bind(accounts)
+                .fetch_all(db)
+                .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    Ok(rows
+        .into_iter()
+        .map(|mut row| {
+            row.run.deck = row
+                .run
+                .deck
+                .as_ref()
+                .map(|deck| row.supports.public_deck(deck));
+            row.run.talent_level = row.talent_level();
+            row.run.final_skill_ids = training_logs::final_skill_ids(row.skill_array);
+            row.run
+        })
+        .collect())
+}
+
 async fn best_runs(state: &AppState, query: RankingsQuery) -> Result<Vec<Standing>, AppError> {
     let mode = if query.independent {
         "independent"
@@ -273,7 +455,6 @@ async fn best_runs(state: &AppState, query: RankingsQuery) -> Result<Vec<Standin
         Some(regex) => training_logs::trainers_named(&state.db, regex).await?,
         None => None,
     };
-    // Few trainers have few runs, which also show the ones whose best run is anonymous.
     if accounts.is_none() {
         let rows = precomputed_runs(state, &query, mode, trainer_regex.as_deref()).await?;
         if let Some(rows) = rows {
@@ -300,47 +481,15 @@ async fn best_runs(state: &AppState, query: RankingsQuery) -> Result<Vec<Standin
         }
     }
 
-    let sql = format!(
-        include_str!("rankings/runs.sql"),
-        identified_trainer = training_logs::IDENTIFIED_TRAINER,
-        discoverable_run = training_logs::DISCOVERABLE_RUN,
-        filters = training_logs::LOG_FILTERS,
-        score_cols = "r.historical_log_score, r.historical_log_score_runs, r.current_log_score, r.log_score_locked_at, ",
-        full_replay = training_logs::FULL_REPLAY,
-        build_join = training_logs::BUILD_JOIN,
-        veteran_visible = training_logs::VETERAN_VISIBLE,
-        page_size = PAGE_SIZE,
-    );
-
-    // Planned for these filters each time, because most of them are empty.
-    let rows = sqlx::query_as::<_, training_logs::WithBuild<Standing>>(&sql)
-        .persistent(false)
-        .bind(None::<&str>)
-        .bind(query.region)
-        .bind(query.scenario)
-        .bind(query.card)
-        .bind(trainer_regex.as_deref())
-        .bind(query.newest)
-        .bind(i64::from(query.offset))
-        .bind(query.support)
-        .bind(mode)
-        .bind(accounts)
-        .fetch_all(&state.db)
-        .await?;
-
-    let rows: Vec<Standing> = rows
-        .into_iter()
-        .map(|mut row| {
-            row.run.deck = row
-                .run
-                .deck
-                .as_ref()
-                .map(|deck| row.supports.public_deck(deck));
-            row.run.talent_level = row.talent_level();
-            row.run.final_skill_ids = training_logs::final_skill_ids(row.skill_array);
-            row.run
-        })
-        .collect();
+    let rows = best_runs_query(
+        &state.db,
+        &query,
+        mode,
+        trainer_regex.as_deref(),
+        accounts,
+        career_reads::read_new_career_tables(),
+    )
+    .await?;
     if let Some(key) = cache_key.as_deref() {
         put_cached_page(state, key, &rows, FILTERED_TTL, FILTERED_TTL.as_secs()).await;
     }

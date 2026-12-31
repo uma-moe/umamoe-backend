@@ -4,7 +4,7 @@ pub(super) use moods::draw_moods;
 mod replay;
 pub(super) mod scenario;
 pub(super) use replay::replay;
-mod stored;
+pub(in crate::handlers::companion) mod stored;
 #[cfg(test)]
 use capture::Upload;
 pub(crate) use stored::run as process_cm_uploads;
