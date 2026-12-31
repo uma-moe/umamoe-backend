@@ -3,7 +3,8 @@ use tracing::{info, warn};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RetentionConfig {
-    pub(crate) completed_task_hours: u64,
+    pub(crate) completed_task_minutes: u64,
+    pub(crate) tasks_completed_hourly_days: u64,
     pub(crate) failed_task_days: u64,
     pub(crate) task_attempt_hours: u64,
     pub(crate) client_usage_days: u64,
@@ -20,29 +21,56 @@ pub(crate) struct RetentionConfig {
 
 impl RetentionConfig {
     fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         Self {
-            // stats_counts exposes a rolling 24-hour task total. Keep a twelve-hour
-            // cushion so an hourly refresh never loses rows on the cutoff boundary.
-            completed_task_hours: env_u64("COMPLETED_TASK_RETENTION_HOURS", 36).clamp(24, 24 * 30),
-            failed_task_days: env_u64("FAILED_TASK_RETENTION_DAYS", 14).clamp(1, 365),
-            // Raw attempts are diagnostic telemetry. Aggregated health tables are the
-            // durable representation; two days is enough for incident investigation.
-            task_attempt_hours: env_u64("TASK_ATTEMPT_RETENTION_HOURS", 48).clamp(24, 24 * 30),
-            client_usage_days: env_u64("API_KEY_CLIENT_USAGE_RETENTION_DAYS", 90).clamp(7, 365),
-            shadow_event_days: env_u64("API_KEY_SHADOW_EVENTS_RETENTION_DAYS", 90).clamp(7, 365),
-            worker_instance_stale_days: env_u64("WORKER_INSTANCE_RETENTION_DAYS", 7).clamp(1, 90),
-            // Paced small-batch ceilings that still outpace >1.3M/day task completion.
-            batch_size: env_u64("DATABASE_RETENTION_BATCH_SIZE", 5_000).clamp(1_000, 10_000) as i64,
-            max_batches_per_table: env_u64("DATABASE_RETENTION_MAX_BATCHES", 5).clamp(1, 20),
-            batch_delay_ms: env_u64("DATABASE_RETENTION_BATCH_DELAY_MILLISECONDS", 1_000)
-                .clamp(100, 30_000),
-            interval_seconds: env_u64("DATABASE_RETENTION_INTERVAL_SECONDS", 3 * 60)
+            completed_task_minutes: lookup_u64(&lookup, "COMPLETED_TASK_RETENTION_MINUTES", 20)
+                .clamp(5, 24 * 60 * 30),
+            tasks_completed_hourly_days: lookup_u64(
+                &lookup,
+                "TASKS_COMPLETED_HOURLY_RETENTION_DAYS",
+                30,
+            )
+            .clamp(7, 365),
+            failed_task_days: lookup_u64(&lookup, "FAILED_TASK_RETENTION_DAYS", 14).clamp(1, 365),
+            task_attempt_hours: lookup_u64(&lookup, "TASK_ATTEMPT_RETENTION_HOURS", 48)
+                .clamp(24, 24 * 30),
+            client_usage_days: lookup_u64(&lookup, "API_KEY_CLIENT_USAGE_RETENTION_DAYS", 90)
+                .clamp(7, 365),
+            shadow_event_days: lookup_u64(&lookup, "API_KEY_SHADOW_EVENTS_RETENTION_DAYS", 90)
+                .clamp(7, 365),
+            worker_instance_stale_days: lookup_u64(&lookup, "WORKER_INSTANCE_RETENTION_DAYS", 7)
+                .clamp(1, 90),
+            batch_size: lookup_u64(&lookup, "DATABASE_RETENTION_BATCH_SIZE", 5_000)
+                .clamp(1_000, 10_000) as i64,
+            max_batches_per_table: lookup_u64(&lookup, "DATABASE_RETENTION_MAX_BATCHES", 5)
+                .clamp(1, 20),
+            batch_delay_ms: lookup_u64(
+                &lookup,
+                "DATABASE_RETENTION_BATCH_DELAY_MILLISECONDS",
+                1_000,
+            )
+            .clamp(100, 30_000),
+            interval_seconds: lookup_u64(&lookup, "DATABASE_RETENTION_INTERVAL_SECONDS", 3 * 60)
                 .clamp(30, 24 * 60 * 60),
-            start_delay_seconds: env_u64("DATABASE_RETENTION_START_DELAY_SECONDS", 5 * 60)
-                .clamp(5, 24 * 60 * 60),
-            statement_timeout_seconds: env_u64("DATABASE_RETENTION_STATEMENT_TIMEOUT_SECONDS", 30)
-                .clamp(5, 15 * 60),
-            lock_timeout_seconds: env_u64("DATABASE_RETENTION_LOCK_TIMEOUT_SECONDS", 2)
+            start_delay_seconds: lookup_u64(
+                &lookup,
+                "DATABASE_RETENTION_START_DELAY_SECONDS",
+                5 * 60,
+            )
+            .clamp(5, 24 * 60 * 60),
+            statement_timeout_seconds: lookup_u64(
+                &lookup,
+                "DATABASE_RETENTION_STATEMENT_TIMEOUT_SECONDS",
+                30,
+            )
+            .clamp(5, 15 * 60),
+            lock_timeout_seconds: lookup_u64(&lookup, "DATABASE_RETENTION_LOCK_TIMEOUT_SECONDS", 2)
                 .clamp(1, 60),
         }
     }
@@ -51,6 +79,7 @@ impl RetentionConfig {
 #[derive(Default, Debug)]
 struct RetentionStats {
     completed_tasks: u64,
+    tasks_completed_hourly_rows: u64,
     failed_tasks: u64,
     task_attempts: u64,
     expired_shadowed_ips: u64,
@@ -63,6 +92,7 @@ struct RetentionStats {
 impl RetentionStats {
     fn total(&self) -> u64 {
         self.completed_tasks
+            + self.tasks_completed_hourly_rows
             + self.failed_tasks
             + self.task_attempts
             + self.expired_shadowed_ips
@@ -72,9 +102,11 @@ impl RetentionStats {
     }
 }
 
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
+fn lookup_u64<F>(lookup: &F, name: &str, default: u64) -> u64
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(name)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(default)
 }
@@ -82,8 +114,9 @@ fn env_u64(name: &str, default: u64) -> u64 {
 pub(crate) async fn run_retention_task(pool: PgPool) {
     let config = RetentionConfig::from_env();
     info!(
-        "Starting database retention (completed_tasks={}h, failed_tasks={}d, task_attempts={}h, batch={}, max_batches={}, batch_delay={}ms, interval={}s)",
-        config.completed_task_hours,
+        "Starting database retention (completed_tasks={}m, tasks_completed_hourly={}d, failed_tasks={}d, task_attempts={}h, batch={}, max_batches={}, batch_delay={}ms, interval={}s)",
+        config.completed_task_minutes,
+        config.tasks_completed_hourly_days,
         config.failed_task_days,
         config.task_attempt_hours,
         config.batch_size,
@@ -97,9 +130,10 @@ pub(crate) async fn run_retention_task(pool: PgPool) {
     loop {
         match run_retention_cycle(&pool, config).await {
             Ok(stats) if stats.total() > 0 || stats.baselines_updated > 0 => info!(
-                "Database retention deleted {} rows (completed_tasks={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}, stale_worker_instances={}), updated {} api_key baselines",
+                "Database retention deleted {} rows (completed_tasks={}, tasks_completed_hourly={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}, stale_worker_instances={}), updated {} api_key baselines",
                 stats.total(),
                 stats.completed_tasks,
+                stats.tasks_completed_hourly_rows,
                 stats.failed_tasks,
                 stats.task_attempts,
                 stats.expired_shadowed_ips,
@@ -136,6 +170,8 @@ async fn run_retention_cycle(
 
         Ok(RetentionStats {
             completed_tasks: delete_completed_tasks(&mut conn, config).await?,
+            tasks_completed_hourly_rows: delete_old_tasks_completed_hourly(&mut conn, config)
+                .await?,
             failed_tasks: delete_failed_tasks(&mut conn, config).await?,
             task_attempts: delete_task_attempts(&mut conn, config).await?,
             expired_shadowed_ips: delete_expired_shadowed_ips(&mut conn, config).await?,
@@ -167,7 +203,7 @@ async fn delete_completed_tasks(
                     FROM tasks
                     WHERE status = 'completed'
                       AND updated_at < CURRENT_TIMESTAMP
-                          - ($1::bigint * interval '1 hour')
+                          - ($1::bigint * interval '1 minute')
                     ORDER BY updated_at, id
                     LIMIT $2
                     FOR UPDATE SKIP LOCKED
@@ -177,7 +213,7 @@ async fn delete_completed_tasks(
                 WHERE task.id = doomed.id
                 "#,
             )
-            .bind(config.completed_task_hours as i64)
+            .bind(config.completed_task_minutes as i64)
             .bind(batch_size)
             .execute(&mut **conn)
             .await
@@ -185,6 +221,26 @@ async fn delete_completed_tasks(
         })
     })
     .await
+}
+
+pub(crate) async fn delete_old_tasks_completed_hourly(
+    conn: &mut PoolConnection<Postgres>,
+    config: RetentionConfig,
+) -> Result<u64, sqlx::Error> {
+    if !table_exists(conn, "tasks_completed_hourly").await? {
+        return Ok(0);
+    }
+
+    sqlx::query(
+        r#"
+        DELETE FROM tasks_completed_hourly
+        WHERE hour < date_trunc('hour', NOW() - ($1::bigint * interval '1 day'), 'UTC')
+        "#,
+    )
+    .bind(config.tasks_completed_hourly_days as i64)
+    .execute(&mut **conn)
+    .await
+    .map(|result| result.rows_affected())
 }
 
 async fn delete_failed_tasks(
@@ -537,9 +593,11 @@ mod tests {
 
     #[test]
     fn retention_defaults_preserve_the_rolling_day_metric() {
-        let config = RetentionConfig::from_env();
+        let config = RetentionConfig::from_lookup(|_| None);
 
-        assert!(config.completed_task_hours >= 24);
+        assert_eq!(config.completed_task_minutes, 20);
+        assert_eq!(config.tasks_completed_hourly_days, 30);
+        assert!(config.tasks_completed_hourly_days >= 7);
         assert!(config.batch_size <= 10_000);
         assert!(config.max_batches_per_table <= 20);
         assert_eq!(config.client_usage_days, 90);
@@ -553,5 +611,38 @@ mod tests {
             daily_capacity >= 1_500_000,
             "default retention capacity ({daily_capacity}/day) must outpace task churn"
         );
+    }
+
+    #[test]
+    fn completed_task_retention_minutes_parses_and_clamps() {
+        let custom = RetentionConfig::from_lookup(|name| match name {
+            "COMPLETED_TASK_RETENTION_MINUTES" => Some("15".to_string()),
+            "TASKS_COMPLETED_HOURLY_RETENTION_DAYS" => Some("45".to_string()),
+            _ => None,
+        });
+        assert_eq!(custom.completed_task_minutes, 15);
+        assert_eq!(custom.tasks_completed_hourly_days, 45);
+
+        let clamped_low = RetentionConfig::from_lookup(|name| match name {
+            "COMPLETED_TASK_RETENTION_MINUTES" => Some("0".to_string()),
+            "TASKS_COMPLETED_HOURLY_RETENTION_DAYS" => Some("1".to_string()),
+            _ => None,
+        });
+        assert_eq!(clamped_low.completed_task_minutes, 5);
+        assert_eq!(clamped_low.tasks_completed_hourly_days, 7);
+
+        let clamped_high = RetentionConfig::from_lookup(|name| match name {
+            "COMPLETED_TASK_RETENTION_MINUTES" => Some("999999".to_string()),
+            "TASKS_COMPLETED_HOURLY_RETENTION_DAYS" => Some("9999".to_string()),
+            _ => None,
+        });
+        assert_eq!(clamped_high.completed_task_minutes, 24 * 60 * 30);
+        assert_eq!(clamped_high.tasks_completed_hourly_days, 365);
+
+        let legacy_hours_ignored = RetentionConfig::from_lookup(|name| match name {
+            "COMPLETED_TASK_RETENTION_HOURS" => Some("36".to_string()),
+            _ => None,
+        });
+        assert_eq!(legacy_hours_ignored.completed_task_minutes, 20);
     }
 }

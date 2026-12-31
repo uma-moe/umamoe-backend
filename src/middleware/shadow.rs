@@ -2774,7 +2774,8 @@ mod tests {
             .await?;
 
             let ret_cfg = crate::database_maintenance::RetentionConfig {
-                completed_task_hours: 36,
+                completed_task_minutes: 20,
+                tasks_completed_hourly_days: 30,
                 failed_task_days: 14,
                 task_attempt_hours: 48,
                 client_usage_days: 90,
@@ -3216,8 +3217,8 @@ mod tests {
                     account_id TEXT, kind TEXT, item_id INT, meta_json JSONB,
                     unlocked_at TIMESTAMPTZ, updated_at TIMESTAMPTZ
                 );
-                CREATE TABLE trainer_run_analytics_rollup (
-                    account_id TEXT, run_mode TEXT, run_count BIGINT,
+                CREATE TABLE trainer_run_region_rollup (
+                    account_id TEXT, region TEXT, scenario_id INT, run_mode TEXT, run_count BIGINT,
                     best_rank_score BIGINT, total_sparks_3star BIGINT, last_run_at TIMESTAMPTZ
                 );
                 CREATE TABLE trainer_loh_results (
