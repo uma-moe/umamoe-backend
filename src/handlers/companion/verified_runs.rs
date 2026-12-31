@@ -150,7 +150,9 @@ fn describe_race_with(race: &mut RaceReplayRow, policy: Policy) {
         None
     } else {
         match race.sim_status.as_deref() {
-            Some("verified") if race.race_findings.is_some() => None,
+            Some("verified") if race.race_findings.is_some() || race.race_kind == "team_trials" => {
+                None
+            }
             Some("pending") => Some("replay_pending"),
             // Our engine can also be wrong about a race, so this alone does not mean cheating.
             Some("mismatch") => Some("replay_differs"),
@@ -535,6 +537,51 @@ mod tests {
         let mut old = race(false, "verified", true, None);
         describe_race_with(&mut old, Policy::default());
         assert_eq!(old.verification, None);
+    }
+
+    #[test]
+    fn team_trials_replays_verify_from_simulator_and_respect_findings() {
+        let start = Utc::now();
+        let policy = Policy { from: Some(start) };
+        let tt = |is_signed, sim: &str, findings: Option<&[&str]>| {
+            let mut race: RaceReplayRow = serde_json::from_value(serde_json::json!({
+                "replay_id": Uuid::nil(), "account_id": "1", "race_kind": "team_trials", "summary": {},
+                "race_id": null, "cm_id": null, "r2_key": null, "r2_size_bytes": null,
+                "share_id": null, "visibility": "private", "redact_trainer": false,
+                "recorded_at": start, "created_at": start, "updated_at": start,
+            }))
+            .unwrap();
+            race.signed = is_signed;
+            race.sim_status = Some(sim.to_owned());
+            race.race_findings =
+                findings.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            race
+        };
+        let empty: Option<&[&str]> = Some(&[]);
+        for (mut race, reason) in [
+            (tt(true, "verified", None), None),
+            (tt(true, "verified", empty), None),
+            (
+                tt(true, "verified", Some(&["runner_differs"])),
+                Some("runner_differs"),
+            ),
+            (
+                tt(true, "verified", Some(&["not_in_race"])),
+                Some("not_in_race"),
+            ),
+            (tt(true, "pending", None), Some("replay_pending")),
+            (tt(true, "mismatch", None), Some("replay_differs")),
+            (tt(false, "verified", None), Some(OLD_VERSION)),
+        ] {
+            describe_race_with(&mut race, policy);
+            let expected = if reason.is_none() {
+                VERIFIED
+            } else {
+                UNVERIFIED
+            };
+            assert_eq!(race.verification.as_deref(), Some(expected));
+            assert_eq!(race.verification_reason.as_deref(), reason);
+        }
     }
 
     #[test]
