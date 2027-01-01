@@ -1720,14 +1720,20 @@ mod tests {
         }
     }
 
-    fn key_with(age_days: i64, active_days: i32, baseline: i64, shadow_mode: bool) -> ApiKeyRecord {
+    fn key_with(
+        now: DateTime<Utc>,
+        age_days: i64,
+        active_days: i32,
+        baseline: i64,
+        shadow_mode: bool,
+    ) -> ApiKeyRecord {
         ApiKeyRecord {
             id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
             name: "bot".into(),
             key_prefix: "uma_k_testbot1".into(),
             shadow_mode,
-            created_at: Utc::now() - Duration::days(age_days) - Duration::seconds(1),
+            created_at: now - Duration::days(age_days) - Duration::seconds(1),
             active_days,
             baseline_daily_requests: baseline,
         }
@@ -1739,23 +1745,23 @@ mod tests {
 
         assert_eq!(TrustTier::for_key(None, now), TrustTier::Probation);
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(5, 10, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(now, 5, 10, 0, false)), now),
             TrustTier::Probation
         );
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(30, 6, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(now, 30, 6, 0, false)), now),
             TrustTier::Probation
         );
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(14, 7, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(now, 14, 7, 0, false)), now),
             TrustTier::Standard
         );
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(45, 13, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(now, 45, 13, 0, false)), now),
             TrustTier::Standard
         );
         assert_eq!(
-            TrustTier::for_key(Some(&key_with(30, 14, 0, false)), now),
+            TrustTier::for_key(Some(&key_with(now, 30, 14, 0, false)), now),
             TrustTier::Established
         );
 
@@ -1845,7 +1851,7 @@ mod tests {
         let headers = HeaderMap::new();
 
         // Noisy Cloudflare Worker account trips its own user_id gate on 2a06:98c0:3600::103
-        let noisy_worker = key_with(1, 0, 0, false);
+        let noisy_worker = key_with(now, 1, 0, 0, false);
         let mut noisy_tripped = false;
         for _ in 0..4 {
             let d = evaluate_shadow_decision_with_config(
@@ -1873,7 +1879,7 @@ mod tests {
 
         // Unrelated Probation user arriving from the same Cloudflare Workers egress IP
         // must NOT be shadowed by ip_multi_account or tainted_ip_new_key.
-        let innocent_worker = key_with(1, 0, 0, false);
+        let innocent_worker = key_with(now, 1, 0, 0, false);
         let d_innocent = evaluate_shadow_decision_with_config(
             &state,
             &cfg,
@@ -1895,7 +1901,7 @@ mod tests {
 
         // Non-scrape endpoints like /api/v4/partner/lookup must never evaluate shadow gates
         // even for a DB-shadowed key.
-        let shadowed_key = key_with(30, 14, 0, true);
+        let shadowed_key = key_with(now, 30, 14, 0, true);
         let d_partner = evaluate_shadow_decision_with_config(
             &state,
             &cfg,
@@ -2006,7 +2012,7 @@ mod tests {
         config.blocked_networks_file = None;
 
         // Even with DB shadow_mode=TRUE, tainted IP, blocked network, Atlas UA, and CF header:
-        let shadowed_record = key_with(1, 0, 0, true);
+        let shadowed_record = key_with(Utc::now(), 1, 0, 0, true);
         api_key::mark_ip_shadowed_local("204.12.195.10");
 
         let mut headers = HeaderMap::new();
@@ -2200,7 +2206,7 @@ mod tests {
         let headers = HeaderMap::new();
 
         // Probation key trips daily_volume on request #6 (> 5)
-        let prob_key = key_with(3, 2, 0, false);
+        let prob_key = key_with(now, 3, 2, 0, false);
         let mut tripped_at = None;
         for i in 1..=8 {
             let d = evaluate_shadow_decision_with_config(
@@ -2225,7 +2231,7 @@ mod tests {
 
         // Established key (age 60d, active 30d) on ONE static IP gets its full 3.0x grace:
         // does NOT trip at 1..=30, trips on request #31 (> 30).
-        let est_key = key_with(60, 30, 0, false);
+        let est_key = key_with(now, 60, 30, 0, false);
         let mut est_tripped_at = None;
         for i in 1..=34 {
             let d = evaluate_shadow_decision_with_config(
@@ -2255,7 +2261,7 @@ mod tests {
         spike_cfg.baseline_spike_min_reqs = 500;
         spike_cfg.baseline_spike_alert_mult = 6.0;
         spike_cfg.baseline_spike_shadow_mult = 10.0;
-        let sleeper = key_with(90, 40, 50, false); // 10x * 50 = 500
+        let sleeper = key_with(now, 90, 40, 50, false); // 10x * 50 = 500
         let mut spike_reason = None;
         for i in 1..=505 {
             let d = evaluate_shadow_decision_with_config(
@@ -2283,7 +2289,7 @@ mod tests {
         dry_cfg.dry_run = true;
         let mut ua_headers = HeaderMap::new();
         ua_headers.insert("User-Agent", HeaderValue::from_static("Atlas/1.0"));
-        let dry_key = key_with(60, 30, 0, false);
+        let dry_key = key_with(now, 60, 30, 0, false);
         let dry_decision = evaluate_shadow_decision_with_config(
             &state,
             &dry_cfg,
@@ -2318,7 +2324,7 @@ mod tests {
         gates_cfg.ip_multi_account_min_reqs = 5;
 
         // Archive sweep trips on 3rd distinct archived circle for Probation (> 2)
-        let arch_key = key_with(1, 0, 0, false);
+        let arch_key = key_with(now, 1, 0, 0, false);
         let mut arch_reason = None;
         for cid in 1..=4 {
             let d = evaluate_shadow_decision_with_config(
@@ -2342,7 +2348,7 @@ mod tests {
         assert_eq!(arch_reason.as_deref(), Some("archive_sweep"));
 
         // clubs_7d trips on 3rd distinct current-month circle for Probation (> 2)
-        let clubs_key = key_with(1, 0, 0, false);
+        let clubs_key = key_with(now, 1, 0, 0, false);
         let mut clubs_reason = None;
         for cid in 1..=4 {
             let d = evaluate_shadow_decision_with_config(
@@ -2366,7 +2372,7 @@ mod tests {
         assert_eq!(clubs_reason.as_deref(), Some("clubs_7d"));
 
         // search_24h trips on 3rd search for Probation (> 2)
-        let search_key = key_with(1, 0, 0, false);
+        let search_key = key_with(now, 1, 0, 0, false);
         let mut search_reason = None;
         for _ in 1..=4 {
             let d = evaluate_shadow_decision_with_config(
@@ -2390,7 +2396,7 @@ mod tests {
         assert_eq!(search_reason.as_deref(), Some("search_24h"));
 
         // profiles_24h trips on 3rd distinct profile for Probation (> 2)
-        let prof_key = key_with(1, 0, 0, false);
+        let prof_key = key_with(now, 1, 0, 0, false);
         let mut prof_reason = None;
         for aid in 100..=104 {
             let d = evaluate_shadow_decision_with_config(
@@ -2416,9 +2422,9 @@ mod tests {
         // ip_multi_account trips when 3 distinct users exceed combined IP min_reqs (> 5)
         let mut multi_cfg = gates_cfg.clone();
         multi_cfg.distinct_circles_7d_threshold = 10_000;
-        let u1 = key_with(30, 10, 0, false);
-        let u2 = key_with(30, 10, 0, false);
-        let u3 = key_with(30, 10, 0, false);
+        let u1 = key_with(now, 30, 10, 0, false);
+        let u2 = key_with(now, 30, 10, 0, false);
+        let u3 = key_with(now, 30, 10, 0, false);
         let users = [&u1, &u2, &u3];
         let mut multi_reason = None;
         for req_idx in 0..8 {
