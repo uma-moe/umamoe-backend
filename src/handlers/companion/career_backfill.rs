@@ -20,6 +20,9 @@ const COMPACTION_BATCH_SIZE: i64 = 2_000;
 const DECK_SIZE: usize = 6;
 const BATCH_PAUSE: Duration = Duration::from_millis(250);
 const COMPACTION_WAIT_TICK: Duration = Duration::from_secs(30);
+const LOCK_RETRY_PAUSE: Duration = Duration::from_secs(2);
+const MAX_LOCK_WAIT_ATTEMPTS: usize = 30;
+const PROGRESS_HEARTBEAT: Duration = Duration::from_secs(30);
 const IDLE_TICK: Duration = Duration::from_secs(10 * 60);
 const ERROR_TICK: Duration = Duration::from_secs(60);
 
@@ -37,6 +40,233 @@ pub(super) enum CompactionBatchOutcome {
     WaitingForCareerCopy,
     Locked,
     Finished,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CareerCopySummary {
+    pub batches: usize,
+    pub processed: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct CompactionProgress {
+    pub total_finished_careers: i64,
+    pub compacted_zst: i64,
+    pub remaining_file_format_0: i64,
+    pub queued_due_now: i64,
+    pub queued_retry_later: i64,
+    pub in_flight: i64,
+    pub unmarked_eligible: i64,
+    pub failed_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CareerCompactionSummary {
+    pub batches_queued: usize,
+    pub marked: usize,
+    pub missing_sources_recorded: usize,
+    pub progress: CompactionProgress,
+    pub finished: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct AccountCountMismatch {
+    pub account_id: String,
+    pub old_count: i64,
+    pub new_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct StorageCopyFailureSummary {
+    pub name: String,
+    pub reason: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct StorageCopyFailureEntry {
+    pub name: String,
+    pub id: Uuid,
+    pub reason: String,
+    pub tried_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompanionParityReport {
+    pub race_replays_count: i64,
+    pub races_count: i64,
+    pub missing_races_from_replays: i64,
+    pub extra_races_without_replays: i64,
+    pub race_account_mismatches: Vec<AccountCountMismatch>,
+    pub race_account_mismatch_total: i64,
+    pub race_dictionaries_count: i64,
+    pub race_setups_count: i64,
+    pub race_setups_with_dictionary: i64,
+    pub race_setups_without_dictionary: i64,
+    pub verified_races_missing_setup: i64,
+    pub unexplained_races_missing_setup: i64,
+    pub training_runs_count: i64,
+    pub careers_count: i64,
+    pub career_checks_count: i64,
+    pub missing_careers_from_runs: i64,
+    pub extra_careers_without_runs: i64,
+    pub missing_career_checks: i64,
+    pub career_account_mismatches: Vec<AccountCountMismatch>,
+    pub career_account_mismatch_total: i64,
+    pub finished_careers_total: i64,
+    pub finished_careers_file_format_1: i64,
+    pub finished_careers_file_format_0: i64,
+    pub unexplained_uncompacted_careers: i64,
+    pub in_progress_careers_count: i64,
+    pub failure_summaries: Vec<StorageCopyFailureSummary>,
+    pub failure_entries: Vec<StorageCopyFailureEntry>,
+    pub stale_processing_tasks: i64,
+}
+
+impl CompanionParityReport {
+    pub(crate) fn is_expected_failure(
+        summary: &StorageCopyFailureSummary,
+        allow_missing_turns: bool,
+    ) -> bool {
+        match summary.name.as_str() {
+            "races" => matches!(
+                summary.reason.as_str(),
+                "missing_setup_and_recording" | "recording_not_found" | "share_not_found"
+            ),
+            "career_compaction" => {
+                summary.reason == "missing_log_sources"
+                    || (allow_missing_turns && summary.reason == "missing_turns")
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn unexpected_failures(
+        &self,
+        allow_missing_turns: bool,
+    ) -> Vec<&StorageCopyFailureSummary> {
+        self.failure_summaries
+            .iter()
+            .filter(|summary| !Self::is_expected_failure(summary, allow_missing_turns))
+            .collect()
+    }
+
+    pub(crate) fn has_unexpected_mismatches(&self, allow_missing_turns: bool) -> bool {
+        self.race_replays_count != self.races_count
+            || self.missing_races_from_replays > 0
+            || self.extra_races_without_replays > 0
+            || self.race_account_mismatch_total > 0
+            || self.verified_races_missing_setup > 0
+            || self.unexplained_races_missing_setup > 0
+            || self.training_runs_count != self.careers_count
+            || self.career_checks_count != self.careers_count
+            || self.missing_careers_from_runs > 0
+            || self.extra_careers_without_runs > 0
+            || self.missing_career_checks > 0
+            || self.career_account_mismatch_total > 0
+            || self.unexplained_uncompacted_careers > 0
+            || !self.unexpected_failures(allow_missing_turns).is_empty()
+    }
+
+    pub(crate) fn format_report(&self, allow_missing_turns: bool) -> String {
+        let mut lines = Vec::new();
+        lines.push("=== Companion Backfill Parity Report ===".to_string());
+        lines.push(format!(
+            "Races: race_replays={} races={} missing_in_races={} extra_in_races={} mismatched_accounts={}",
+            self.race_replays_count,
+            self.races_count,
+            self.missing_races_from_replays,
+            self.extra_races_without_replays,
+            self.race_account_mismatch_total,
+        ));
+        for mismatch in &self.race_account_mismatches {
+            lines.push(format!(
+                "  race account mismatch: account_id={} race_replays={} races={}",
+                mismatch.account_id, mismatch.old_count, mismatch.new_count
+            ));
+        }
+        lines.push(format!(
+            "Race setups: dictionaries={} total_setups={} with_dict={} without_dict={} verified_or_setup_json_missing={} unexplained_missing={}",
+            self.race_dictionaries_count,
+            self.race_setups_count,
+            self.race_setups_with_dictionary,
+            self.race_setups_without_dictionary,
+            self.verified_races_missing_setup,
+            self.unexplained_races_missing_setup,
+        ));
+        if self.race_dictionaries_count > 0 && self.race_setups_without_dictionary > 0 {
+            lines.push(format!(
+                "  WARNING: {} race_setups rows have dictionary_id IS NULL; run `backfill-companion races --reset` to re-pack",
+                self.race_setups_without_dictionary
+            ));
+        }
+        lines.push(format!(
+            "Careers: training_runs={} careers={} career_checks={} missing_in_careers={} extra_in_careers={} missing_checks={} mismatched_accounts={}",
+            self.training_runs_count,
+            self.careers_count,
+            self.career_checks_count,
+            self.missing_careers_from_runs,
+            self.extra_careers_without_runs,
+            self.missing_career_checks,
+            self.career_account_mismatch_total,
+        ));
+        for mismatch in &self.career_account_mismatches {
+            lines.push(format!(
+                "  career account mismatch: account_id={} training_runs={} careers={}",
+                mismatch.account_id, mismatch.old_count, mismatch.new_count
+            ));
+        }
+        lines.push(format!(
+            "Career compaction: finished_total={} file_format_1={} file_format_0={} unexplained_file_format_0={} in_progress={}",
+            self.finished_careers_total,
+            self.finished_careers_file_format_1,
+            self.finished_careers_file_format_0,
+            self.unexplained_uncompacted_careers,
+            self.in_progress_careers_count,
+        ));
+        lines.push(format!(
+            "Stale processing tasks (>24h): {}",
+            self.stale_processing_tasks
+        ));
+
+        if self.failure_summaries.is_empty() {
+            lines.push("storage_copy_failures: none".to_string());
+        } else {
+            lines.push("storage_copy_failures summary:".to_string());
+            for summary in &self.failure_summaries {
+                let tag = if Self::is_expected_failure(summary, allow_missing_turns) {
+                    "expected"
+                } else {
+                    "UNEXPECTED"
+                };
+                lines.push(format!(
+                    "  [{tag}] name={} reason={} count={}",
+                    summary.name, summary.reason, summary.count
+                ));
+            }
+            lines.push(format!(
+                "storage_copy_failures entries (showing up to {}):",
+                self.failure_entries.len()
+            ));
+            for entry in &self.failure_entries {
+                lines.push(format!(
+                    "  name={} id={} reason={} tried_at={}",
+                    entry.name,
+                    entry.id,
+                    entry.reason,
+                    entry.tried_at.to_rfc3339()
+                ));
+            }
+        }
+
+        let status = if self.has_unexpected_mismatches(allow_missing_turns) {
+            "FAILED (unexpected mismatches found)"
+        } else {
+            "PASSED"
+        };
+        lines.push(format!("Parity status: {status}"));
+        lines.join("\n")
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -264,6 +494,559 @@ pub(crate) async fn run_compaction(state: AppState) {
         };
         tokio::time::sleep(delay).await;
     }
+}
+
+pub(crate) async fn reset_copy_cursor(db: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO storage_copy_state (name, position, done, finished_at)
+         VALUES ($1, NULL, 0, NULL)
+         ON CONFLICT (name) DO UPDATE SET
+             position = NULL,
+             done = 0,
+             finished_at = NULL",
+    )
+    .bind(COPY_TASK_NAME)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn reset_compaction_cursor(
+    db: &PgPool,
+    clear_failures: bool,
+) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "INSERT INTO storage_copy_state (name, position, done, finished_at)
+         VALUES ($1, NULL, 0, NULL)
+         ON CONFLICT (name) DO UPDATE SET
+             position = NULL,
+             done = 0,
+             finished_at = NULL",
+    )
+    .bind(COMPACTION_TASK_NAME)
+    .execute(&mut *tx)
+    .await?;
+    if clear_failures {
+        sqlx::query("DELETE FROM storage_copy_failures WHERE name = $1")
+            .bind(COMPACTION_TASK_NAME)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn reopen_compaction_state(db: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO storage_copy_state (name, finished_at)
+         VALUES ($1, NULL)
+         ON CONFLICT (name) DO UPDATE SET
+             finished_at = NULL",
+    )
+    .bind(COMPACTION_TASK_NAME)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn compaction_progress(db: &PgPool) -> Result<CompactionProgress, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+             COUNT(*)::bigint AS total_finished_careers,
+             COUNT(*) FILTER (WHERE c.file_format = 1)::bigint AS compacted_zst,
+             COUNT(*) FILTER (WHERE c.file_format = 0)::bigint AS remaining_file_format_0,
+             COUNT(*) FILTER (
+                 WHERE c.file_format = 0
+                   AND cc.pack_due IS NOT NULL
+                   AND cc.pack_due <= NOW()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = c.run_id
+                   )
+             )::bigint AS queued_due_now,
+             COUNT(*) FILTER (
+                 WHERE c.file_format = 0
+                   AND cc.pack_due IS NOT NULL
+                   AND cc.pack_due > NOW()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = c.run_id
+                   )
+             )::bigint AS queued_retry_later,
+             COUNT(*) FILTER (
+                 WHERE c.file_format = 0
+                   AND cc.packing_until IS NOT NULL
+                   AND cc.packing_until >= NOW()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = c.run_id
+                   )
+             )::bigint AS in_flight,
+             COUNT(*) FILTER (
+                 WHERE c.file_format = 0
+                   AND cc.pack_due IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = c.run_id
+                   )
+             )::bigint AS unmarked_eligible,
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM storage_copy_failures f
+                 WHERE f.name = $1
+             ) AS failed_count
+         FROM careers c
+         LEFT JOIN career_checks cc ON cc.run_id = c.run_id
+         WHERE c.status IN ('completed', 'abandoned')",
+    )
+    .bind(COMPACTION_TASK_NAME)
+    .fetch_one(db)
+    .await
+}
+
+pub(crate) async fn run_copy_to_completion(
+    db: &PgPool,
+    batch_size: Option<i64>,
+    reset: bool,
+) -> anyhow::Result<CareerCopySummary> {
+    if reset {
+        reset_copy_cursor(db).await?;
+        println!("careers backfill: reset storage_copy_state cursor");
+    }
+
+    let limit = batch_size.unwrap_or(COPY_BATCH_SIZE).max(1);
+    let mut summary = CareerCopySummary::default();
+    let mut lock_wait_attempts = 0usize;
+
+    loop {
+        match process_copy_batch_with_limit(db, limit).await? {
+            BackfillBatchOutcome::Processed(count) => {
+                lock_wait_attempts = 0;
+                summary.batches += 1;
+                summary.processed += count;
+                println!(
+                    "careers backfill: batch={} processed={} total_processed={}",
+                    summary.batches, count, summary.processed
+                );
+                if (count as i64) < limit {
+                    break;
+                }
+            }
+            BackfillBatchOutcome::Locked => {
+                lock_wait_attempts += 1;
+                if lock_wait_attempts > MAX_LOCK_WAIT_ATTEMPTS {
+                    anyhow::bail!(
+                        "careers backfill could not acquire advisory lock after {MAX_LOCK_WAIT_ATTEMPTS} retries"
+                    );
+                }
+                println!(
+                    "careers backfill: waiting for advisory lock (attempt {lock_wait_attempts}/{MAX_LOCK_WAIT_ATTEMPTS})"
+                );
+                tokio::time::sleep(LOCK_RETRY_PAUSE).await;
+            }
+            BackfillBatchOutcome::Finished => {
+                break;
+            }
+        }
+    }
+
+    if summary.processed > 0 {
+        reopen_compaction_state(db).await?;
+    }
+
+    println!(
+        "careers backfill complete: batches={} processed={}",
+        summary.batches, summary.processed
+    );
+    Ok(summary)
+}
+
+pub(crate) async fn run_compaction_to_completion(
+    db: &PgPool,
+    batch_size: Option<i64>,
+    reset: bool,
+    wait_for_ingest: bool,
+    poll_interval: Duration,
+) -> anyhow::Result<CareerCompactionSummary> {
+    if reset {
+        reset_compaction_cursor(db, true).await?;
+        println!("career compaction: reset cursor and cleared prior career_compaction failures");
+    } else {
+        reopen_compaction_state(db).await?;
+    }
+
+    let limit = batch_size.unwrap_or(COMPACTION_BATCH_SIZE).max(1);
+    let poll = poll_interval.max(Duration::from_secs(1));
+    let mut summary = CareerCompactionSummary::default();
+    let mut lock_wait_attempts = 0usize;
+    let mut last_logged_progress: Option<CompactionProgress> = None;
+    let mut last_log_at = std::time::Instant::now();
+
+    loop {
+        match process_compaction_batch_with_limit(db, limit).await? {
+            CompactionBatchOutcome::Queued { marked, failed } => {
+                lock_wait_attempts = 0;
+                summary.batches_queued += 1;
+                summary.marked += marked;
+                summary.missing_sources_recorded += failed;
+                let progress = compaction_progress(db).await?;
+                summary.progress = progress;
+                println!(
+                    "career compaction: queued={} missing_log_sources={} | zst={}/{} remaining={} due_now={} retry_later={} in_flight={} failures={}",
+                    marked,
+                    failed,
+                    progress.compacted_zst,
+                    progress.total_finished_careers,
+                    progress.remaining_file_format_0,
+                    progress.queued_due_now,
+                    progress.queued_retry_later,
+                    progress.in_flight,
+                    progress.failed_count,
+                );
+                last_logged_progress = Some(progress);
+                last_log_at = std::time::Instant::now();
+                if marked > 0 {
+                    if !wait_for_ingest {
+                        println!(
+                            "career compaction: batch queued for umamoe-ingest (re-run with --wait-compaction to poll until completion)"
+                        );
+                        return Ok(summary);
+                    }
+                    tokio::time::sleep(poll).await;
+                }
+            }
+            CompactionBatchOutcome::WaitingForPendingBatch => {
+                lock_wait_attempts = 0;
+                let progress = compaction_progress(db).await?;
+                summary.progress = progress;
+                let changed = last_logged_progress != Some(progress);
+                if changed || last_log_at.elapsed() >= PROGRESS_HEARTBEAT {
+                    println!(
+                        "career compaction: waiting for umamoe-ingest | zst={}/{} remaining={} due_now={} retry_later={} in_flight={} unmarked={} failures={}",
+                        progress.compacted_zst,
+                        progress.total_finished_careers,
+                        progress.remaining_file_format_0,
+                        progress.queued_due_now,
+                        progress.queued_retry_later,
+                        progress.in_flight,
+                        progress.unmarked_eligible,
+                        progress.failed_count,
+                    );
+                    last_logged_progress = Some(progress);
+                    last_log_at = std::time::Instant::now();
+                }
+                if !wait_for_ingest {
+                    println!(
+                        "career compaction: pending work remains for umamoe-ingest (re-run with --wait-compaction to poll until completion)"
+                    );
+                    return Ok(summary);
+                }
+                tokio::time::sleep(poll).await;
+            }
+            CompactionBatchOutcome::WaitingForCareerCopy => {
+                anyhow::bail!(
+                    "career compaction blocked: uncopied training_runs rows exist; run `backfill-companion careers` first"
+                );
+            }
+            CompactionBatchOutcome::Locked => {
+                lock_wait_attempts += 1;
+                if lock_wait_attempts > MAX_LOCK_WAIT_ATTEMPTS {
+                    anyhow::bail!(
+                        "career compaction could not acquire advisory lock after {MAX_LOCK_WAIT_ATTEMPTS} retries"
+                    );
+                }
+                println!(
+                    "career compaction: waiting for advisory lock (attempt {lock_wait_attempts}/{MAX_LOCK_WAIT_ATTEMPTS})"
+                );
+                tokio::time::sleep(LOCK_RETRY_PAUSE).await;
+            }
+            CompactionBatchOutcome::Finished => {
+                summary.progress = compaction_progress(db).await?;
+                summary.finished = true;
+                println!(
+                    "career compaction complete: batches_queued={} marked={} missing_log_sources={} | zst={}/{} remaining={} failures={}",
+                    summary.batches_queued,
+                    summary.marked,
+                    summary.missing_sources_recorded,
+                    summary.progress.compacted_zst,
+                    summary.progress.total_finished_careers,
+                    summary.progress.remaining_file_format_0,
+                    summary.progress.failed_count,
+                );
+                return Ok(summary);
+            }
+        }
+    }
+}
+
+pub(crate) async fn verify_companion_parity(
+    db: &PgPool,
+) -> Result<CompanionParityReport, sqlx::Error> {
+    let (
+        race_replays_count,
+        races_count,
+        missing_races_from_replays,
+        extra_races_without_replays,
+        race_dictionaries_count,
+        race_setups_count,
+        race_setups_with_dictionary,
+        race_setups_without_dictionary,
+        verified_races_missing_setup,
+        unexplained_races_missing_setup,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT COUNT(*)::bigint FROM race_replays),
+             (SELECT COUNT(*)::bigint FROM races),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM race_replays rr
+                 LEFT JOIN races r ON r.replay_id = rr.replay_id
+                 WHERE r.replay_id IS NULL
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM races r
+                 LEFT JOIN race_replays rr ON rr.replay_id = r.replay_id
+                 WHERE rr.replay_id IS NULL
+             ),
+             (SELECT COUNT(*)::bigint FROM race_dictionaries),
+             (SELECT COUNT(*)::bigint FROM race_setups),
+             (SELECT COUNT(*)::bigint FROM race_setups WHERE dictionary_id IS NOT NULL),
+             (SELECT COUNT(*)::bigint FROM race_setups WHERE dictionary_id IS NULL),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM race_replays rr
+                 LEFT JOIN races r ON r.replay_id = rr.replay_id
+                 LEFT JOIN race_setups rs ON rs.replay_id = rr.replay_id
+                 WHERE rs.replay_id IS NULL
+                   AND (
+                       rr.setup_json IS NOT NULL
+                       OR rr.sim_status = 'verified'
+                       OR r.sim_status = 'verified'
+                   )
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM race_replays rr
+                 LEFT JOIN race_setups rs ON rs.replay_id = rr.replay_id
+                 WHERE rs.replay_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = 'races' AND f.id = rr.replay_id
+                   )
+             )",
+    )
+    .fetch_one(db)
+    .await?;
+
+    let race_account_mismatches: Vec<AccountCountMismatch> = sqlx::query_as(
+        "WITH old_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM race_replays
+             GROUP BY account_id
+         ),
+         new_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM races
+             GROUP BY account_id
+         )
+         SELECT
+             COALESCE(o.account_id, n.account_id) AS account_id,
+             COALESCE(o.cnt, 0) AS old_count,
+             COALESCE(n.cnt, 0) AS new_count
+         FROM old_counts o
+         FULL OUTER JOIN new_counts n ON n.account_id = o.account_id
+         WHERE COALESCE(o.cnt, 0) <> COALESCE(n.cnt, 0)
+         ORDER BY ABS(COALESCE(o.cnt, 0) - COALESCE(n.cnt, 0)) DESC, account_id ASC
+         LIMIT 50",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let race_account_mismatch_total: i64 = sqlx::query_scalar(
+        "WITH old_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM race_replays
+             GROUP BY account_id
+         ),
+         new_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM races
+             GROUP BY account_id
+         )
+         SELECT COUNT(*)::bigint
+         FROM old_counts o
+         FULL OUTER JOIN new_counts n ON n.account_id = o.account_id
+         WHERE COALESCE(o.cnt, 0) <> COALESCE(n.cnt, 0)",
+    )
+    .fetch_one(db)
+    .await?;
+
+    let (
+        training_runs_count,
+        careers_count,
+        career_checks_count,
+        missing_careers_from_runs,
+        extra_careers_without_runs,
+        missing_career_checks,
+        finished_careers_total,
+        finished_careers_file_format_1,
+        finished_careers_file_format_0,
+        unexplained_uncompacted_careers,
+        in_progress_careers_count,
+    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT COUNT(*)::bigint FROM training_runs),
+             (SELECT COUNT(*)::bigint FROM careers),
+             (SELECT COUNT(*)::bigint FROM career_checks),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM training_runs t
+                 LEFT JOIN careers c ON c.run_id = t.run_id
+                 WHERE c.run_id IS NULL
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers c
+                 LEFT JOIN training_runs t ON t.run_id = c.run_id
+                 WHERE t.run_id IS NULL
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers c
+                 LEFT JOIN career_checks cc ON cc.run_id = c.run_id
+                 WHERE cc.run_id IS NULL
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers
+                 WHERE status IN ('completed', 'abandoned')
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers
+                 WHERE status IN ('completed', 'abandoned') AND file_format = 1
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers
+                 WHERE status IN ('completed', 'abandoned') AND file_format = 0
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers c
+                 WHERE c.status IN ('completed', 'abandoned')
+                   AND c.file_format = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = c.run_id
+                   )
+             ),
+             (
+                 SELECT COUNT(*)::bigint
+                 FROM careers
+                 WHERE status = 'in_progress'
+             )",
+    )
+    .bind(COMPACTION_TASK_NAME)
+    .fetch_one(db)
+    .await?;
+
+    let career_account_mismatches: Vec<AccountCountMismatch> = sqlx::query_as(
+        "WITH old_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM training_runs
+             GROUP BY account_id
+         ),
+         new_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM careers
+             GROUP BY account_id
+         )
+         SELECT
+             COALESCE(o.account_id, n.account_id) AS account_id,
+             COALESCE(o.cnt, 0) AS old_count,
+             COALESCE(n.cnt, 0) AS new_count
+         FROM old_counts o
+         FULL OUTER JOIN new_counts n ON n.account_id = o.account_id
+         WHERE COALESCE(o.cnt, 0) <> COALESCE(n.cnt, 0)
+         ORDER BY ABS(COALESCE(o.cnt, 0) - COALESCE(n.cnt, 0)) DESC, account_id ASC
+         LIMIT 50",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let career_account_mismatch_total: i64 = sqlx::query_scalar(
+        "WITH old_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM training_runs
+             GROUP BY account_id
+         ),
+         new_counts AS (
+             SELECT account_id, COUNT(*)::bigint AS cnt
+             FROM careers
+             GROUP BY account_id
+         )
+         SELECT COUNT(*)::bigint
+         FROM old_counts o
+         FULL OUTER JOIN new_counts n ON n.account_id = o.account_id
+         WHERE COALESCE(o.cnt, 0) <> COALESCE(n.cnt, 0)",
+    )
+    .fetch_one(db)
+    .await?;
+
+    let failure_summaries: Vec<StorageCopyFailureSummary> = sqlx::query_as(
+        "SELECT name, reason, COUNT(*)::bigint AS count
+         FROM storage_copy_failures
+         GROUP BY name, reason
+         ORDER BY name ASC, count DESC, reason ASC",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let failure_entries: Vec<StorageCopyFailureEntry> = sqlx::query_as(
+        "SELECT name, id, reason, tried_at
+         FROM storage_copy_failures
+         ORDER BY name ASC, tried_at DESC, id ASC
+         LIMIT 100",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let stale_processing_tasks =
+        crate::database_maintenance::count_stale_processing_tasks(db, 24).await?;
+
+    Ok(CompanionParityReport {
+        race_replays_count,
+        races_count,
+        missing_races_from_replays,
+        extra_races_without_replays,
+        race_account_mismatches,
+        race_account_mismatch_total,
+        race_dictionaries_count,
+        race_setups_count,
+        race_setups_with_dictionary,
+        race_setups_without_dictionary,
+        verified_races_missing_setup,
+        unexplained_races_missing_setup,
+        training_runs_count,
+        careers_count,
+        career_checks_count,
+        missing_careers_from_runs,
+        extra_careers_without_runs,
+        missing_career_checks,
+        career_account_mismatches,
+        career_account_mismatch_total,
+        finished_careers_total,
+        finished_careers_file_format_1,
+        finished_careers_file_format_0,
+        unexplained_uncompacted_careers,
+        in_progress_careers_count,
+        failure_summaries,
+        failure_entries,
+        stale_processing_tasks,
+    })
 }
 
 pub(super) async fn process_copy_batch(db: &PgPool) -> Result<BackfillBatchOutcome, sqlx::Error> {
@@ -513,6 +1296,9 @@ pub(super) async fn process_compaction_batch_with_limit(
                  OR t.r2_key IS NOT NULL
                  OR t.r2_prefix IS NOT NULL
                  OR t.share_id IS NOT NULL
+                 OR t.run_mode = 'independent'
+                 OR (jsonb_typeof(t.parents) = 'array' AND jsonb_array_length(t.parents) > 0)
+                 OR (jsonb_typeof(t.summary_metrics) = 'object' AND t.summary_metrics <> '{}'::jsonb)
              ) AS has_log_source
          FROM careers c
          JOIN career_checks cc ON cc.run_id = c.run_id
@@ -549,6 +1335,30 @@ pub(super) async fn process_compaction_batch_with_limit(
         if has_uncopied_careers {
             tx.commit().await?;
             return Ok(CompactionBatchOutcome::WaitingForCareerCopy);
+        }
+
+        let has_scheduled_pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM career_checks cc
+                 JOIN careers c ON c.run_id = cc.run_id
+                 WHERE c.file_format = 0
+                   AND c.status IN ('completed', 'abandoned')
+                   AND cc.pack_due IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = c.run_id
+                   )
+             )",
+        )
+        .bind(COMPACTION_TASK_NAME)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if has_scheduled_pending {
+            tx.commit().await?;
+            return Ok(CompactionBatchOutcome::WaitingForPendingBatch);
         }
 
         sqlx::query(
@@ -892,7 +1702,7 @@ mod tests {
 
         let run_manual_old = Uuid::from_u128(1);
         let run_independent_old = Uuid::from_u128(2);
-        let run_missing_logs = Uuid::from_u128(3);
+        let run_independent_db_only = Uuid::from_u128(3);
         let run_already_zst = Uuid::from_u128(4);
 
         sqlx::query(
@@ -945,13 +1755,13 @@ mod tests {
         sqlx::query(
             "INSERT INTO training_runs (
                  run_id, account_id, region, run_mode, status, scenario_id,
-                 has_turn_log, turn_count, share_scope
+                 has_turn_log, turn_count, share_scope, parents, summary_metrics
              ) VALUES (
                  $1, '123456', 'global', 'independent', 'abandoned', 4,
-                 FALSE, 0, 'summary_only'
+                 FALSE, 0, 'summary_only', '[{\"card_id\":100201}]'::jsonb, '{\"fans\":9000}'::jsonb
              )",
         )
-        .bind(run_missing_logs)
+        .bind(run_independent_db_only)
         .execute(db)
         .await?;
 
@@ -1053,29 +1863,324 @@ mod tests {
         assert_eq!(
             comp_3,
             CompactionBatchOutcome::Queued {
-                marked: 0,
+                marked: 1,
+                failed: 0
+            }
+        );
+
+        let db_only_due: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT pack_due FROM career_checks WHERE run_id = $1")
+                .bind(run_independent_db_only)
+                .fetch_one(db)
+                .await?;
+        assert!(db_only_due.is_some());
+
+        sqlx::query(
+            "UPDATE training_runs
+             SET r2_key = 'u/123456/runs/independent/2026-12/r3/log.json.zst',
+                 compaction_due = NULL
+             WHERE run_id = $1",
+        )
+        .bind(run_independent_db_only)
+        .execute(db)
+        .await?;
+
+        let comp_done = process_compaction_batch_with_limit(db, 2).await?;
+        assert_eq!(comp_done, CompactionBatchOutcome::Finished);
+
+        schema.drop().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn parity_report_classifies_expected_vs_unexpected_failures() {
+        let base = CompanionParityReport {
+            race_replays_count: 10,
+            races_count: 10,
+            missing_races_from_replays: 0,
+            extra_races_without_replays: 0,
+            race_account_mismatches: vec![],
+            race_account_mismatch_total: 0,
+            race_dictionaries_count: 1,
+            race_setups_count: 9,
+            race_setups_with_dictionary: 9,
+            race_setups_without_dictionary: 0,
+            verified_races_missing_setup: 0,
+            unexplained_races_missing_setup: 0,
+            training_runs_count: 5,
+            careers_count: 5,
+            career_checks_count: 5,
+            missing_careers_from_runs: 0,
+            extra_careers_without_runs: 0,
+            missing_career_checks: 0,
+            career_account_mismatches: vec![],
+            career_account_mismatch_total: 0,
+            finished_careers_total: 5,
+            finished_careers_file_format_1: 4,
+            finished_careers_file_format_0: 1,
+            unexplained_uncompacted_careers: 0,
+            in_progress_careers_count: 0,
+            failure_summaries: vec![
+                StorageCopyFailureSummary {
+                    name: "races".into(),
+                    reason: "missing_setup_and_recording".into(),
+                    count: 1,
+                },
+                StorageCopyFailureSummary {
+                    name: "career_compaction".into(),
+                    reason: "missing_log_sources".into(),
+                    count: 1,
+                },
+            ],
+            failure_entries: vec![],
+            stale_processing_tasks: 0,
+        };
+        assert!(!base.has_unexpected_mismatches(false));
+
+        let mut with_missing_turns = base.clone();
+        with_missing_turns
+            .failure_summaries
+            .push(StorageCopyFailureSummary {
+                name: "career_compaction".into(),
+                reason: "missing_turns".into(),
+                count: 1,
+            });
+        assert!(with_missing_turns.has_unexpected_mismatches(false));
+        assert!(!with_missing_turns.has_unexpected_mismatches(true));
+
+        let mut with_corrupt = base.clone();
+        with_corrupt
+            .failure_summaries
+            .push(StorageCopyFailureSummary {
+                name: "career_compaction".into(),
+                reason: "corrupt_r2_object: key: bad zstd".into(),
+                count: 1,
+            });
+        assert!(with_corrupt.has_unexpected_mismatches(true));
+
+        let mut with_verified_missing = base;
+        with_verified_missing.verified_races_missing_setup = 1;
+        assert!(with_verified_missing.has_unexpected_mismatches(true));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn compaction_queues_db_only_careers_and_never_requeues_permanent_failures(
+    ) -> anyhow::Result<()> {
+        let schema = setup_career_backfill_schema().await?;
+        let db = &schema.db;
+        sqlx::query(
+            "ALTER TABLE training_runs DROP CONSTRAINT IF EXISTS chk_training_runs_mode_integrity",
+        )
+        .execute(db)
+        .await?;
+
+        let run_db_only_parents = Uuid::from_u128(201);
+        let run_db_only_metrics = Uuid::from_u128(202);
+        let run_db_only_indep = Uuid::from_u128(203);
+        let run_empty_manual = Uuid::from_u128(204);
+        let run_missing_turns = Uuid::from_u128(205);
+        let run_retry_future = Uuid::from_u128(206);
+
+        sqlx::query(
+            "INSERT INTO training_runs (
+                 run_id, account_id, region, run_mode, status, scenario_id,
+                 has_turn_log, turn_count, share_scope, parents, summary_metrics
+             ) VALUES
+             ($1, '123456', 'global', 'manual', 'completed', 4, FALSE, 0, 'summary_only', '[{\"card_id\":100201}]'::jsonb, '{}'::jsonb),
+             ($2, '123456', 'global', 'manual', 'abandoned', 4, FALSE, 0, 'summary_only', '[]'::jsonb, '{\"fans\":12345}'::jsonb),
+             ($3, '123456', 'global', 'independent', 'completed', 4, FALSE, 0, 'summary_only', '[]'::jsonb, '{}'::jsonb),
+             ($4, '123456', 'global', 'manual', 'abandoned', 4, FALSE, 0, 'summary_only', '[]'::jsonb, '{}'::jsonb),
+             ($5, '123456', 'global', 'manual', 'completed', 4, TRUE, 10, 'full_replay', '[]'::jsonb, '{}'::jsonb),
+             ($6, '123456', 'global', 'manual', 'completed', 4, TRUE, 5, 'full_replay', '[]'::jsonb, '{}'::jsonb)",
+        )
+        .bind(run_db_only_parents)
+        .bind(run_db_only_metrics)
+        .bind(run_db_only_indep)
+        .bind(run_empty_manual)
+        .bind(run_missing_turns)
+        .bind(run_retry_future)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "UPDATE training_runs
+             SET r2_prefix = 'u/123456/runs/manual/2026-12/mt',
+                 r2_turns_prefix = 'u/123456/runs/manual/2026-12/mt/turns/'
+             WHERE run_id IN ($1, $2)",
+        )
+        .bind(run_missing_turns)
+        .bind(run_retry_future)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO storage_copy_failures (name, id, reason, tried_at)
+             VALUES ($1, $2, 'missing_turns', NOW())",
+        )
+        .bind(COMPACTION_TASK_NAME)
+        .bind(run_missing_turns)
+        .execute(db)
+        .await?;
+
+        let queued = process_compaction_batch_with_limit(db, 10).await?;
+        assert_eq!(
+            queued,
+            CompactionBatchOutcome::Queued {
+                marked: 4,
                 failed: 1
             }
         );
 
-        let fail_reason: String = sqlx::query_scalar(
-            "SELECT reason FROM storage_copy_failures WHERE name = $1 AND id = $2",
+        let due_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT run_id FROM career_checks WHERE pack_due IS NOT NULL ORDER BY run_id",
+        )
+        .fetch_all(db)
+        .await?;
+        assert_eq!(
+            due_ids,
+            vec![
+                run_db_only_parents,
+                run_db_only_metrics,
+                run_db_only_indep,
+                run_retry_future,
+            ]
+        );
+
+        let fail_rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, reason FROM storage_copy_failures WHERE name = $1 ORDER BY id",
         )
         .bind(COMPACTION_TASK_NAME)
-        .bind(run_missing_logs)
-        .fetch_one(db)
+        .fetch_all(db)
         .await?;
-        assert_eq!(fail_reason, "missing_log_sources");
+        assert_eq!(
+            fail_rows,
+            vec![
+                (run_empty_manual, "missing_log_sources".to_string()),
+                (run_missing_turns, "missing_turns".to_string()),
+            ]
+        );
 
-        let still_visible: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM careers WHERE run_id = $1")
-                .bind(run_missing_logs)
+        sqlx::query(
+            "UPDATE training_runs
+             SET r2_log_key = 'u/123456/runs/manual/2026-12/' || run_id::text || '/log.json.zst',
+                 compaction_due = NULL
+             WHERE run_id = ANY($1)",
+        )
+        .bind(vec![
+            run_db_only_parents,
+            run_db_only_metrics,
+            run_db_only_indep,
+        ])
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "UPDATE training_runs
+             SET compaction_due = NOW() + INTERVAL '15 minutes'
+             WHERE run_id = $1",
+        )
+        .bind(run_retry_future)
+        .execute(db)
+        .await?;
+
+        let waiting_retry = process_compaction_batch_with_limit(db, 10).await?;
+        assert_eq!(
+            waiting_retry,
+            CompactionBatchOutcome::WaitingForPendingBatch
+        );
+
+        sqlx::query(
+            "UPDATE training_runs
+             SET r2_log_key = 'u/123456/runs/manual/2026-12/' || run_id::text || '/log.json.zst',
+                 compaction_due = NULL
+             WHERE run_id = $1",
+        )
+        .bind(run_retry_future)
+        .execute(db)
+        .await?;
+
+        let done = process_compaction_batch_with_limit(db, 10).await?;
+        assert_eq!(done, CompactionBatchOutcome::Finished);
+
+        let mt_due: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT pack_due FROM career_checks WHERE run_id = $1")
+                .bind(run_missing_turns)
                 .fetch_one(db)
                 .await?;
-        assert_eq!(still_visible, 1);
+        assert!(mt_due.is_none());
 
-        let comp_done = process_compaction_batch_with_limit(db, 2).await?;
-        assert_eq!(comp_done, CompactionBatchOutcome::Finished);
+        schema.drop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn verify_companion_parity_detects_mismatches_and_passes_when_clean() -> anyhow::Result<()>
+    {
+        let schema = setup_career_backfill_schema().await?;
+        let db = &schema.db;
+        for sql in [
+            include_str!(
+                "../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+            ),
+            include_str!("../../../migrations/20261223020003_idx_race_replays_cm_slot.sql"),
+            include_str!("../../../migrations/20261227110000_race_checks.sql"),
+            include_str!("../../../migrations/20261231000000_races_and_race_setups.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(db).await?;
+        }
+
+        let race_id = Uuid::from_u128(301);
+        let career_id = Uuid::from_u128(302);
+        let setup = json!({"course_id": 10301, "random_seed": 1});
+
+        sqlx::query(
+            "INSERT INTO race_replays (replay_id, account_id, race_kind, setup_json, sim_status)
+             VALUES ($1, '123456', 'cm', $2, 'verified')",
+        )
+        .bind(race_id)
+        .bind(&setup)
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO training_runs (
+                 run_id, account_id, region, run_mode, status, scenario_id,
+                 has_turn_log, turn_count, r2_log_key
+             ) VALUES (
+                 $1, '123456', 'global', 'manual', 'completed', 4,
+                 TRUE, 2, 'u/123456/runs/manual/2026-12/c1/log.json.zst'
+             )",
+        )
+        .bind(career_id)
+        .execute(db)
+        .await?;
+
+        let missing_setup_report = verify_companion_parity(db).await?;
+        assert_eq!(missing_setup_report.verified_races_missing_setup, 1);
+        assert!(missing_setup_report.has_unexpected_mismatches(false));
+
+        let packed = crate::handlers::companion::race_storage::pack_and_verify_setup(&setup, None)?;
+        sqlx::query(
+            "INSERT INTO race_setups (replay_id, format, dictionary_id, setup)
+             VALUES ($1, 1, NULL, $2)",
+        )
+        .bind(race_id)
+        .bind(&packed)
+        .execute(db)
+        .await?;
+
+        let clean_report = verify_companion_parity(db).await?;
+        assert!(!clean_report.has_unexpected_mismatches(false));
+        assert_eq!(clean_report.race_replays_count, 1);
+        assert_eq!(clean_report.races_count, 1);
+        assert_eq!(clean_report.training_runs_count, 1);
+        assert_eq!(clean_report.careers_count, 1);
+        assert_eq!(clean_report.finished_careers_file_format_1, 1);
+        assert!(clean_report
+            .format_report(false)
+            .contains("Parity status: PASSED"));
 
         schema.drop().await?;
         Ok(())

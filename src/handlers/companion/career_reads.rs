@@ -335,11 +335,24 @@ pub(super) fn storage_view_for_run(
     run: &TrainingRunRow,
     work_dir_prefix: Option<&str>,
 ) -> TrainingRunRow {
-    if run.r2_prefix.is_some() || work_dir_prefix.is_none() {
+    let Some(prefix) = work_dir_prefix
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty())
+    else {
         return run.clone();
-    }
+    };
     let mut clone = run.clone();
-    clone.r2_prefix = work_dir_prefix.map(str::to_owned);
+    if clone.r2_prefix.is_none() {
+        clone.r2_prefix = Some(prefix.to_owned());
+    }
+    if clone.r2_log_key.is_none() {
+        if clone.run_mode == "manual" && clone.r2_turns_prefix.is_none() {
+            clone.r2_turns_prefix = Some(format!("{prefix}/turns/"));
+        }
+        if clone.r2_key.is_none() {
+            clone.r2_key = Some(format!("{prefix}/run.json.gz"));
+        }
+    }
     clone
 }
 
@@ -865,7 +878,31 @@ mod tests {
                 .ok_or(StatusCode::NOT_FOUND)
         }
 
+        async fn list_objs(
+            AxumState(store): AxumState<Arc<HashMap<String, Vec<u8>>>>,
+            AxumPath(bucket): AxumPath<String>,
+            axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
+        ) -> String {
+            let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+            let bucket_prefix = format!("{bucket}/");
+            let mut keys: Vec<&str> = store
+                .keys()
+                .filter_map(|full| full.strip_prefix(&bucket_prefix))
+                .filter(|key| key.starts_with(prefix))
+                .collect();
+            keys.sort_unstable();
+            let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            for key in keys {
+                xml.push_str("<Contents><Key>");
+                xml.push_str(key);
+                xml.push_str("</Key></Contents>");
+            }
+            xml.push_str("</ListBucketResult>");
+            xml
+        }
+
         let app = Router::new()
+            .route("/:bucket", get(list_objs))
             .route("/:bucket/*key", get(get_obj))
             .with_state(store);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -933,6 +970,7 @@ mod tests {
         let running_id = Uuid::from_u128(106);
         let abandoned_id = Uuid::from_u128(107);
         let old_unverified_id = Uuid::from_u128(108);
+        let running_r2_only_id = Uuid::from_u128(109);
 
         let manual_prefix = format!("u/{account}/runs/manual/2026-12/{manual_pub_id}");
         let manual_log_key = format!("{manual_prefix}/log.json.zst");
@@ -944,6 +982,7 @@ mod tests {
         let abandoned_log_key =
             format!("u/{account}/runs/manual/2026-12/{abandoned_id}/log.json.zst");
         let running_prefix = format!("u/{account}/runs/manual/2026-12/{running_id}");
+        let running_r2_prefix = format!("u/{account}/runs/manual/2026-12/{running_r2_only_id}");
 
         let manual_metrics = json!({
             "fans": 120000,
@@ -1042,6 +1081,34 @@ mod tests {
                 "turns": [{"v": 2, "turn": 1, "captured_at": "2026-12-20T00:00:00Z", "payload": {}}],
                 "run": {"parents": [], "summary_metrics": {"fans": 1000}}
             })),
+        );
+        r2_objects.insert(
+            format!("runs/{running_r2_prefix}/run.json.gz"),
+            crate::r2::gzip_bytes(
+                &serde_json::to_vec(&json!({
+                    "v": 2,
+                    "run_id": running_r2_only_id,
+                    "status": "in_progress",
+                    "parents": [{"card_id": 100401}],
+                    "summary_metrics": {"fans": 7700}
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        r2_objects.insert(
+            format!("runs/{running_r2_prefix}/turns/turn-001.json.gz"),
+            crate::r2::gzip_bytes(
+                &serde_json::to_vec(&json!({
+                    "v": 2,
+                    "run_id": running_r2_only_id,
+                    "turn": 1,
+                    "captured_at": "2026-12-29T01:00:00Z",
+                    "payload": {"turn": 1, "from": "r2_failover"}
+                }))
+                .unwrap(),
+            )
+            .unwrap(),
         );
 
         let (r2, r2_server) = spawn_mock_r2(r2_objects).await;
@@ -1200,6 +1267,28 @@ mod tests {
         sqlx::query(
             "INSERT INTO training_runs (
                  run_id, account_id, region, run_mode, status, scenario_id,
+                 has_turn_log, turn_count, r2_prefix, r2_turns_prefix, r2_key,
+                 visibility, share_scope, sharing_decided, started_at, created_at, updated_at
+             ) VALUES (
+                 $1, $2, 'global', 'manual', 'in_progress', 4,
+                 TRUE, 1, $3, $4, $5,
+                 'private', 'full_replay', TRUE,
+                 date_trunc('second', NOW()) - INTERVAL '8 hours',
+                 date_trunc('second', NOW()) - INTERVAL '8 hours',
+                 date_trunc('second', NOW()) - INTERVAL '8 hours'
+             )",
+        )
+        .bind(running_r2_only_id)
+        .bind(account)
+        .bind(&running_r2_prefix)
+        .bind(format!("{running_r2_prefix}/turns/"))
+        .bind(format!("{running_r2_prefix}/run.json.gz"))
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO training_runs (
+                 run_id, account_id, region, run_mode, status, scenario_id,
                  has_turn_log, turn_count, r2_log_key, signed, log_verdict, bot_verification,
                  received_at, created_at, updated_at
              ) VALUES (
@@ -1267,6 +1356,22 @@ mod tests {
         assert_eq!(running_detail.run.parents, json!([{"card_id": 100301}]));
         assert_eq!(running_detail.run.summary_metrics["fans"], json!(4200));
         assert!(running_detail.turn_log.is_some());
+        assert_eq!(running_detail.run.r2_key, None);
+        assert_eq!(running_detail.run.r2_prefix, None);
+        assert_eq!(running_detail.run.r2_turns_prefix, None);
+
+        let running_r2_detail =
+            get_run_detail_with_tables(&app_state, account, running_r2_only_id, true, true).await?;
+        assert_eq!(running_r2_detail.run.parents, json!([{"card_id": 100401}]));
+        assert_eq!(running_r2_detail.run.summary_metrics["fans"], json!(7700));
+        let r2_turn_log = running_r2_detail.turn_log.unwrap().into_value()?;
+        assert_eq!(
+            r2_turn_log["turns"][0]["payload"]["from"],
+            json!("r2_failover")
+        );
+        assert_eq!(running_r2_detail.run.r2_key, None);
+        assert_eq!(running_r2_detail.run.r2_prefix, None);
+        assert_eq!(running_r2_detail.run.r2_turns_prefix, None);
 
         let old_logs = training_logs::list_with_tables(
             db,
@@ -1626,5 +1731,109 @@ mod tests {
             assert!(regions.contains(expected_career_from));
             assert!(!regions.contains(unexpected_career_from));
         }
+    }
+
+    #[test]
+    fn storage_view_for_run_derives_r2_fallbacks_only_on_internal_clone() {
+        let now = Utc::now();
+        let make_row = |run_mode: &str, file_format: i16| CareerRow {
+            run_id: Uuid::from_u128(77),
+            account_id: "123456".into(),
+            region: "global".into(),
+            run_mode: run_mode.into(),
+            status: "in_progress".into(),
+            scenario_id: 4,
+            card_id: Some(100101),
+            trained_chara_id: None,
+            started_at: Some(now),
+            completed_at: None,
+            created_at: now,
+            updated_at: now,
+            has_turn_log: run_mode == "manual",
+            turn_count: 3,
+            last_turn: Some(3),
+            rank_score: None,
+            luck_score: None,
+            speed: None,
+            stamina: None,
+            power: None,
+            guts: None,
+            wit: None,
+            deck_card_ids: vec![],
+            deck_limit_breaks: None,
+            career_talent_level: None,
+            fans: None,
+            races_run: None,
+            unspent_sp: None,
+            blue_type: None,
+            blue_stars: None,
+            pink_type: None,
+            pink_stars: None,
+            green_stars: None,
+            white_count: None,
+            sparks_3star: None,
+            factor_ids: None,
+            factor_levels: None,
+            extra: None,
+            historical_log_score: None,
+            historical_log_score_runs: None,
+            current_log_score: None,
+            log_score_locked_at: None,
+            signed: false,
+            received_at: None,
+            log_verdict: None,
+            log_findings: None,
+            bot_verification: "unseen".into(),
+            file_format,
+            file_month: NaiveDate::from_ymd_opt(2026, 12, 1),
+            file_bytes: None,
+            share_id: None,
+            visibility: "private".into(),
+            share_scope: "full_replay".into(),
+            redact_trainer: false,
+            auto_shared: false,
+        };
+
+        let (manual_run, manual_prefix) = make_row("manual", 0).into_run_and_prefix();
+        let expected_prefix = "u/123456/runs/manual/2026-12/00000000-0000-0000-0000-00000000004d";
+        assert_eq!(manual_prefix.as_deref(), Some(expected_prefix));
+        let manual_storage = storage_view_for_run(&manual_run, manual_prefix.as_deref());
+        assert_eq!(manual_storage.r2_prefix.as_deref(), Some(expected_prefix));
+        assert_eq!(
+            manual_storage.r2_turns_prefix.as_deref(),
+            Some("u/123456/runs/manual/2026-12/00000000-0000-0000-0000-00000000004d/turns/")
+        );
+        assert_eq!(
+            manual_storage.r2_key.as_deref(),
+            Some("u/123456/runs/manual/2026-12/00000000-0000-0000-0000-00000000004d/run.json.gz")
+        );
+        assert_eq!(manual_run.r2_prefix, None);
+        assert_eq!(manual_run.r2_turns_prefix, None);
+        assert_eq!(manual_run.r2_key, None);
+
+        let (indep_run, indep_prefix) = make_row("independent", 0).into_run_and_prefix();
+        let indep_storage = storage_view_for_run(&indep_run, indep_prefix.as_deref());
+        assert_eq!(indep_storage.r2_turns_prefix, None);
+        assert_eq!(
+            indep_storage.r2_key.as_deref(),
+            Some(
+                "u/123456/runs/independent/2026-12/00000000-0000-0000-0000-00000000004d/run.json.gz"
+            )
+        );
+
+        let (packed_run, packed_prefix) = make_row("manual", 1).into_run_and_prefix();
+        let packed_storage = storage_view_for_run(&packed_run, packed_prefix.as_deref());
+        assert_eq!(packed_storage.r2_prefix.as_deref(), Some(expected_prefix));
+        assert_eq!(packed_storage.r2_turns_prefix, None);
+        assert_eq!(packed_storage.r2_key, None);
+        assert_eq!(
+            packed_storage.r2_log_key.as_deref(),
+            Some("u/123456/runs/manual/2026-12/00000000-0000-0000-0000-00000000004d/log.json.zst")
+        );
+
+        let none_storage = storage_view_for_run(&manual_run, None);
+        assert_eq!(none_storage.r2_prefix, None);
+        assert_eq!(none_storage.r2_turns_prefix, None);
+        assert_eq!(none_storage.r2_key, None);
     }
 }
