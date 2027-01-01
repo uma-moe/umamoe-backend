@@ -6,6 +6,7 @@ pub(crate) struct RetentionConfig {
     pub(crate) completed_task_minutes: u64,
     pub(crate) tasks_completed_hourly_days: u64,
     pub(crate) failed_task_days: u64,
+    pub(crate) stale_processing_task_hours: u64,
     pub(crate) task_attempt_hours: u64,
     pub(crate) client_usage_days: u64,
     pub(crate) shadow_event_days: u64,
@@ -38,6 +39,8 @@ impl RetentionConfig {
             )
             .clamp(7, 365),
             failed_task_days: lookup_u64(&lookup, "FAILED_TASK_RETENTION_DAYS", 14).clamp(1, 365),
+            stale_processing_task_hours: lookup_u64(&lookup, "STALE_PROCESSING_TASK_HOURS", 24)
+                .clamp(1, 24 * 30),
             task_attempt_hours: lookup_u64(&lookup, "TASK_ATTEMPT_RETENTION_HOURS", 48)
                 .clamp(24, 24 * 30),
             client_usage_days: lookup_u64(&lookup, "API_KEY_CLIENT_USAGE_RETENTION_DAYS", 90)
@@ -81,6 +84,7 @@ struct RetentionStats {
     completed_tasks: u64,
     tasks_completed_hourly_rows: u64,
     failed_tasks: u64,
+    stale_processing_tasks: u64,
     task_attempts: u64,
     expired_shadowed_ips: u64,
     client_usage_rows: u64,
@@ -129,19 +133,26 @@ pub(crate) async fn run_retention_task(pool: PgPool) {
 
     loop {
         match run_retention_cycle(&pool, config).await {
-            Ok(stats) if stats.total() > 0 || stats.baselines_updated > 0 => info!(
-                "Database retention deleted {} rows (completed_tasks={}, tasks_completed_hourly={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}, stale_worker_instances={}), updated {} api_key baselines",
-                stats.total(),
-                stats.completed_tasks,
-                stats.tasks_completed_hourly_rows,
-                stats.failed_tasks,
-                stats.task_attempts,
-                stats.expired_shadowed_ips,
-                stats.client_usage_rows,
-                stats.shadow_events,
-                stats.stale_worker_instances,
-                stats.baselines_updated,
-            ),
+            Ok(stats)
+                if stats.total() > 0
+                    || stats.stale_processing_tasks > 0
+                    || stats.baselines_updated > 0 =>
+            {
+                info!(
+                    "Database retention deleted {} rows (completed_tasks={}, tasks_completed_hourly={}, failed_tasks={}, task_attempts={}, shadowed_ips={}, client_usage={}, shadow_events={}, stale_worker_instances={}), recovered {} stale processing tasks, updated {} api_key baselines",
+                    stats.total(),
+                    stats.completed_tasks,
+                    stats.tasks_completed_hourly_rows,
+                    stats.failed_tasks,
+                    stats.task_attempts,
+                    stats.expired_shadowed_ips,
+                    stats.client_usage_rows,
+                    stats.shadow_events,
+                    stats.stale_worker_instances,
+                    stats.stale_processing_tasks,
+                    stats.baselines_updated,
+                )
+            }
             Ok(_) => info!("Database retention found no expired rows"),
             Err(error) => warn!("Database retention cycle failed: {}", error),
         }
@@ -173,6 +184,7 @@ async fn run_retention_cycle(
             tasks_completed_hourly_rows: delete_old_tasks_completed_hourly(&mut conn, config)
                 .await?,
             failed_tasks: delete_failed_tasks(&mut conn, config).await?,
+            stale_processing_tasks: recover_stale_processing_tasks(&mut conn, config).await?,
             task_attempts: delete_task_attempts(&mut conn, config).await?,
             expired_shadowed_ips: delete_expired_shadowed_ips(&mut conn, config).await?,
             client_usage_rows: delete_old_client_usage(&mut conn, config).await?,
@@ -274,6 +286,107 @@ async fn delete_failed_tasks(
         })
     })
     .await
+}
+
+async fn recover_stale_processing_batch(
+    conn: &mut sqlx::PgConnection,
+    stale_hours: i64,
+    batch_size: i64,
+) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        r#"
+        WITH doomed AS (
+            SELECT id
+            FROM tasks
+            WHERE status = 'processing'
+              AND COALESCE(updated_at, created_at) < CURRENT_TIMESTAMP
+                  - ($1::bigint * interval '1 hour')
+            ORDER BY COALESCE(updated_at, created_at), id
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE tasks AS task
+        SET status = 'failed',
+            error_message = COALESCE(
+                NULLIF(task.error_message, ''),
+                'recovered stale processing task'
+            ),
+            updated_at = CURRENT_TIMESTAMP
+        FROM doomed
+        WHERE task.id = doomed.id
+        "#,
+    )
+    .bind(stale_hours)
+    .bind(batch_size)
+    .execute(conn)
+    .await
+    .map(|result| result.rows_affected())
+}
+
+pub(crate) async fn recover_stale_processing_tasks(
+    conn: &mut PoolConnection<Postgres>,
+    config: RetentionConfig,
+) -> Result<u64, sqlx::Error> {
+    if !table_exists(conn, "tasks").await? {
+        return Ok(0);
+    }
+
+    let stale_hours = config.stale_processing_task_hours as i64;
+    delete_in_batches(conn, config, |conn, batch_size| {
+        Box::pin(async move { recover_stale_processing_batch(conn, stale_hours, batch_size).await })
+    })
+    .await
+}
+
+pub(crate) async fn count_stale_processing_tasks(
+    pool: &PgPool,
+    stale_hours: u64,
+) -> Result<i64, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('tasks') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(0);
+    }
+
+    sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM tasks
+        WHERE status = 'processing'
+          AND COALESCE(updated_at, created_at) < CURRENT_TIMESTAMP
+              - ($1::bigint * interval '1 hour')
+        "#,
+    )
+    .bind(stale_hours.clamp(1, 24 * 30) as i64)
+    .fetch_one(pool)
+    .await
+}
+
+pub(crate) async fn recover_zombie_processing_tasks(
+    pool: &PgPool,
+    stale_hours: u64,
+) -> Result<u64, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('tasks') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(0);
+    }
+
+    let clamped_hours = stale_hours.clamp(1, 24 * 30) as i64;
+    let batch_size = 1_000_i64;
+    let mut total = 0_u64;
+    loop {
+        let mut conn = pool.acquire().await?;
+        let recovered =
+            recover_stale_processing_batch(&mut conn, clamped_hours, batch_size).await?;
+        total += recovered;
+        if recovered < batch_size as u64 {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 async fn delete_task_attempts(
@@ -644,5 +757,96 @@ mod tests {
             _ => None,
         });
         assert_eq!(legacy_hours_ignored.completed_task_minutes, 20);
+        assert_eq!(legacy_hours_ignored.stale_processing_task_hours, 24);
+
+        let stale_custom = RetentionConfig::from_lookup(|name| match name {
+            "STALE_PROCESSING_TASK_HOURS" => Some("12".to_string()),
+            _ => None,
+        });
+        assert_eq!(stale_custom.stale_processing_task_hours, 12);
+
+        let stale_clamped_low = RetentionConfig::from_lookup(|name| match name {
+            "STALE_PROCESSING_TASK_HOURS" => Some("0".to_string()),
+            _ => None,
+        });
+        assert_eq!(stale_clamped_low.stale_processing_task_hours, 1);
+
+        let stale_clamped_high = RetentionConfig::from_lookup(|name| match name {
+            "STALE_PROCESSING_TASK_HOURS" => Some("99999".to_string()),
+            _ => None,
+        });
+        assert_eq!(stale_clamped_high.stale_processing_task_hours, 24 * 30);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn recover_zombie_processing_tasks_marks_only_stale_rows_failed() -> anyhow::Result<()> {
+        let schema = crate::handlers::test_support::TestSchema::create().await?;
+        let db = &schema.db;
+
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE tasks (
+                id SERIAL PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                task_data JSONB NOT NULL,
+                priority INT NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP,
+                worker_id TEXT,
+                error_message TEXT,
+                account_id TEXT
+            );
+            CREATE UNIQUE INDEX idx_tasks_active_unique
+                ON tasks (task_type, task_data)
+                WHERE status IN ('pending', 'processing');
+            "#,
+        )
+        .execute(db)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO tasks (task_type, task_data, status, created_at, updated_at)
+            VALUES
+                ('friend/search', '{"id":"1"}'::jsonb, 'processing', CURRENT_TIMESTAMP - interval '48 hours', CURRENT_TIMESTAMP - interval '30 hours'),
+                ('friend/search', '{"id":"2"}'::jsonb, 'processing', CURRENT_TIMESTAMP - interval '48 hours', NULL),
+                ('friend/search', '{"id":"3"}'::jsonb, 'processing', CURRENT_TIMESTAMP - interval '2 hours', CURRENT_TIMESTAMP - interval '1 hour'),
+                ('friend/search', '{"id":"4"}'::jsonb, 'pending', CURRENT_TIMESTAMP - interval '48 hours', CURRENT_TIMESTAMP - interval '48 hours')
+            "#,
+        )
+        .execute(db)
+        .await?;
+
+        assert_eq!(count_stale_processing_tasks(db, 24).await?, 2);
+        let recovered = recover_zombie_processing_tasks(db, 24).await?;
+        assert_eq!(recovered, 2);
+        assert_eq!(count_stale_processing_tasks(db, 24).await?, 0);
+
+        let statuses: Vec<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT task_data->>'id', status, error_message FROM tasks ORDER BY id")
+                .fetch_all(db)
+                .await?;
+        assert_eq!(
+            statuses,
+            vec![
+                (
+                    "1".to_string(),
+                    "failed".to_string(),
+                    Some("recovered stale processing task".to_string()),
+                ),
+                (
+                    "2".to_string(),
+                    "failed".to_string(),
+                    Some("recovered stale processing task".to_string()),
+                ),
+                ("3".to_string(), "processing".to_string(), None),
+                ("4".to_string(), "pending".to_string(), None),
+            ]
+        );
+
+        schema.drop().await?;
+        Ok(())
     }
 }

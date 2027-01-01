@@ -5,8 +5,9 @@ use super::{
 };
 use crate::r2::R2Client;
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -14,8 +15,11 @@ const ENABLE_ENV: &str = "BACKFILL_RACES_AND_SETUPS";
 const TASK_NAME: &str = "races";
 const ADVISORY_LOCK_KEY: &str = "companion-backfill-races";
 const BATCH_SIZE: i64 = 200;
+const R2_FETCH_CONCURRENCY: usize = 8;
 const MAX_RECORDING_BYTES: u64 = 32 * 1024 * 1024;
 const BATCH_PAUSE: Duration = Duration::from_millis(250);
+const LOCK_RETRY_PAUSE: Duration = Duration::from_secs(2);
+const MAX_LOCK_WAIT_ATTEMPTS: usize = 30;
 const IDLE_TICK: Duration = Duration::from_secs(10 * 60);
 const ERROR_TICK: Duration = Duration::from_secs(60);
 
@@ -24,6 +28,33 @@ pub(super) enum BackfillBatchOutcome {
     Processed(usize),
     Locked,
     Finished,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RaceBackfillSummary {
+    pub batches: usize,
+    pub processed: usize,
+    pub packed: usize,
+    pub repacked: usize,
+    pub failures: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailedBatchOutcome {
+    Processed {
+        processed: usize,
+        packed: usize,
+        repacked: usize,
+        failures: usize,
+    },
+    Locked,
+    Finished,
+}
+
+enum PreparedSetup {
+    AlreadyCurrent,
+    Packed { bytes: Vec<u8>, repacked: bool },
+    Failed(String),
 }
 
 #[derive(sqlx::FromRow)]
@@ -35,6 +66,12 @@ struct PendingRaceBackfillRow {
     setup_json: Option<Value>,
     r2_key: Option<String>,
     share_id: Option<String>,
+    updated_at: DateTime<Utc>,
+    has_existing_setup: bool,
+    existing_format: Option<i16>,
+    existing_dictionary_id: Option<i16>,
+    existing_setup: Option<Vec<u8>>,
+    existing_dict_data: Option<Vec<u8>>,
 }
 
 pub(super) fn is_enabled_from(raw: Option<&str>) -> bool {
@@ -204,111 +241,388 @@ async fn clear_failure(conn: &mut PgConnection, replay_id: Uuid) -> Result<(), s
     Ok(())
 }
 
+pub(crate) async fn reset_cursor(db: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO storage_copy_state (name, position, done, finished_at)
+         VALUES ($1, NULL, 0, NULL)
+         ON CONFLICT (name) DO UPDATE SET
+             position = NULL,
+             done = 0,
+             finished_at = NULL",
+    )
+    .bind(TASK_NAME)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn run_to_completion(
+    db: &PgPool,
+    r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
+    batch_size: Option<i64>,
+    reset: bool,
+) -> anyhow::Result<RaceBackfillSummary> {
+    if reset {
+        reset_cursor(db).await?;
+        println!("races backfill: reset storage_copy_state cursor for full scan/repack");
+    }
+
+    let limit = batch_size.unwrap_or(BATCH_SIZE).max(1);
+    let mut summary = RaceBackfillSummary::default();
+    let mut lock_wait_attempts = 0usize;
+
+    loop {
+        match process_batch_detailed(db, r2, work_dir, limit).await? {
+            DetailedBatchOutcome::Processed {
+                processed,
+                packed,
+                repacked,
+                failures,
+            } => {
+                lock_wait_attempts = 0;
+                summary.batches += 1;
+                summary.processed += processed;
+                summary.packed += packed;
+                summary.repacked += repacked;
+                summary.failures += failures;
+                println!(
+                    "races backfill: batch={} processed={} total_processed={} packed={} repacked={} failures={}",
+                    summary.batches,
+                    processed,
+                    summary.processed,
+                    summary.packed,
+                    summary.repacked,
+                    summary.failures
+                );
+                if (processed as i64) < limit {
+                    break;
+                }
+            }
+            DetailedBatchOutcome::Locked => {
+                lock_wait_attempts += 1;
+                if lock_wait_attempts > MAX_LOCK_WAIT_ATTEMPTS {
+                    anyhow::bail!(
+                        "races backfill could not acquire advisory lock after {MAX_LOCK_WAIT_ATTEMPTS} retries"
+                    );
+                }
+                println!(
+                    "races backfill: waiting for advisory lock (attempt {lock_wait_attempts}/{MAX_LOCK_WAIT_ATTEMPTS})"
+                );
+                tokio::time::sleep(LOCK_RETRY_PAUSE).await;
+            }
+            DetailedBatchOutcome::Finished => {
+                break;
+            }
+        }
+    }
+
+    println!(
+        "races backfill complete: batches={} processed={} packed={} repacked={} failures={}",
+        summary.batches, summary.processed, summary.packed, summary.repacked, summary.failures
+    );
+    Ok(summary)
+}
+
+async fn prepare_setup_for_row(
+    row: &PendingRaceBackfillRow,
+    dict_id: Option<i16>,
+    dict_bytes: Option<&[u8]>,
+    r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
+) -> PreparedSetup {
+    if row.has_existing_setup {
+        let needs_repack = dict_id.is_some() && row.existing_dictionary_id != dict_id;
+        if !needs_repack {
+            return PreparedSetup::AlreadyCurrent;
+        }
+
+        let unpacked = if let Some(setup) = row.setup_json.as_ref() {
+            Ok(setup.clone())
+        } else if let (Some(format), Some(existing_bytes)) =
+            (row.existing_format, row.existing_setup.as_ref())
+        {
+            let existing_row = race_storage::RaceSetupRow {
+                format,
+                dictionary_id: row.existing_dictionary_id,
+                setup: existing_bytes.clone(),
+            };
+            match race_storage::unpack_setup(&existing_row, row.existing_dict_data.as_deref()) {
+                Ok(val) => Ok(val),
+                Err(_) => resolve_setup_for_row(row, r2, work_dir).await,
+            }
+        } else {
+            resolve_setup_for_row(row, r2, work_dir).await
+        };
+
+        return match unpacked {
+            Ok(setup) => match race_storage::pack_and_verify_setup(&setup, dict_bytes) {
+                Ok(bytes) => PreparedSetup::Packed {
+                    bytes,
+                    repacked: true,
+                },
+                Err(err) => PreparedSetup::Failed(format!("pack_failed:{err}")),
+            },
+            Err(reason) => PreparedSetup::Failed(reason),
+        };
+    }
+
+    match resolve_setup_for_row(row, r2, work_dir).await {
+        Ok(setup) => match race_storage::pack_and_verify_setup(&setup, dict_bytes) {
+            Ok(bytes) => PreparedSetup::Packed {
+                bytes,
+                repacked: false,
+            },
+            Err(err) => PreparedSetup::Failed(format!("pack_failed:{err}")),
+        },
+        Err(reason) => PreparedSetup::Failed(reason),
+    }
+}
+
 pub(super) async fn process_batch_with_limit(
     db: &PgPool,
     r2: Option<&R2Client>,
     work_dir: Option<&WorkDir>,
     batch_limit: i64,
 ) -> Result<BackfillBatchOutcome, sqlx::Error> {
+    match process_batch_detailed(db, r2, work_dir, batch_limit).await? {
+        DetailedBatchOutcome::Processed { processed, .. } => {
+            Ok(BackfillBatchOutcome::Processed(processed))
+        }
+        DetailedBatchOutcome::Locked => Ok(BackfillBatchOutcome::Locked),
+        DetailedBatchOutcome::Finished => Ok(BackfillBatchOutcome::Finished),
+    }
+}
+
+async fn process_batch_detailed(
+    db: &PgPool,
+    r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
+    batch_limit: i64,
+) -> Result<DetailedBatchOutcome, sqlx::Error> {
     let limit = batch_limit.max(1);
-    let mut tx = db.begin().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
+    let mut conn = db.acquire().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
         .bind(ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
     if !locked {
-        return Ok(BackfillBatchOutcome::Locked);
+        return Ok(DetailedBatchOutcome::Locked);
     }
 
-    sqlx::query("INSERT INTO storage_copy_state (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+    let result = process_batch_locked(&mut conn, r2, work_dir, limit).await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
+        .bind(ADVISORY_LOCK_KEY)
+        .execute(&mut *conn)
+        .await;
+    result
+}
+
+async fn process_batch_locked(
+    conn: &mut PgConnection,
+    r2: Option<&R2Client>,
+    work_dir: Option<&WorkDir>,
+    limit: i64,
+) -> Result<DetailedBatchOutcome, sqlx::Error> {
+    let (rows, latest_dict) = {
+        let mut read_tx = conn.begin().await?;
+        sqlx::query(
+            "INSERT INTO storage_copy_state (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
+        )
         .bind(TASK_NAME)
-        .execute(&mut *tx)
+        .execute(&mut *read_tx)
         .await?;
 
-    let (position, finished_at): (Option<Uuid>, Option<DateTime<Utc>>) = sqlx::query_as(
+        let (position, finished_at): (Option<Uuid>, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT position, finished_at
+             FROM storage_copy_state
+             WHERE name = $1",
+        )
+        .bind(TASK_NAME)
+        .fetch_one(&mut *read_tx)
+        .await?;
+
+        if finished_at.is_some() {
+            read_tx.commit().await?;
+            return Ok(DetailedBatchOutcome::Finished);
+        }
+
+        let latest_dict: Option<(i16, Vec<u8>)> = sqlx::query_as(
+            "SELECT dictionary_id, data
+             FROM race_dictionaries
+             ORDER BY dictionary_id DESC
+             LIMIT 1",
+        )
+        .fetch_optional(&mut *read_tx)
+        .await?;
+
+        let dict_id = latest_dict.as_ref().map(|(id, _)| *id);
+
+        let rows: Vec<PendingRaceBackfillRow> = sqlx::query_as(
+            "SELECT
+                 r.replay_id,
+                 r.race_kind,
+                 r.course_id,
+                 r.summary,
+                 r.setup_json,
+                 r.r2_key,
+                 r.share_id,
+                 r.updated_at,
+                 (rs.replay_id IS NOT NULL) AS has_existing_setup,
+                 rs.format AS existing_format,
+                 rs.dictionary_id AS existing_dictionary_id,
+                 CASE
+                     WHEN rs.replay_id IS NOT NULL
+                          AND $3::smallint IS NOT NULL
+                          AND rs.dictionary_id IS DISTINCT FROM $3
+                     THEN rs.setup
+                     ELSE NULL
+                 END AS existing_setup,
+                 CASE
+                     WHEN rs.replay_id IS NOT NULL
+                          AND $3::smallint IS NOT NULL
+                          AND rs.dictionary_id IS DISTINCT FROM $3
+                     THEN rd.data
+                     ELSE NULL
+                 END AS existing_dict_data
+             FROM race_replays r
+             LEFT JOIN race_setups rs ON rs.replay_id = r.replay_id
+             LEFT JOIN race_dictionaries rd ON rd.dictionary_id = rs.dictionary_id
+             WHERE ($1::uuid IS NULL OR r.replay_id > $1)
+             ORDER BY r.replay_id ASC
+             LIMIT $2",
+        )
+        .bind(position)
+        .bind(limit)
+        .bind(dict_id)
+        .fetch_all(&mut *read_tx)
+        .await?;
+
+        if rows.is_empty() {
+            sqlx::query(
+                "UPDATE storage_copy_state
+                 SET finished_at = COALESCE(finished_at, NOW())
+                 WHERE name = $1",
+            )
+            .bind(TASK_NAME)
+            .execute(&mut *read_tx)
+            .await?;
+            read_tx.commit().await?;
+            return Ok(DetailedBatchOutcome::Finished);
+        }
+
+        read_tx.commit().await?;
+        (rows, latest_dict)
+    };
+
+    let dict_id = latest_dict.as_ref().map(|(id, _)| *id);
+    let dict_bytes = latest_dict.as_ref().map(|(_, data)| data.as_slice());
+
+    let processed_count = rows.len();
+    let last_id = rows.last().map(|r| r.replay_id);
+    let mut prepared_indexed: Vec<(usize, PendingRaceBackfillRow, PreparedSetup)> =
+        stream::iter(rows.into_iter().enumerate())
+            .map(|(idx, row)| async move {
+                let prepared = prepare_setup_for_row(&row, dict_id, dict_bytes, r2, work_dir).await;
+                (idx, row, prepared)
+            })
+            .buffer_unordered(R2_FETCH_CONCURRENCY)
+            .collect()
+            .await;
+    prepared_indexed.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut packed_count = 0usize;
+    let mut repacked_count = 0usize;
+    let mut failed_count = 0usize;
+
+    let mut write_tx = conn.begin().await?;
+    let (_, finished_at): (Option<Uuid>, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT position, finished_at
          FROM storage_copy_state
          WHERE name = $1
          FOR UPDATE",
     )
     .bind(TASK_NAME)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *write_tx)
     .await?;
 
     if finished_at.is_some() {
-        tx.commit().await?;
-        return Ok(BackfillBatchOutcome::Finished);
+        write_tx.commit().await?;
+        return Ok(DetailedBatchOutcome::Finished);
     }
 
-    let rows: Vec<PendingRaceBackfillRow> = sqlx::query_as(
-        "SELECT replay_id, race_kind, course_id, summary, setup_json, r2_key, share_id
-         FROM race_replays
-         WHERE ($1::uuid IS NULL OR replay_id > $1)
-         ORDER BY replay_id ASC
-         LIMIT $2
-         FOR UPDATE",
-    )
-    .bind(position)
-    .bind(limit)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    if rows.is_empty() {
-        sqlx::query(
-            "UPDATE storage_copy_state
-             SET finished_at = COALESCE(finished_at, NOW())
-             WHERE name = $1",
+    for (_, row, prepared) in prepared_indexed {
+        let locked_row: Option<(DateTime<Utc>, Option<Value>)> = sqlx::query_as(
+            "SELECT updated_at, setup_json
+             FROM race_replays
+             WHERE replay_id = $1
+             FOR UPDATE",
         )
-        .bind(TASK_NAME)
-        .execute(&mut *tx)
+        .bind(row.replay_id)
+        .fetch_optional(&mut *write_tx)
         .await?;
-        tx.commit().await?;
-        return Ok(BackfillBatchOutcome::Finished);
-    }
 
-    let latest_dict: Option<(i16, Vec<u8>)> = sqlx::query_as(
-        "SELECT dictionary_id, data
-         FROM race_dictionaries
-         ORDER BY dictionary_id DESC
-         LIMIT 1",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
+        let Some((current_updated_at, current_setup_json)) = locked_row else {
+            continue;
+        };
 
-    let dict_id = latest_dict.as_ref().map(|(id, _)| *id);
-    let dict_bytes = latest_dict.as_ref().map(|(_, data)| data.as_slice());
-
-    let mut last_id = None;
-    let processed_count = rows.len();
-    for row in &rows {
-        last_id = Some(row.replay_id);
         sqlx::query("SELECT sync_race_from_replay(r) FROM race_replays r WHERE r.replay_id = $1")
             .bind(row.replay_id)
-            .execute(&mut *tx)
+            .execute(&mut *write_tx)
             .await?;
 
-        let existing_setup: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM race_setups WHERE replay_id = $1)")
+        let current_setup_dict: Option<Option<i16>> =
+            sqlx::query_scalar("SELECT dictionary_id FROM race_setups WHERE replay_id = $1")
                 .bind(row.replay_id)
-                .fetch_one(&mut *tx)
+                .fetch_optional(&mut *write_tx)
                 .await?;
 
-        match resolve_setup_for_row(row, r2, work_dir).await {
-            Ok(setup) => match race_storage::pack_and_verify_setup(&setup, dict_bytes) {
-                Ok(packed) => {
-                    upsert_race_setup(&mut tx, row.replay_id, dict_id, &packed).await?;
-                    clear_failure(&mut tx, row.replay_id).await?;
+        let effective = match (current_setup_json.as_ref(), prepared) {
+            (Some(fresh_setup), PreparedSetup::Failed(_)) => {
+                match race_storage::pack_and_verify_setup(fresh_setup, dict_bytes) {
+                    Ok(bytes) => PreparedSetup::Packed {
+                        bytes,
+                        repacked: current_setup_dict.is_some(),
+                    },
+                    Err(err) => PreparedSetup::Failed(format!("pack_failed:{err}")),
                 }
-                Err(err) => {
-                    if !existing_setup {
-                        record_failure(&mut tx, row.replay_id, &format!("pack_failed:{err}"))
-                            .await?;
+            }
+            (Some(fresh_setup), PreparedSetup::AlreadyCurrent)
+                if current_updated_at != row.updated_at =>
+            {
+                match race_storage::pack_and_verify_setup(fresh_setup, dict_bytes) {
+                    Ok(bytes) => PreparedSetup::Packed {
+                        bytes,
+                        repacked: current_setup_dict.is_some(),
+                    },
+                    Err(err) => PreparedSetup::Failed(format!("pack_failed:{err}")),
+                }
+            }
+            (_, other) => other,
+        };
+
+        match effective {
+            PreparedSetup::AlreadyCurrent => {
+                if current_setup_dict.is_some() {
+                    clear_failure(&mut write_tx, row.replay_id).await?;
+                }
+            }
+            PreparedSetup::Packed { bytes, repacked } => {
+                let already_upgraded = repacked && current_setup_dict == Some(dict_id);
+                if !already_upgraded {
+                    upsert_race_setup(&mut write_tx, row.replay_id, dict_id, &bytes).await?;
+                    if repacked {
+                        repacked_count += 1;
+                    } else {
+                        packed_count += 1;
                     }
                 }
-            },
-            Err(reason) => {
-                if !existing_setup {
-                    record_failure(&mut tx, row.replay_id, &reason).await?;
+                clear_failure(&mut write_tx, row.replay_id).await?;
+            }
+            PreparedSetup::Failed(reason) => {
+                if current_setup_dict.is_none() {
+                    record_failure(&mut write_tx, row.replay_id, &reason).await?;
+                    failed_count += 1;
                 }
             }
         }
@@ -326,11 +640,16 @@ pub(super) async fn process_batch_with_limit(
     .bind(last_id)
     .bind(processed_count as i64)
     .bind(finished)
-    .execute(&mut *tx)
+    .execute(&mut *write_tx)
     .await?;
 
-    tx.commit().await?;
-    Ok(BackfillBatchOutcome::Processed(processed_count))
+    write_tx.commit().await?;
+    Ok(DetailedBatchOutcome::Processed {
+        processed: processed_count,
+        packed: packed_count,
+        repacked: repacked_count,
+        failures: failed_count,
+    })
 }
 
 #[cfg(test)]
@@ -642,6 +961,209 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&base);
+        schema.drop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn race_backfill_does_not_hold_row_locks_across_r2_and_supports_dictionary_repack(
+    ) -> anyhow::Result<()> {
+        let schema = setup_backfill_schema().await?;
+        let db = &schema.db;
+        let schema_name: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(db)
+            .await?;
+
+        let slow_id = Uuid::parse_str("00000000-0000-0000-0000-000000000101")?;
+        let deleted_mid_fetch_id = Uuid::parse_str("00000000-0000-0000-0000-000000000102")?;
+
+        let slow_key = "u/123456789012/2026-12/slow.json.gz";
+        let del_key = "u/123456789012/2026-12/deleted.json.gz";
+        let slow_payload = json!({
+            "course_id": 10301,
+            "random_seed": 777,
+            "race_horse_data_array": [
+                {"frame_order": 1, "card_id": 100101, "speed": 1200, "stamina": 800},
+                {"frame_order": 2, "card_id": 100201, "speed": 1180, "stamina": 820}
+            ]
+        });
+        let del_payload = json!({
+            "course_id": 10401,
+            "random_seed": 888,
+            "race_horse_data_array": [{"frame_order": 1, "card_id": 100301}]
+        });
+
+        let slow_bytes = gzip_bytes(&serde_json::to_vec(&slow_payload)?)?;
+        let del_bytes = gzip_bytes(&serde_json::to_vec(&del_payload)?)?;
+
+        #[derive(Clone)]
+        struct SlowR2State {
+            store: Arc<HashMap<String, Vec<u8>>>,
+            entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            release: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+            slow_path: String,
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let slow_state = SlowR2State {
+            store: Arc::new(HashMap::from([
+                (format!("replays/{slow_key}"), slow_bytes),
+                (format!("replays/{del_key}"), del_bytes),
+            ])),
+            entered: Arc::new(Mutex::new(Some(entered_tx))),
+            release: Arc::new(tokio::sync::Mutex::new(Some(release_rx))),
+            slow_path: format!("replays/{slow_key}"),
+        };
+
+        async fn slow_get_obj(
+            AxumState(state): AxumState<SlowR2State>,
+            AxumPath((bucket, key)): AxumPath<(String, String)>,
+        ) -> Result<Vec<u8>, StatusCode> {
+            let full_key = format!("{bucket}/{key}");
+            if full_key == state.slow_path {
+                if let Some(tx) = state.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = state.release.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            }
+            state
+                .store
+                .get(&full_key)
+                .cloned()
+                .ok_or(StatusCode::NOT_FOUND)
+        }
+
+        let app = Router::new()
+            .route("/:bucket/*key", get(slow_get_obj))
+            .with_state(slow_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let r2 = R2Client::with_config(R2Config {
+            endpoint: format!("http://{addr}"),
+            host: addr.to_string(),
+            access_key_id: "AKIA".into(),
+            secret_access_key: "SECRET".into(),
+            runs_bucket: "runs".into(),
+            replays_bucket: "replays".into(),
+            shares_bucket: "shares".into(),
+            data_bucket: "data".into(),
+            shares_public_url: "https://share.uma.moe".into(),
+            data_public_url: "https://data.uma.moe".into(),
+        });
+
+        sqlx::query(
+            "INSERT INTO race_replays (replay_id, account_id, race_kind, r2_key, setup_json, sim_status)
+             VALUES ($1, '123456789012', 'cm', $2, NULL, 'pending'),
+                    ($3, '123456789012', 'cm', $4, NULL, 'pending')",
+        )
+        .bind(slow_id)
+        .bind(slow_key)
+        .bind(deleted_mid_fetch_id)
+        .bind(del_key)
+        .execute(db)
+        .await?;
+
+        let db_url = std::env::var(crate::handlers::test_support::DATABASE_URL_VARIABLE)?;
+        let concurrent_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url)
+            .await?;
+        sqlx::raw_sql(&format!("SET search_path TO {schema_name}, public;"))
+            .execute(&concurrent_pool)
+            .await?;
+
+        let backfill_pool = db.clone();
+        let backfill_r2 = r2.clone();
+        let backfill_task = tokio::spawn(async move {
+            process_batch_with_limit(&backfill_pool, Some(&backfill_r2), None, 10).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx).await??;
+
+        let mut live_tx = concurrent_pool.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '500ms'")
+            .execute(&mut *live_tx)
+            .await?;
+        sqlx::query(
+            "UPDATE race_replays SET sim_status = 'verified', updated_at = NOW() WHERE replay_id = $1",
+        )
+        .bind(slow_id)
+        .execute(&mut *live_tx)
+        .await?;
+        sqlx::query("DELETE FROM race_replays WHERE replay_id = $1")
+            .bind(deleted_mid_fetch_id)
+            .execute(&mut *live_tx)
+            .await?;
+        live_tx.commit().await?;
+
+        let _ = release_tx.send(());
+        let outcome = backfill_task.await??;
+        assert_eq!(outcome, BackfillBatchOutcome::Processed(2));
+
+        let deleted_setup_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM race_setups WHERE replay_id = $1")
+                .bind(deleted_mid_fetch_id)
+                .fetch_one(db)
+                .await?;
+        assert_eq!(deleted_setup_count, 0);
+
+        let initial_setup: race_storage::RaceSetupRow = sqlx::query_as(
+            "SELECT format, dictionary_id, setup FROM race_setups WHERE replay_id = $1",
+        )
+        .bind(slow_id)
+        .fetch_one(db)
+        .await?;
+        assert_eq!(initial_setup.dictionary_id, None);
+        let unpacked_initial = race_storage::unpack_setup(&initial_setup, None)?;
+        assert_eq!(unpacked_initial["course_id"], 10301);
+
+        let samples: Vec<Vec<u8>> = (0..120)
+            .map(|i| {
+                serde_json::to_vec(&json!({
+                    "course_id": 10301,
+                    "random_seed": 700 + i,
+                    "race_horse_data_array": [
+                        {"frame_order": 1, "card_id": 100101, "speed": 1200 + (i % 50), "stamina": 800},
+                        {"frame_order": 2, "card_id": 100201, "speed": 1180 + (i % 50), "stamina": 820}
+                    ]
+                }))
+                .unwrap()
+            })
+            .collect();
+        let dict_bytes = race_storage::train_dictionary_from_samples(
+            &samples,
+            race_storage::RACE_DICTIONARY_BYTES,
+        )?;
+        sqlx::query("INSERT INTO race_dictionaries (dictionary_id, data) VALUES (1, $1)")
+            .bind(&dict_bytes)
+            .execute(db)
+            .await?;
+
+        let summary = run_to_completion(db, None, None, Some(10), true).await?;
+        assert_eq!(summary.processed, 1);
+        assert_eq!(summary.repacked, 1);
+        assert_eq!(summary.failures, 0);
+
+        let repacked_setup: race_storage::RaceSetupRow = sqlx::query_as(
+            "SELECT format, dictionary_id, setup FROM race_setups WHERE replay_id = $1",
+        )
+        .bind(slow_id)
+        .fetch_one(db)
+        .await?;
+        assert_eq!(repacked_setup.dictionary_id, Some(1));
+        assert_eq!(
+            race_storage::unpack_setup(&repacked_setup, Some(&dict_bytes))?,
+            unpacked_initial
+        );
+
+        server.abort();
+        concurrent_pool.close().await;
         schema.drop().await?;
         Ok(())
     }

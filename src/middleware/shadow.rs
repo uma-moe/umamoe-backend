@@ -2777,6 +2777,7 @@ mod tests {
                 completed_task_minutes: 20,
                 tasks_completed_hourly_days: 30,
                 failed_task_days: 14,
+                stale_processing_task_hours: 24,
                 task_attempt_hours: 48,
                 client_usage_days: 90,
                 shadow_event_days: 90,

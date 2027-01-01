@@ -1,6 +1,6 @@
 mod access;
 mod benchmarks;
-mod career_backfill;
+pub(crate) mod career_backfill;
 mod career_races;
 mod career_reads;
 mod career_storage;
@@ -12,7 +12,7 @@ mod loh;
 mod luck;
 mod population;
 mod profile_records;
-mod race_backfill;
+pub(crate) mod race_backfill;
 mod race_rooms;
 pub(crate) mod race_storage;
 mod rankings;
