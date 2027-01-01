@@ -1486,6 +1486,7 @@ mod tests {
             include_str!("../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
             migration,
             migration,
+            include_str!("../../../migrations/20270101000000_widen_sim_engine_build.sql"),
         ] {
             sqlx::raw_sql(sql).execute(db).await?;
         }
@@ -1539,7 +1540,7 @@ mod tests {
             (
                 StatusCode::OK,
                 Json(json!({
-                    "engineBuild": "sim-build-1",
+                    "engineBuild": format!("rust-v1.0.111+resources.{}", "a".repeat(64)),
                     "validation": {"status": status},
                     "replay": {"data": "SIM_REPLAY_B64"}
                 })),

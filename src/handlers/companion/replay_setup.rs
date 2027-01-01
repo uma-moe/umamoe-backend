@@ -327,6 +327,9 @@ pub(in crate::handlers::companion) fn extract_setup_and_meta(
     }
 }
 
+/// Uploads carry no viewer IDs, and the simulator takes a nonzero one as a player: the game records extra frames
+/// while a player is near the goal. NPCs must therefore get 0, including the named rivals of a career race, who
+/// have no `mob_id` but an `npc_type` of 0 or 3.
 fn ensure_sentinel_viewer_ids(capture: &mut Value) {
     let Some(obj) = capture.as_object_mut() else {
         return;
@@ -340,10 +343,14 @@ fn ensure_sentinel_viewer_ids(capture: &mut Value) {
                 if h.get("viewer_id").is_none_or(Value::is_null)
                     && h.get("viewerId").is_none_or(Value::is_null)
                 {
-                    let is_mob = first(&Value::Object(h.clone()), &["mob_id", "mobId"])
-                        .and_then(number)
-                        .is_some_and(|id| id > 0);
-                    h.insert("viewer_id".into(), json!(if is_mob { 0 } else { 1 }));
+                    let field = |keys: [&str; 2]| {
+                        keys.iter()
+                            .find_map(|key| h.get(*key).filter(|v| !v.is_null()))
+                            .and_then(number)
+                    };
+                    let is_npc = field(["mob_id", "mobId"]).is_some_and(|id| id > 0)
+                        || matches!(field(["npc_type", "npcType"]), Some(0 | 3));
+                    h.insert("viewer_id".into(), json!(if is_npc { 0 } else { 1 }));
                 }
             }
         }
@@ -910,13 +917,16 @@ mod tests {
     }
 
     #[test]
-    fn sentinel_viewer_ids_distinguish_players_from_mobs() {
+    fn sentinel_viewer_ids_distinguish_players_from_npcs() {
         let payload = json!({
             "course_id": 10504,
             "random_seed": 99,
             "race_horse_data_array": [
                 {"frame_order": 1, "card_id": 100101},
-                {"frame_order": 2, "card_id": 100201, "mob_id": 8001}
+                {"frame_order": 2, "card_id": 100201, "mob_id": 8001},
+                {"frame_order": 3, "card_id": 100301, "mob_id": 0, "npc_type": 11},
+                {"frame_order": 4, "card_id": 100401, "mob_id": 0, "npc_type": 0},
+                {"frame_order": 5, "card_id": 100501, "mob_id": 0, "npc_type": 3}
             ]
         });
         let req = prepare_single_sim_request(&payload, None, None, false, false, "test").unwrap();
@@ -924,8 +934,8 @@ mod tests {
         let horses = req["capture"]["capture"]["race_horse_data_array"]
             .as_array()
             .unwrap();
-        assert_eq!(horses[0]["viewer_id"], 1);
-        assert_eq!(horses[1]["viewer_id"], 0);
+        let viewer_ids: Vec<_> = horses.iter().map(|h| h["viewer_id"].as_u64()).collect();
+        assert_eq!(viewer_ids, [Some(1), Some(0), Some(1), Some(0), Some(0)]);
     }
 
     #[test]
