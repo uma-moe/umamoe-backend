@@ -27,7 +27,7 @@ pub(crate) async fn run(db: PgPool) {
 async fn abandon_idle(db: &PgPool) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         r#"
-        UPDATE training_runs
+        UPDATE careers
         SET status = 'abandoned'
         WHERE status = 'in_progress'
           AND updated_at < NOW() - make_interval(days => $1)
@@ -49,9 +49,9 @@ mod tests {
     async fn only_idle_runs_are_abandoned() {
         let schema = TestSchema::create().await.unwrap();
         sqlx::raw_sql(
-            "CREATE TABLE training_runs ( \
-                 name TEXT, status VARCHAR(16) NOT NULL, updated_at TIMESTAMPTZ NOT NULL); \
-             INSERT INTO training_runs VALUES \
+            "CREATE TABLE careers ( \
+                 name TEXT, status VARCHAR(16) NOT NULL, updated_at TIMESTAMPTZ(0) NOT NULL); \
+             INSERT INTO careers VALUES \
                  ('stuck', 'in_progress', NOW() - INTERVAL '8 days'), \
                  ('on a break', 'in_progress', NOW() - INTERVAL '6 days'), \
                  ('finished', 'completed', NOW() - INTERVAL '8 days')",
@@ -62,7 +62,7 @@ mod tests {
 
         assert_eq!(abandon_idle(&schema.db).await.unwrap(), 1);
         let runs: Vec<(String, String)> =
-            sqlx::query_as("SELECT name, status FROM training_runs ORDER BY name")
+            sqlx::query_as("SELECT name, status FROM careers ORDER BY name")
                 .fetch_all(&schema.db)
                 .await
                 .unwrap();

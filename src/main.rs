@@ -104,55 +104,11 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackfillTarget {
-    All,
-    Races,
-    Careers,
-    Compaction,
-    Verify,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
     Serve,
-    TrainRaceDictionary {
-        sample_limit: Option<i64>,
-    },
-    BackfillCompanionHelp,
-    BackfillCompanion {
-        target: BackfillTarget,
-        reset: bool,
-        wait_compaction: bool,
-        verify: bool,
-        allow_missing_turns: bool,
-        recover_zombie_tasks: bool,
-        stale_task_hours: u64,
-        poll_secs: u64,
-        batch_size: Option<i64>,
-    },
+    TrainRaceDictionary { sample_limit: Option<i64> },
 }
-
-const BACKFILL_CLI_USAGE: &str = "\
-Usage: umamoe-backend backfill-companion <all|races|careers|compaction|verify> [OPTIONS]
-
-Targets:
-  all                 Run races backfill, careers backfill, and career compaction
-  races               Backfill races and race_setups (re-packs dictionary-less setups with --reset)
-  careers             Backfill careers and career_checks from training_runs
-  compaction          Queue legacy file_format = 0 careers for umamoe-ingest log.json.zst compaction
-  verify              Run full parity verification across legacy and new companion tables
-
-Options:
-  --reset                  Reset storage_copy_state cursor (and compaction failures on compaction target)
-  --wait-compaction        Pace compaction batches and poll until all eligible careers finish or fail
-  --verify                 Run full parity verification after backfill (exits non-zero on mismatch)
-  --allow-missing-turns    Treat career_compaction missing_turns failures as acknowledged during verify
-  --recover-zombie-tasks   Mark stale processing tasks older than --stale-task-hours as failed (#62)
-  --stale-task-hours <N>   Age threshold in hours for zombie task recovery (default: 24)
-  --poll-secs <N>          Polling interval in seconds for --wait-compaction (default: 5)
-  --batch-size <N>         Override batch size for backfill queries
-  -h, --help               Show this help message";
 
 fn parse_cli_command(args: &[String]) -> anyhow::Result<CliCommand> {
     match args.get(1).map(String::as_str) {
@@ -175,131 +131,6 @@ fn parse_cli_command(args: &[String]) -> anyhow::Result<CliCommand> {
                 }
             }
             Ok(CliCommand::TrainRaceDictionary { sample_limit })
-        }
-        Some("backfill-companion") => {
-            let mut target: Option<BackfillTarget> = None;
-            let mut reset = false;
-            let mut wait_compaction = false;
-            let mut verify = false;
-            let mut allow_missing_turns = false;
-            let mut recover_zombie_tasks = false;
-            let mut stale_task_hours: u64 = 24;
-            let mut poll_secs: u64 = 5;
-            let mut batch_size: Option<i64> = None;
-
-            let mut idx = 2;
-            while idx < args.len() {
-                match args[idx].as_str() {
-                    "-h" | "--help" => return Ok(CliCommand::BackfillCompanionHelp),
-                    "all" => {
-                        if target.is_some() {
-                            anyhow::bail!("duplicate target for backfill-companion: all");
-                        }
-                        target = Some(BackfillTarget::All);
-                        idx += 1;
-                    }
-                    "races" => {
-                        if target.is_some() {
-                            anyhow::bail!("duplicate target for backfill-companion: races");
-                        }
-                        target = Some(BackfillTarget::Races);
-                        idx += 1;
-                    }
-                    "careers" => {
-                        if target.is_some() {
-                            anyhow::bail!("duplicate target for backfill-companion: careers");
-                        }
-                        target = Some(BackfillTarget::Careers);
-                        idx += 1;
-                    }
-                    "compaction" => {
-                        if target.is_some() {
-                            anyhow::bail!("duplicate target for backfill-companion: compaction");
-                        }
-                        target = Some(BackfillTarget::Compaction);
-                        idx += 1;
-                    }
-                    "verify" => {
-                        if target.is_some() {
-                            anyhow::bail!("duplicate target for backfill-companion: verify");
-                        }
-                        target = Some(BackfillTarget::Verify);
-                        idx += 1;
-                    }
-                    "--reset" => {
-                        reset = true;
-                        idx += 1;
-                    }
-                    "--wait-compaction" => {
-                        wait_compaction = true;
-                        idx += 1;
-                    }
-                    "--verify" => {
-                        verify = true;
-                        idx += 1;
-                    }
-                    "--allow-missing-turns" => {
-                        allow_missing_turns = true;
-                        idx += 1;
-                    }
-                    "--recover-zombie-tasks" => {
-                        recover_zombie_tasks = true;
-                        idx += 1;
-                    }
-                    "--stale-task-hours" => {
-                        let raw = args.get(idx + 1).ok_or_else(|| {
-                            anyhow::anyhow!("--stale-task-hours requires a numeric argument")
-                        })?;
-                        let parsed =
-                            raw.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
-                                anyhow::anyhow!("invalid --stale-task-hours value: {raw}")
-                            })?;
-                        stale_task_hours = parsed;
-                        idx += 2;
-                    }
-                    "--poll-secs" => {
-                        let raw = args.get(idx + 1).ok_or_else(|| {
-                            anyhow::anyhow!("--poll-secs requires a numeric argument")
-                        })?;
-                        let parsed =
-                            raw.parse::<u64>().ok().filter(|&v| v > 0).ok_or_else(|| {
-                                anyhow::anyhow!("invalid --poll-secs value: {raw}")
-                            })?;
-                        poll_secs = parsed;
-                        idx += 2;
-                    }
-                    "--batch-size" => {
-                        let raw = args.get(idx + 1).ok_or_else(|| {
-                            anyhow::anyhow!("--batch-size requires a numeric argument")
-                        })?;
-                        let parsed =
-                            raw.parse::<i64>().ok().filter(|&v| v > 0).ok_or_else(|| {
-                                anyhow::anyhow!("invalid --batch-size value: {raw}")
-                            })?;
-                        batch_size = Some(parsed);
-                        idx += 2;
-                    }
-                    other => anyhow::bail!(
-                        "unknown argument for backfill-companion: {other}\n\n{BACKFILL_CLI_USAGE}"
-                    ),
-                }
-            }
-
-            let target = target.ok_or_else(|| {
-                anyhow::anyhow!("missing target for backfill-companion\n\n{BACKFILL_CLI_USAGE}")
-            })?;
-
-            Ok(CliCommand::BackfillCompanion {
-                target,
-                reset,
-                wait_compaction,
-                verify,
-                allow_missing_turns,
-                recover_zombie_tasks,
-                stale_task_hours,
-                poll_secs,
-                batch_size,
-            })
         }
         _ => Ok(CliCommand::Serve),
     }
@@ -333,120 +164,23 @@ async fn main() -> anyhow::Result<()> {
     // Load environment variables
     dotenvy::dotenv().ok();
 
-    match cli_command {
-        CliCommand::BackfillCompanionHelp => {
-            println!("{BACKFILL_CLI_USAGE}");
-            return Ok(());
-        }
-        CliCommand::TrainRaceDictionary { sample_limit } => {
-            let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let pool = database::create_pool(&database_url)
-                .await
-                .expect("Failed to connect to PostgreSQL");
-            log_database_write_state(&pool, true).await?;
-            match handlers::companion::race_storage::train_race_dictionary(&pool, sample_limit)
-                .await?
-            {
-                Some((dictionary_id, samples, bytes)) => {
-                    println!(
-                        "Stored race_dictionaries dictionary_id={dictionary_id} from {samples} setups ({bytes} bytes)"
-                    );
-                }
-                None => {
-                    println!("No setup_json samples found in race_replays; dictionary not created");
-                }
-            }
-            return Ok(());
-        }
-        CliCommand::BackfillCompanion {
-            target,
-            reset,
-            wait_compaction,
-            verify,
-            allow_missing_turns,
-            recover_zombie_tasks,
-            stale_task_hours,
-            poll_secs,
-            batch_size,
-        } => {
-            let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let pool = database::create_pool(&database_url)
-                .await
-                .expect("Failed to connect to PostgreSQL");
-            let needs_write = target != BackfillTarget::Verify || recover_zombie_tasks;
-            log_database_write_state(&pool, needs_write).await?;
-
-            if recover_zombie_tasks {
-                let recovered =
-                    database_maintenance::recover_zombie_processing_tasks(&pool, stale_task_hours)
-                        .await?;
+    if let CliCommand::TrainRaceDictionary { sample_limit } = cli_command {
+        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let pool = database::create_pool(&database_url)
+            .await
+            .expect("Failed to connect to PostgreSQL");
+        log_database_write_state(&pool, true).await?;
+        match handlers::companion::race_storage::train_race_dictionary(&pool, sample_limit).await? {
+            Some((dictionary_id, samples, bytes)) => {
                 println!(
-                    "zombie tasks recovery: marked {recovered} stale processing task(s) (>{stale_task_hours}h) as failed"
+                    "Stored race_dictionaries dictionary_id={dictionary_id} from {samples} setups ({bytes} bytes)"
                 );
             }
-
-            let r2 = r2::R2Client::from_env();
-            let work_dir = handlers::companion::work_dir::WorkDir::from_env();
-
-            match target {
-                BackfillTarget::All => {
-                    companion::race_backfill::run_to_completion(
-                        &pool,
-                        r2.as_ref(),
-                        work_dir.as_ref(),
-                        batch_size,
-                        reset,
-                    )
-                    .await?;
-                    companion::career_backfill::run_copy_to_completion(&pool, batch_size, reset)
-                        .await?;
-                    companion::career_backfill::run_compaction_to_completion(
-                        &pool,
-                        batch_size,
-                        reset,
-                        wait_compaction,
-                        std::time::Duration::from_secs(poll_secs),
-                    )
-                    .await?;
-                }
-                BackfillTarget::Races => {
-                    companion::race_backfill::run_to_completion(
-                        &pool,
-                        r2.as_ref(),
-                        work_dir.as_ref(),
-                        batch_size,
-                        reset,
-                    )
-                    .await?;
-                }
-                BackfillTarget::Careers => {
-                    companion::career_backfill::run_copy_to_completion(&pool, batch_size, reset)
-                        .await?;
-                }
-                BackfillTarget::Compaction => {
-                    companion::career_backfill::run_compaction_to_completion(
-                        &pool,
-                        batch_size,
-                        reset,
-                        wait_compaction,
-                        std::time::Duration::from_secs(poll_secs),
-                    )
-                    .await?;
-                }
-                BackfillTarget::Verify => {}
+            None => {
+                println!("No race_setups samples found; dictionary not created");
             }
-
-            if verify || target == BackfillTarget::Verify {
-                let report = companion::career_backfill::verify_companion_parity(&pool).await?;
-                println!("{}", report.format_report(allow_missing_turns));
-                if report.has_unexpected_mismatches(allow_missing_turns) {
-                    anyhow::bail!("companion backfill parity verification failed");
-                }
-            }
-
-            return Ok(());
         }
-        CliCommand::Serve => {}
+        return Ok(());
     }
 
     let simulator = Some(std::sync::Arc::new(
@@ -721,9 +455,6 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(companion::process_career_races(state.clone()));
         tokio::spawn(companion::check_runs(state.clone()));
         tokio::spawn(companion::abandon_stale_runs(pool.clone()));
-        tokio::spawn(companion::backfill_races(state.clone()));
-        tokio::spawn(companion::backfill_careers(state.clone()));
-        tokio::spawn(companion::backfill_career_compaction(state.clone()));
     }
     if user_writes_disabled || db_background_jobs_disabled {
         warn!(
@@ -1617,83 +1348,6 @@ mod analysis_worker_tests {
             "umamoe-backend".into(),
             "train-race-dictionary".into(),
             "--unknown".into(),
-        ])
-        .is_err());
-
-        assert_eq!(
-            parse_cli_command(&[
-                "umamoe-backend".into(),
-                "backfill-companion".into(),
-                "--help".into(),
-            ])
-            .unwrap(),
-            CliCommand::BackfillCompanionHelp
-        );
-        assert_eq!(
-            parse_cli_command(&[
-                "umamoe-backend".into(),
-                "backfill-companion".into(),
-                "all".into(),
-                "--reset".into(),
-                "--wait-compaction".into(),
-                "--verify".into(),
-                "--recover-zombie-tasks".into(),
-                "--stale-task-hours".into(),
-                "12".into(),
-                "--poll-secs".into(),
-                "10".into(),
-                "--batch-size".into(),
-                "500".into(),
-            ])
-            .unwrap(),
-            CliCommand::BackfillCompanion {
-                target: BackfillTarget::All,
-                reset: true,
-                wait_compaction: true,
-                verify: true,
-                allow_missing_turns: false,
-                recover_zombie_tasks: true,
-                stale_task_hours: 12,
-                poll_secs: 10,
-                batch_size: Some(500),
-            }
-        );
-        assert_eq!(
-            parse_cli_command(&[
-                "umamoe-backend".into(),
-                "backfill-companion".into(),
-                "verify".into(),
-                "--allow-missing-turns".into(),
-            ])
-            .unwrap(),
-            CliCommand::BackfillCompanion {
-                target: BackfillTarget::Verify,
-                reset: false,
-                wait_compaction: false,
-                verify: false,
-                allow_missing_turns: true,
-                recover_zombie_tasks: false,
-                stale_task_hours: 24,
-                poll_secs: 5,
-                batch_size: None,
-            }
-        );
-        assert!(
-            parse_cli_command(&["umamoe-backend".into(), "backfill-companion".into(),]).is_err()
-        );
-        assert!(parse_cli_command(&[
-            "umamoe-backend".into(),
-            "backfill-companion".into(),
-            "races".into(),
-            "careers".into(),
-        ])
-        .is_err());
-        assert!(parse_cli_command(&[
-            "umamoe-backend".into(),
-            "backfill-companion".into(),
-            "races".into(),
-            "--batch-size".into(),
-            "0".into(),
         ])
         .is_err());
     }

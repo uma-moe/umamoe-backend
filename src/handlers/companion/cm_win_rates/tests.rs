@@ -170,11 +170,45 @@ async fn owner_uploads_only_store_results_and_sync_jobs_respect_visibility() -> 
 }
 
 async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
+    let cutover = include_str!(
+        "../../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"
+    );
     for migration in [
+        "CREATE TABLE IF NOT EXISTS team_stadium (
+             trainer_id VARCHAR(255), trained_chara_id INT, card_id BIGINT, scenario_id INT,
+             speed INT, stamina INT, power INT, guts INT, wiz INT, rank_score INT
+         );",
         include_str!("../../../../migrations/20260312000000_profile_privacy.sql"),
         include_str!("../../../../migrations/20261202000001_add_companion_tables.sql"),
+        include_str!(
+            "../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+        ),
+        include_str!("../../../../migrations/20261207030000_add_inventory_source.sql"),
         include_str!("../../../../migrations/20261223000000_cm_win_rates.sql"),
+        include_str!("../../../../migrations/20261223000002_replay_overviews.sql"),
         include_str!("../../../../migrations/20261223000005_cm_mood_draws.sql"),
+        include_str!(
+            "../../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+        ),
+        include_str!("../../../../migrations/20261223010003_training_run_log_scores.sql"),
+        include_str!(
+            "../../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+        ),
+        include_str!("../../../../migrations/20261223020004_record_sharing.sql"),
+        include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+        include_str!("../../../../migrations/20261224000000_training_run_saved_turns.sql"),
+        include_str!("../../../../migrations/20261225000000_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261227000001_signed_companion_records.sql"),
+        include_str!("../../../../migrations/20261227100000_live_run_checks.sql"),
+        include_str!("../../../../migrations/20261227110000_race_checks.sql"),
+        include_str!("../../../../migrations/20261231000000_races_and_race_setups.sql"),
+        include_str!("../../../../migrations/20261231010000_careers_and_career_checks.sql"),
+        cutover,
+        cutover,
     ] {
         sqlx::raw_sql(migration).execute(db).await?;
     }
@@ -290,7 +324,8 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
     const ENDPOINT: &str = "/cm/42/win-rates";
 
     let id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private') RETURNING replay_id",
+        "INSERT INTO races(account_id, recording_key, visibility, sharing_decided)
+         VALUES('42', 'private', 'private', TRUE) RETURNING replay_id",
     )
     .fetch_one(db)
     .await?;
@@ -393,9 +428,12 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
     .bind(source)
     .execute(db)
     .await?;
-    sqlx::query("INSERT INTO race_replays(account_id,r2_key) VALUES('42','automatic')")
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO races(account_id, recording_key, visibility, sharing_decided)
+         VALUES('42', 'automatic', 'private', TRUE)",
+    )
+    .execute(db)
+    .await?;
     let worker = tokio::spawn(process_cm_uploads(state.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -488,7 +526,7 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
         assert!(!inputs.contains(excluded));
     }
 
-    sqlx::query("UPDATE race_replays SET visibility='public' WHERE replay_id=$1")
+    sqlx::query("UPDATE races SET visibility='public' WHERE replay_id=$1")
         .bind(id)
         .execute(db)
         .await?;
@@ -504,7 +542,7 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
             .status,
         StatusCode::OK
     );
-    sqlx::query("UPDATE race_replays SET redact_trainer=true WHERE replay_id=$1")
+    sqlx::query("UPDATE races SET redact_trainer=true WHERE replay_id=$1")
         .bind(id)
         .execute(db)
         .await?;
@@ -520,7 +558,7 @@ async fn exercise_uploads(db: &PgPool) -> anyhow::Result<()> {
     );
     assert_eq!(owner_rows[2].race_num, 3);
     assert!(outcomes(db, "42", Some(10), owner).await?.is_empty());
-    sqlx::query("DELETE FROM race_replays WHERE replay_id=$1")
+    sqlx::query("DELETE FROM races WHERE replay_id=$1")
         .bind(id)
         .execute(db)
         .await?;

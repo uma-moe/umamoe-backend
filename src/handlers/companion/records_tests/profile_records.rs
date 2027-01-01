@@ -24,19 +24,47 @@ async fn collection() -> anyhow::Result<(Router, Uuid, PgPool)> {
             ADD COLUMN pity_count int;
         INSERT INTO trainer_gacha_pulls (account_id, banner_id, gacha_type, rarity, pull_uid)
             VALUES ('1',11,'support',3,'secret-2'), ('1',11,'support',1,'secret-3');
-        CREATE TEMP TABLE race_replays (
+        CREATE TEMP TABLE races (
             replay_id uuid DEFAULT gen_random_uuid(),
-            account_id text, race_kind text, race_id bigint DEFAULT 12, cm_id int DEFAULT 1,
-            recorded_at timestamptz DEFAULT now(), summary jsonb DEFAULT '{"round_no":2,"note":"secret"}',
-            owner_overview jsonb DEFAULT '{"best_rank":2,"lineup_card_ids":[123],"viewer":"secret"}',
-            share_id text, visibility text, redact_trainer bool, auto_shared bool NOT NULL DEFAULT false
+            account_id text,
+            race_kind text,
+            race_id bigint DEFAULT 12,
+            cm_id int DEFAULT 1,
+            round_no smallint DEFAULT 2,
+            race_num smallint,
+            room_id bigint,
+            course_id int,
+            random_seed int,
+            recorded_at timestamptz DEFAULT now(),
+            has_overview boolean NOT NULL DEFAULT true,
+            race_instance_id int,
+            distance smallint,
+            runner_count smallint,
+            won boolean,
+            best_rank smallint DEFAULT 2,
+            best_card_id int,
+            winner_card_id int,
+            margin_ms int,
+            average_finish_ms int,
+            lineup_card_ids int[] DEFAULT ARRAY[123],
+            lineup_ranks smallint[],
+            rounds smallint,
+            total_score int,
+            own_gates smallint[],
+            extra jsonb DEFAULT '{"summary":{"note":"secret"},"summary_omit":["cm_id"],"overview":{"viewer":"secret"}}',
+            share_id text,
+            visibility text,
+            redact_trainer bool,
+            auto_shared bool NOT NULL DEFAULT false
         );
-        INSERT INTO race_replays (account_id, race_kind, share_id, visibility, redact_trainer)
+        INSERT INTO races (account_id, race_kind, share_id, visibility, redact_trainer)
             VALUES ('1','cm','playable','public',false), ('1','cm','hidden','private',false),
                    ('1','cm','redacted','public',true), ('1','cm','link','unlisted',false),
                    ('1','cm',NULL,'public',false), ('3','cm','other','public',false);
-        UPDATE training_runs SET sparks='{"blue_stars":3,"private":"secret","factors":[{"factor_id":103,"note":"secret"}]}'
-            WHERE share_id IN ('share1','restricted');
+        UPDATE careers
+        SET blue_stars = 3,
+            extra = '{"sparks":{"blue_stars":3,"private":"secret","factors":[{"factor_id":103,"note":"secret"}]}}'::jsonb
+        WHERE share_id IN ('share1','restricted');
         "#,
     )
     .execute(&db)
@@ -116,7 +144,6 @@ async fn rolling_results_only_include_visible_runs_and_exclude_owner_metadata() 
     let (app, viewer, db) = collection().await?;
     let read = |path| send(app.clone(), "GET", path, session_of(viewer), None);
 
-    // The account-wide rollup includes private runs and must never supply a visitor's totals.
     sqlx::raw_sql(
         "CREATE TEMP TABLE trainer_run_region_rollup AS
          SELECT '1'::text AS account_id, 1 AS scenario_id, 'manual'::text AS run_mode,
@@ -134,10 +161,9 @@ async fn rolling_results_only_include_visible_runs_and_exclude_owner_metadata() 
     assert_eq!(runs.status, StatusCode::OK, "{}", runs.body);
     let rows = runs.body.as_array().unwrap();
     assert_eq!(rows.len(), 5);
-    let share1_id: Uuid =
-        sqlx::query_scalar("SELECT run_id FROM training_runs WHERE share_id='share1'")
-            .fetch_one(&db)
-            .await?;
+    let share1_id: Uuid = sqlx::query_scalar("SELECT run_id FROM careers WHERE share_id='share1'")
+        .fetch_one(&db)
+        .await?;
     let share1_str = share1_id.to_string();
     let full = rows
         .iter()

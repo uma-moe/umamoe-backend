@@ -8,12 +8,8 @@ use uuid::Uuid;
 
 /// Call this when the engine is done with a race. Two versions that both come out right stay
 /// doubtful, because then one of them was rolled again.
-pub(super) async fn settle_with_tables(
-    db: &PgPool,
-    replay_id: Uuid,
-    use_new_tables: bool,
-) -> Result<(), sqlx::Error> {
-    let sql = if use_new_tables {
+pub(super) async fn settle(db: &PgPool, replay_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
         r#"
         WITH room AS (
             SELECT replay_id, race_print, sim_status
@@ -29,43 +25,18 @@ pub(super) async fn settle_with_tables(
                   SELECT 1 FROM room
                   WHERE sim_status = 'pending' AND room.race_print <> replayed.race_print)
         )
-        UPDATE race_replays
-        SET race_confirmed = race_confirmed AND race_replays.race_print = winner.race_print,
-            race_findings = CASE WHEN race_replays.race_print = winner.race_print
+        UPDATE races
+        SET race_confirmed = race_confirmed AND races.race_print = winner.race_print,
+            race_findings = CASE WHEN races.race_print = winner.race_print
                 THEN '{}' ELSE ARRAY['room_differs'] END
         FROM room, winner
-        WHERE race_replays.replay_id = room.replay_id
-        "#
-    } else {
-        r#"
-        WITH room AS (
-            SELECT replay_id, race_print, sim_status
-            FROM race_replays
-            WHERE race_room = (SELECT race_room FROM race_replays WHERE replay_id = $1)
-              AND NOT race_findings && ARRAY['not_in_race', 'runner_differs']
-        ), replayed AS (
-            SELECT race_print FROM room WHERE sim_status = 'verified' GROUP BY race_print
-        ), winner AS (
-            SELECT race_print FROM replayed
-            WHERE (SELECT COUNT(*) FROM replayed) = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM room
-                  WHERE sim_status = 'pending' AND room.race_print <> replayed.race_print)
-        )
-        UPDATE race_replays
-        SET race_confirmed = race_confirmed AND race_replays.race_print = winner.race_print,
-            race_findings = CASE WHEN race_replays.race_print = winner.race_print
-                THEN '{}' ELSE ARRAY['room_differs'] END
-        FROM room, winner
-        WHERE race_replays.replay_id = room.replay_id
-        "#
-    };
-    sqlx::query(sql).bind(replay_id).execute(db).await?;
+        WHERE races.replay_id = room.replay_id
+        "#,
+    )
+    .bind(replay_id)
+    .execute(db)
+    .await?;
     Ok(())
-}
-
-pub(super) async fn settle(db: &PgPool, replay_id: Uuid) -> Result<(), sqlx::Error> {
-    settle_with_tables(db, replay_id, super::race_storage::read_new_race_tables()).await
 }
 
 #[cfg(test)]
@@ -79,10 +50,10 @@ mod tests {
     async fn settled(uploads: &[Upload]) -> Vec<(bool, String)> {
         let schema = TestSchema::create().await.unwrap();
         sqlx::raw_sql(
-            "CREATE TABLE race_replays (replay_id UUID DEFAULT gen_random_uuid(), player INT, \
+            "CREATE TABLE races (replay_id UUID DEFAULT gen_random_uuid(), player INT, \
                  race_room BYTEA DEFAULT 'room', race_print BYTEA, sim_status TEXT, \
                  race_confirmed BOOLEAN, race_findings TEXT[]); \
-             INSERT INTO race_replays VALUES \
+             INSERT INTO races VALUES \
                  (gen_random_uuid(), 99, 'another room', 'x', 'verified', FALSE, '{room_differs}')",
         )
         .execute(&schema.db)
@@ -91,7 +62,7 @@ mod tests {
         let mut last = Uuid::nil();
         for (player, print, sim, is_confirmed, findings) in uploads {
             last = sqlx::query_scalar(
-                "INSERT INTO race_replays (player, race_print, sim_status, race_confirmed, \
+                "INSERT INTO races (player, race_print, sim_status, race_confirmed, \
                      race_findings) \
                  VALUES ($1, $2::text::bytea, $3, $4, $5::text::text[]) RETURNING replay_id",
             )
@@ -107,7 +78,7 @@ mod tests {
         settle(&schema.db, last).await.unwrap();
 
         let rows: Vec<(i32, bool, String)> = sqlx::query_as(
-            "SELECT player, race_confirmed, race_findings::text FROM race_replays ORDER BY player",
+            "SELECT player, race_confirmed, race_findings::text FROM races ORDER BY player",
         )
         .fetch_all(&schema.db)
         .await

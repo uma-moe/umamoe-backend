@@ -177,20 +177,49 @@ struct PendingReplay {
     race_kind: String,
     race_id: Option<i64>,
     cm_id: Option<i32>,
-    #[sqlx(default)]
     round_no: Option<i16>,
-    #[sqlx(default)]
     race_num: Option<i16>,
+    room_id: Option<i64>,
+    course_id: Option<i32>,
+    random_seed: Option<i32>,
     r2_key: Option<String>,
-    summary: Value,
-    #[sqlx(default)]
-    setup_json: Option<Value>,
-    #[sqlx(default)]
-    sim_status: Option<String>,
-    #[sqlx(default)]
+    has_overview: bool,
+    own_gates: Option<Vec<i16>>,
+    extra: Option<Value>,
+    sim_status: String,
     share_id: Option<String>,
     recorded_at: DateTime<Utc>,
     overview_due: DateTime<Utc>,
+}
+
+impl PendingReplay {
+    fn rebuilt_summary(&self) -> Value {
+        let fields = race_storage::RaceRebuiltFields {
+            cm_id: self.cm_id,
+            round_no: self.round_no,
+            race_num: self.race_num,
+            room_id: self.room_id,
+            course_id: self.course_id,
+            random_seed: self.random_seed,
+            has_overview: false,
+            race_instance_id: None,
+            distance: None,
+            runner_count: None,
+            won: None,
+            best_rank: None,
+            best_card_id: None,
+            winner_card_id: None,
+            margin_ms: None,
+            average_finish_ms: None,
+            lineup_card_ids: None,
+            lineup_ranks: None,
+            rounds: None,
+            total_score: None,
+            own_gates: self.own_gates.clone(),
+            extra: self.extra.clone(),
+        };
+        race_storage::rebuild_summary(&fields)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -205,61 +234,37 @@ struct MissingCmSlotReplay {
 async fn claim(db: &PgPool, verify_with_sim: bool) -> Result<Vec<PendingReplay>, sqlx::Error> {
     let sql = if verify_with_sim {
         "WITH pending AS (
-            SELECT replay_id FROM race_replays
-            WHERE (owner_overview IS NULL OR (sim_status = 'pending' AND r2_key IS NOT NULL))
+            SELECT replay_id FROM races
+            WHERE (NOT has_overview OR (sim_status = 'pending' AND recording_key IS NOT NULL))
               AND overview_due <= now()
             ORDER BY overview_due, recorded_at DESC, replay_id
             LIMIT $1 FOR UPDATE SKIP LOCKED
          )
-         UPDATE race_replays AS r SET overview_due = now() + interval '30 minutes'
+         UPDATE races AS r SET overview_due = now() + interval '30 minutes'
          FROM pending WHERE r.replay_id = pending.replay_id
          RETURNING r.replay_id, r.account_id, r.race_kind, r.race_id, r.cm_id,
-                   r.round_no, r.race_num, r.r2_key, r.summary,
-                   r.setup_json, r.sim_status, r.share_id, r.recorded_at, r.overview_due"
+                   r.round_no, r.race_num, r.room_id, r.course_id, r.random_seed,
+                   r.recording_key AS r2_key, r.has_overview, r.own_gates, r.extra,
+                   r.sim_status, r.share_id, r.recorded_at, r.overview_due"
     } else {
         "WITH pending AS (
-            SELECT replay_id FROM race_replays
-            WHERE owner_overview IS NULL AND overview_due <= now()
+            SELECT replay_id FROM races
+            WHERE NOT has_overview AND overview_due <= now()
             ORDER BY overview_due, recorded_at DESC, replay_id
             LIMIT $1 FOR UPDATE SKIP LOCKED
          )
-         UPDATE race_replays AS r SET overview_due = now() + interval '30 minutes'
+         UPDATE races AS r SET overview_due = now() + interval '30 minutes'
          FROM pending WHERE r.replay_id = pending.replay_id
          RETURNING r.replay_id, r.account_id, r.race_kind, r.race_id, r.cm_id,
-                   NULL::smallint AS round_no, NULL::smallint AS race_num,
-                   r.r2_key, r.summary,
-                   NULL::jsonb AS setup_json, NULL::text AS sim_status,
-                   r.share_id, r.recorded_at, r.overview_due"
+                   r.round_no, r.race_num, r.room_id, r.course_id, r.random_seed,
+                   r.recording_key AS r2_key, r.has_overview, r.own_gates, r.extra,
+                   r.sim_status, r.share_id, r.recorded_at, r.overview_due"
     };
 
-    match sqlx::query_as::<_, PendingReplay>(sql)
+    sqlx::query_as::<_, PendingReplay>(sql)
         .bind(BATCH_SIZE)
         .fetch_all(db)
         .await
-    {
-        Ok(rows) => Ok(rows),
-        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-            sqlx::query_as::<_, PendingReplay>(
-                "WITH pending AS (
-                    SELECT replay_id FROM race_replays
-                    WHERE owner_overview IS NULL AND overview_due <= now()
-                    ORDER BY overview_due, recorded_at DESC, replay_id
-                    LIMIT $1 FOR UPDATE SKIP LOCKED
-                 )
-                 UPDATE race_replays AS r SET overview_due = now() + interval '30 minutes'
-                 FROM pending WHERE r.replay_id = pending.replay_id
-                 RETURNING r.replay_id, r.account_id, r.race_kind, r.race_id, r.cm_id,
-                           NULL::smallint AS round_no, NULL::smallint AS race_num,
-                           r.r2_key, r.summary,
-                           NULL::jsonb AS setup_json, NULL::text AS sim_status,
-                           r.share_id, r.recorded_at, r.overview_due",
-            )
-            .bind(BATCH_SIZE)
-            .fetch_all(db)
-            .await
-        }
-        Err(err) => Err(err),
-    }
 }
 
 #[cfg(test)]
@@ -304,20 +309,61 @@ pub(super) async fn process_batch_with_work_dir(
     };
 
     for replay in pending {
+        let summary = replay.rebuilt_summary();
         let Some(r2_key) = replay.r2_key.as_deref() else {
-            let overview = match replay.setup_json.as_ref() {
-                Some(setup) => extract::overview(setup, &replay.account_id),
-                None => json!({}),
-            };
-            let _ = sqlx::query(
-                "UPDATE race_replays SET owner_overview = COALESCE(owner_overview, $1)
-                 WHERE replay_id = $2 AND overview_due = $3",
-            )
-            .bind(overview)
-            .bind(replay.replay_id)
-            .bind(replay.overview_due)
-            .execute(db)
-            .await?;
+            if !replay.has_overview {
+                let stored_setup = race_storage::load_race_setup(db, replay.replay_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let overview = match stored_setup.as_ref() {
+                    Some(setup) => extract::overview(setup, &replay.account_id),
+                    None => json!({}),
+                };
+                let normalized = race_storage::normalize_overview_for_race(
+                    &overview,
+                    replay.course_id,
+                    replay.extra.as_ref(),
+                    &[],
+                );
+                let _ = sqlx::query(
+                    "UPDATE races
+                     SET has_overview = TRUE,
+                         race_instance_id = $3,
+                         distance = $4,
+                         runner_count = $5,
+                         won = $6,
+                         best_rank = $7,
+                         best_card_id = $8,
+                         winner_card_id = $9,
+                         margin_ms = $10,
+                         average_finish_ms = $11,
+                         lineup_card_ids = $12,
+                         lineup_ranks = $13,
+                         rounds = $14,
+                         total_score = $15,
+                         extra = $16
+                     WHERE replay_id = $1 AND overview_due = $2 AND NOT has_overview",
+                )
+                .bind(replay.replay_id)
+                .bind(replay.overview_due)
+                .bind(normalized.race_instance_id)
+                .bind(normalized.distance)
+                .bind(normalized.runner_count)
+                .bind(normalized.won)
+                .bind(normalized.best_rank)
+                .bind(normalized.best_card_id)
+                .bind(normalized.winner_card_id)
+                .bind(normalized.margin_ms)
+                .bind(normalized.average_finish_ms)
+                .bind(&normalized.lineup_card_ids)
+                .bind(&normalized.lineup_ranks)
+                .bind(normalized.rounds)
+                .bind(normalized.total_score)
+                .bind(&normalized.extra)
+                .execute(db)
+                .await?;
+            }
             continue;
         };
 
@@ -374,7 +420,7 @@ pub(super) async fn process_batch_with_work_dir(
                         db,
                         &replay.account_id,
                         payload,
-                        &replay.summary,
+                        &summary,
                     )
                     .await
                 } else {
@@ -382,7 +428,7 @@ pub(super) async fn process_batch_with_work_dir(
                 };
                 extracted_setup = Some(replay_setup::extract_setup_and_meta(
                     payload,
-                    &replay.summary,
+                    &summary,
                     resolved_course_id,
                     extra_own_gates.as_deref(),
                 ));
@@ -452,7 +498,7 @@ pub(super) async fn process_batch_with_work_dir(
         let setup_json = extracted_setup.as_ref().map(|s| &s.setup_json);
 
         let verify_result = if let (Some(sim), Some(payload)) = (simulator, decoded.as_ref()) {
-            if replay.sim_status.as_deref() == Some("pending") {
+            if replay.sim_status == "pending" {
                 Some(replay_setup::verify_recording(sim, payload, resolved_course_id).await)
             } else {
                 None
@@ -543,69 +589,159 @@ pub(super) async fn process_batch_with_work_dir(
             None
         };
 
-        let mut tx = db.begin().await?;
-        let update_res = sqlx::query(
-            "UPDATE race_replays
-             SET owner_overview = COALESCE(owner_overview, $1),
-                 cm_id = COALESCE(cm_id, $4),
-                 setup_json = COALESCE($5, setup_json),
-                 round_no = COALESCE(round_no, $6),
-                 race_num = COALESCE(race_num, $7),
-                 room_id = COALESCE(room_id, $8),
-                 course_id = COALESCE(course_id, $9),
-                 random_seed = COALESCE(random_seed, $10),
-                 sim_status = COALESCE($11, sim_status),
-                 sim_engine_build = COALESCE($12, sim_engine_build),
-                 sim_validation = COALESCE($13, sim_validation),
-                 sim_verified_at = CASE WHEN $14 THEN NOW() ELSE sim_verified_at END,
-                 r2_key = CASE WHEN $15 THEN NULL ELSE r2_key END,
-                 r2_size_bytes = CASE WHEN $15 THEN NULL ELSE r2_size_bytes END,
-                 updated_at = NOW()
-             WHERE replay_id = $2 AND overview_due = $3",
-        )
-        .bind(&overview)
-        .bind(replay.replay_id)
-        .bind(replay.overview_due)
-        .bind(resolved_cm_id)
-        .bind(setup_json)
-        .bind(resolved_round_no)
-        .bind(resolved_race_num)
-        .bind(resolved_room_id)
-        .bind(resolved_course_i32)
-        .bind(resolved_seed)
-        .bind(decision.next_status)
-        .bind(&decision.engine_build)
-        .bind(&decision.validation_json)
-        .bind(decision.mark_verified)
-        .bind(decision.clear_recording)
-        .execute(&mut *tx)
-        .await;
-
-        let rows_affected = match update_res {
-            Ok(res) => res.rows_affected(),
-            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-                tx.rollback().await?;
-                let mut fallback_tx = db.begin().await?;
-                let affected = sqlx::query(
-                    "UPDATE race_replays SET owner_overview = $1, cm_id = COALESCE(cm_id, $4)
-                     WHERE replay_id = $2 AND overview_due = $3 AND owner_overview IS NULL",
-                )
-                .bind(&overview)
-                .bind(replay.replay_id)
-                .bind(replay.overview_due)
-                .bind(resolved_cm_id)
-                .execute(&mut *fallback_tx)
-                .await?
-                .rows_affected();
-                fallback_tx.commit().await?;
-                if affected == 1 && delete_work_dir_only {
-                    if let Some(wd) = work_dir {
-                        let _ = wd.delete_replay_file(r2_key).await;
-                    }
-                }
-                continue;
+        let summary_obj = summary.as_object();
+        let mut newly_filled_summary_omits = Vec::new();
+        for (field, was_none, now_some) in [
+            ("cm_id", replay.cm_id.is_none(), resolved_cm_id.is_some()),
+            (
+                "round_no",
+                replay.round_no.is_none(),
+                resolved_round_no.is_some(),
+            ),
+            (
+                "race_num",
+                replay.race_num.is_none(),
+                resolved_race_num.is_some(),
+            ),
+            (
+                "room_id",
+                replay.room_id.is_none(),
+                resolved_room_id.is_some(),
+            ),
+            (
+                "course_id",
+                replay.course_id.is_none(),
+                resolved_course_i32.is_some(),
+            ),
+            (
+                "random_seed",
+                replay.random_seed.is_none(),
+                resolved_seed.is_some(),
+            ),
+        ] {
+            if was_none && now_some && !summary_obj.is_some_and(|m| m.contains_key(field)) {
+                newly_filled_summary_omits.push(field);
             }
-            Err(err) => return Err(err),
+        }
+
+        let effective_course_id = replay.course_id.or(resolved_course_i32);
+        let mut tx = db.begin().await?;
+        let rows_affected = if !replay.has_overview {
+            let normalized = race_storage::normalize_overview_for_race(
+                &overview,
+                effective_course_id,
+                replay.extra.as_ref(),
+                &newly_filled_summary_omits,
+            );
+            sqlx::query(
+                "UPDATE races
+                 SET has_overview = TRUE,
+                     race_instance_id = $14,
+                     distance = $15,
+                     runner_count = $16,
+                     won = $17,
+                     best_rank = $18,
+                     best_card_id = $19,
+                     winner_card_id = $20,
+                     margin_ms = $21,
+                     average_finish_ms = $22,
+                     lineup_card_ids = $23,
+                     lineup_ranks = $24,
+                     rounds = $25,
+                     total_score = $26,
+                     extra = $27,
+                     cm_id = COALESCE(cm_id, $3),
+                     round_no = COALESCE(round_no, $4),
+                     race_num = COALESCE(race_num, $5),
+                     room_id = COALESCE(room_id, $6),
+                     course_id = COALESCE(course_id, $7),
+                     random_seed = COALESCE(random_seed, $8),
+                     sim_status = COALESCE($9, sim_status),
+                     sim_engine_build = COALESCE($10, sim_engine_build),
+                     sim_validation = COALESCE($11, sim_validation),
+                     sim_verified_at = CASE WHEN $12 THEN NOW() ELSE sim_verified_at END,
+                     recording_key = CASE WHEN $13 THEN NULL ELSE recording_key END,
+                     recording_bytes = CASE WHEN $13 THEN NULL ELSE recording_bytes END,
+                     updated_at = NOW()
+                 WHERE replay_id = $1 AND overview_due = $2 AND NOT has_overview",
+            )
+            .bind(replay.replay_id)
+            .bind(replay.overview_due)
+            .bind(resolved_cm_id)
+            .bind(resolved_round_no)
+            .bind(resolved_race_num)
+            .bind(resolved_room_id)
+            .bind(resolved_course_i32)
+            .bind(resolved_seed)
+            .bind(decision.next_status)
+            .bind(&decision.engine_build)
+            .bind(&decision.validation_json)
+            .bind(decision.mark_verified)
+            .bind(decision.clear_recording)
+            .bind(normalized.race_instance_id)
+            .bind(normalized.distance)
+            .bind(normalized.runner_count)
+            .bind(normalized.won)
+            .bind(normalized.best_rank)
+            .bind(normalized.best_card_id)
+            .bind(normalized.winner_card_id)
+            .bind(normalized.margin_ms)
+            .bind(normalized.average_finish_ms)
+            .bind(&normalized.lineup_card_ids)
+            .bind(&normalized.lineup_ranks)
+            .bind(normalized.rounds)
+            .bind(normalized.total_score)
+            .bind(&normalized.extra)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        } else {
+            let overview_omits: &[&str] =
+                if replay.course_id.is_none() && resolved_course_i32.is_some() {
+                    &["course_id"]
+                } else {
+                    &[]
+                };
+            let next_extra = race_storage::merge_extra_omits(
+                replay.extra.as_ref(),
+                &newly_filled_summary_omits,
+                overview_omits,
+            );
+            sqlx::query(
+                "UPDATE races
+                 SET extra = $14,
+                     cm_id = COALESCE(cm_id, $3),
+                     round_no = COALESCE(round_no, $4),
+                     race_num = COALESCE(race_num, $5),
+                     room_id = COALESCE(room_id, $6),
+                     course_id = COALESCE(course_id, $7),
+                     random_seed = COALESCE(random_seed, $8),
+                     sim_status = COALESCE($9, sim_status),
+                     sim_engine_build = COALESCE($10, sim_engine_build),
+                     sim_validation = COALESCE($11, sim_validation),
+                     sim_verified_at = CASE WHEN $12 THEN NOW() ELSE sim_verified_at END,
+                     recording_key = CASE WHEN $13 THEN NULL ELSE recording_key END,
+                     recording_bytes = CASE WHEN $13 THEN NULL ELSE recording_bytes END,
+                     updated_at = NOW()
+                 WHERE replay_id = $1 AND overview_due = $2",
+            )
+            .bind(replay.replay_id)
+            .bind(replay.overview_due)
+            .bind(resolved_cm_id)
+            .bind(resolved_round_no)
+            .bind(resolved_race_num)
+            .bind(resolved_room_id)
+            .bind(resolved_course_i32)
+            .bind(resolved_seed)
+            .bind(decision.next_status)
+            .bind(&decision.engine_build)
+            .bind(&decision.validation_json)
+            .bind(decision.mark_verified)
+            .bind(decision.clear_recording)
+            .bind(&next_extra)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
         };
 
         if rows_affected == 1 {
@@ -669,9 +805,9 @@ pub(super) async fn process_batch_with_work_dir(
 }
 
 async fn backfill_cm_slots(db: &PgPool) -> Result<usize, sqlx::Error> {
-    let rows = match sqlx::query_as::<_, MissingCmSlotReplay>(
+    let rows = sqlx::query_as::<_, MissingCmSlotReplay>(
         "SELECT replay_id, race_id, cm_id, round_no, recorded_at
-         FROM race_replays
+         FROM races
          WHERE race_kind IN ('cm', 'champions_meeting')
            AND (
                (cm_id IS NULL AND race_id BETWEEN 600000 AND 609999)
@@ -681,14 +817,7 @@ async fn backfill_cm_slots(db: &PgPool) -> Result<usize, sqlx::Error> {
          LIMIT 64",
     )
     .fetch_all(db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-            return Ok(0);
-        }
-        Err(err) => return Err(err),
-    };
+    .await?;
 
     let mut updated = 0usize;
     for row in rows {
@@ -710,8 +839,30 @@ async fn backfill_cm_slots(db: &PgPool) -> Result<usize, sqlx::Error> {
             || (row.round_no.is_none() && round_no.is_some())
         {
             let res = sqlx::query(
-                "UPDATE race_replays
-                 SET cm_id = COALESCE(cm_id, $1),
+                "UPDATE races
+                 SET extra = CASE
+                         WHEN extra IS NOT NULL AND (extra ? 'summary') AND jsonb_typeof(extra->'summary') <> 'object'
+                             THEN extra
+                         ELSE COALESCE(extra, '{}'::jsonb) || jsonb_build_object(
+                             'summary_omit',
+                             (
+                                 SELECT jsonb_agg(DISTINCT elem)
+                                 FROM (
+                                     SELECT jsonb_array_elements_text(
+                                         CASE WHEN jsonb_typeof(extra->'summary_omit') = 'array'
+                                             THEN extra->'summary_omit' ELSE '[]'::jsonb END
+                                     ) AS elem
+                                     UNION ALL
+                                     SELECT 'cm_id' WHERE cm_id IS NULL AND $1 IS NOT NULL
+                                         AND NOT (COALESCE(extra->'summary', '{}'::jsonb) ? 'cm_id')
+                                     UNION ALL
+                                     SELECT 'round_no' WHERE round_no IS NULL AND $2 IS NOT NULL
+                                         AND NOT (COALESCE(extra->'summary', '{}'::jsonb) ? 'round_no')
+                                 ) s
+                             )
+                         )
+                     END,
+                     cm_id = COALESCE(cm_id, $1),
                      round_no = COALESCE(round_no, $2)
                  WHERE replay_id = $3
                    AND (cm_id IS NULL OR round_no IS NULL)",
@@ -985,39 +1136,11 @@ mod tests {
             include_str!("../../../../migrations/20261227000001_signed_companion_records.sql"),
             include_str!("../../../../migrations/20261227110000_race_checks.sql"),
             include_str!("../../../../migrations/20261231000000_races_and_race_setups.sql"),
+            include_str!("../../../../migrations/20261231010000_careers_and_career_checks.sql"),
+            include_str!("../../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"),
         ] {
             sqlx::raw_sql(sql).execute(db).await?;
         }
-
-        let stuck_id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO race_replays (replay_id, account_id, race_kind, r2_key, sim_status, sim_validation)
-             VALUES ($1, '123456789012', 'cm', 'u/123456789012/2026-12/stuck.json.gz', 'unverifiable', $2)",
-        )
-        .bind(stuck_id)
-        .bind(json!({"reason": "validation_status:matched"}))
-        .execute(db)
-        .await?;
-
-        let reset_sql = include_str!(
-            "../../../../migrations/20261231000001_reset_matched_unverifiable_replays.sql"
-        );
-        sqlx::raw_sql(reset_sql).execute(db).await?;
-        sqlx::raw_sql(reset_sql).execute(db).await?;
-
-        let (stuck_status, stuck_validation): (String, Option<Value>) = sqlx::query_as(
-            "SELECT sim_status, sim_validation FROM race_replays WHERE replay_id = $1",
-        )
-        .bind(stuck_id)
-        .fetch_one(db)
-        .await?;
-        assert_eq!(stuck_status, "pending");
-        assert!(stuck_validation.is_none());
-
-        sqlx::query("DELETE FROM race_replays WHERE replay_id = $1")
-            .bind(stuck_id)
-            .execute(db)
-            .await?;
 
         #[derive(Default)]
         struct MockR2 {
@@ -1134,7 +1257,7 @@ mod tests {
             let bytes = zstd::stream::encode_all(serde_json::to_vec(&payload)?.as_slice(), 4)?;
             std::fs::write(base.join("replays").join(&key), &bytes)?;
             sqlx::query(
-                "INSERT INTO race_replays (replay_id, account_id, race_kind, r2_key, r2_size_bytes, sim_status)
+                "INSERT INTO races (replay_id, account_id, race_kind, recording_key, recording_bytes, sim_status)
                  VALUES ($1, '123456789012', 'room_match', $2, $3, 'pending')",
             )
             .bind(id)
@@ -1183,7 +1306,7 @@ mod tests {
         ] {
             let (status, verified_at, r2_key): (String, Option<DateTime<Utc>>, Option<String>) =
                 sqlx::query_as(
-                    "SELECT sim_status, sim_verified_at, r2_key FROM race_replays WHERE replay_id = $1",
+                    "SELECT sim_status, sim_verified_at, recording_key FROM races WHERE replay_id = $1",
                 )
                 .bind(id)
                 .fetch_one(db)

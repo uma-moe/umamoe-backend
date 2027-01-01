@@ -48,12 +48,11 @@ const MOST_PROOFS_PER_DAY: i64 = 20;
 const MOST_TRUSTED: i64 = 5;
 /// Everything a linked trainer opens to its owner. Unlinking keeps these rows, so a login alone must
 /// not open them. A new table with data of a trainer belongs in here.
-const OWNER_TABLES: [&str; 22] = [
+const OWNER_TABLES: [&str; 20] = [
     "career_plans",
     "career_race_sets",
     "career_races_waiting",
     "careers",
-    "race_replays",
     "race_schedules",
     "races",
     "trainer_achievements",
@@ -68,7 +67,6 @@ const OWNER_TABLES: [&str; 22] = [
     "trainer_play_rewards",
     "trainer_support_roster",
     "trainer_trainees",
-    "training_runs",
     "user_privacy_settings",
     "veteran_characters",
 ];
@@ -1008,7 +1006,7 @@ mod tests {
         for (profile, club) in [(TOTAL + FANS, TOTAL), (TOTAL, TOTAL + FANS)] {
             let site = Site::open().await;
             let watcher = site.player("watcher").await;
-            site.uploaded_before("training_runs").await;
+            site.uploaded_before("careers").await;
             site.shows(TRAINER, profile, Some(club)).await;
             let proof = site.name(&watcher, TRAINER, FANS).await;
             site.bots_work(20).await;
@@ -1078,7 +1076,7 @@ mod tests {
     async fn three_wrong_numbers_for_a_strange_trainer_end_it() {
         let site = Site::open().await;
         let player = site.player("player").await;
-        site.uploaded_before("training_runs").await;
+        site.uploaded_before("careers").await;
         site.login(&player, TRAINER).await;
         for miss in [FANS + 2, FANS - 2, 2 * FANS] {
             assert_eq!(site.state(&player).await, "needs_career");
@@ -1115,7 +1113,7 @@ mod tests {
     #[ignore = "needs ACCOUNT_TEST_DATABASE_URL"]
     async fn many_users_cannot_guess_together() {
         let site = Site::open().await;
-        site.uploaded_before("training_runs").await;
+        site.uploaded_before("careers").await;
         let mut states = Vec::new();
         for number in 0..=MOST_PROOFS_OF_ACCOUNT {
             let player = site.player(&format!("guesser {number}")).await;
