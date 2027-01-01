@@ -129,29 +129,11 @@ run_psql() {
 list_r2_prefix() {
   local bucket="$1"
   local prefix="$2"
-  local token=""
-  while true; do
-    local args=(
-      --endpoint-url "$R2_ENDPOINT"
-      s3api list-objects-v2
-      --bucket "$bucket"
-      --prefix "$prefix"
-      --output text
-      --query '[NextContinuationToken, Contents[].Key]'
-    )
-    if [[ -n "$token" ]]; then
-      args+=(--continuation-token "$token")
-    fi
-    local output
-    output="$(aws "${args[@]}")"
-    local next_token
-    next_token="$(printf '%s\n' "$output" | sed -n '1p')"
-    printf '%s\n' "$output" | sed -n '2,$p' | tr '\t' '\n' | sed '/^None$/d; /^$/d'
-    if [[ -z "$next_token" || "$next_token" == "None" ]]; then
-      break
-    fi
-    token="$next_token"
-  done
+  aws --endpoint-url "$R2_ENDPOINT" s3api list-objects-v2 \
+    --bucket "$bucket" \
+    --prefix "$prefix" \
+    --query 'Contents[].Key' \
+    --output text | tr '\t' '\n' | sed '/^None$/d; /^$/d'
 }
 
 head_r2_exists() {
@@ -222,6 +204,8 @@ LC_ALL=C sort -u -o "$PROTECTED_RUN_KEYS" "$PROTECTED_RUN_KEYS"
 
 echo "Scanning file_format = 1 careers..."
 CAREER_ROWS="$TMPDIR_WORK/careers_v1.tsv"
+INCOMPLETE_ARCHIVE_ACCOUNTS="$TMPDIR_WORK/incomplete_archive_accounts.txt"
+: >"$INCOMPLETE_ARCHIVE_ACCOUNTS"
 run_psql -F $'\t' -c "
   SELECT account_id, run_mode, to_char(file_month, 'YYYY-MM'), run_id::text, COALESCE(share_id, '')
   FROM careers
@@ -233,17 +217,36 @@ run_psql -F $'\t' -c "
 while IFS=$'\t' read -r account_id run_mode ym run_id share_id; do
   [[ -n "$run_id" ]] || continue
   prefix="u/${account_id}/runs/${run_mode}/${ym}/${run_id}/"
+  has_compact_log=false
+  career_legacy_keys=()
   while IFS= read -r key; do
     [[ -n "$key" ]] || continue
     case "$key" in
-      "${prefix}log.json.zst"|*.zst)
+      "${prefix}log.json.zst")
+        has_compact_log=true
+        ;;
+      *.zst)
         continue
         ;;
       "${prefix}turns/"*|"${prefix}run.json.gz"|"${prefix}log.json.gz"|"${prefix}meta.json.gz")
-        printf '%s\n' "$key" >>"$RAW_RUNS_CANDIDATES"
+        career_legacy_keys+=("$key")
         ;;
     esac
   done < <(list_r2_prefix "$R2_RUNS_BUCKET" "$prefix")
+
+  if [[ "$has_compact_log" != "true" ]]; then
+    printf '%s\n' "$account_id" >>"$INCOMPLETE_ARCHIVE_ACCOUNTS"
+    if (( ${#career_legacy_keys[@]} > 0 )); then
+      echo "WARNING: skipping career ${run_id} (account ${account_id}) because ${prefix}log.json.zst is missing in ${R2_RUNS_BUCKET}" >&2
+    fi
+    continue
+  fi
+
+  if (( ${#career_legacy_keys[@]} > 0 )); then
+    for legacy_key in "${career_legacy_keys[@]}"; do
+      printf '%s\n' "$legacy_key" >>"$RAW_RUNS_CANDIDATES"
+    done
+  fi
 
   if [[ -n "$share_id" ]]; then
     share_key="runs/${share_id}.json.gz"
@@ -252,6 +255,7 @@ while IFS=$'\t' read -r account_id run_mode ym run_id share_id; do
     fi
   fi
 done <"$CAREER_ROWS"
+LC_ALL=C sort -u -o "$INCOMPLETE_ARCHIVE_ACCOUNTS" "$INCOMPLETE_ARCHIVE_ACCOUNTS"
 
 echo "Scanning fully migrated accounts for legacy monthly archives..."
 ELIGIBLE_ARCHIVE_ACCOUNTS="$TMPDIR_WORK/eligible_archive_accounts.txt"
@@ -261,7 +265,7 @@ run_psql -c "
   GROUP BY account_id
   HAVING BOOL_AND(file_format = 1)
   ORDER BY account_id;
-" >"$ELIGIBLE_ARCHIVE_ACCOUNTS"
+" | LC_ALL=C sort -u | comm -23 - "$INCOMPLETE_ARCHIVE_ACCOUNTS" >"$ELIGIBLE_ARCHIVE_ACCOUNTS" || true
 
 while IFS= read -r account_id; do
   [[ -n "$account_id" ]] || continue
