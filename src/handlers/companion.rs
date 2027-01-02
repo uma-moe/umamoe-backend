@@ -1,6 +1,5 @@
 mod access;
 mod benchmarks;
-pub(crate) mod career_backfill;
 mod career_races;
 mod career_reads;
 mod career_storage;
@@ -12,7 +11,6 @@ mod loh;
 mod luck;
 mod population;
 mod profile_records;
-pub(crate) mod race_backfill;
 mod race_rooms;
 pub(crate) mod race_storage;
 mod rankings;
@@ -41,17 +39,13 @@ use axum::{
     routing::{delete, get, patch, post},
     Json, Router,
 };
-pub(crate) use career_backfill::{
-    run_compaction as backfill_career_compaction, run_copy as backfill_careers,
-};
 pub(crate) use career_races::run_checker as process_career_races;
 use chrono::Utc;
 pub(crate) use cm_win_rates::process_cm_uploads;
 use futures::stream::{self, StreamExt};
 pub(super) use loh::account_results as loh_account_results;
-pub(crate) use race_backfill::run as backfill_races;
 pub(crate) use replay_overview::run as process_replay_overviews;
-use serde_json::{json, value::RawValue};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 pub(crate) use stale_runs::run as abandon_stale_runs;
 use std::collections::{BTreeMap, BTreeSet};
@@ -273,12 +267,11 @@ async fn get_public_run_share(
     Path(id): Path<String>,
     Query(query): Query<IncludeLogQuery>,
 ) -> Result<Response, AppError> {
-    let response = get_public_run_share_with_tables(
+    let response = fetch_public_run_share(
         &state,
         &id,
         viewer.user_id,
         query.include_log.unwrap_or(false),
-        career_reads::read_new_career_tables(),
     )
     .await?;
     Ok((
@@ -288,24 +281,20 @@ async fn get_public_run_share(
         .into_response())
 }
 
-async fn get_public_run_share_with_tables(
+async fn fetch_public_run_share(
     state: &AppState,
     id: &str,
     viewer_user_id: Uuid,
     include_log: bool,
-    use_new_tables: bool,
 ) -> Result<PublicRunShareResponse, AppError> {
     let (mut run, is_owner, work_dir_prefix) =
-        training_logs::shared_detail_with_tables(&state.db, id, viewer_user_id, use_new_tables)
-            .await?;
+        training_logs::shared_detail(&state.db, id, viewer_user_id).await?;
 
     let storage_run = career_reads::storage_view_for_run(&run, work_dir_prefix.as_deref());
-    if use_new_tables {
-        if let Some(run_doc) =
-            fetch_run_document(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await?
-        {
-            career_reads::apply_run_document(&mut run, &run_doc);
-        }
+    if let Some(run_doc) =
+        fetch_run_document(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await?
+    {
+        career_reads::apply_run_document(&mut run, &run_doc);
     }
 
     let has_turn_log = if is_owner {
@@ -391,18 +380,7 @@ async fn get_cm_results(
     Ok(Json(rows))
 }
 
-pub(super) fn cm_replay_recaps_sql(
-    use_new_race_tables: bool,
-    use_new_career_tables: bool,
-) -> String {
-    let career_table = if use_new_career_tables {
-        "careers"
-    } else {
-        "training_runs"
-    };
-    if use_new_race_tables {
-        format!(
-            r#"
+const CM_REPLAY_RECAPS_SQL: &str = r#"
         WITH account_region AS (
             SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
             FROM (VALUES ('global'), ('jp')) AS server(region)
@@ -413,7 +391,7 @@ pub(super) fn cm_replay_recaps_sql(
                 SELECT 1 FROM trainer_loh_results l
                 WHERE l.account_id = $1 AND l.region = server.region
             ) OR EXISTS (
-                SELECT 1 FROM {career_table} t
+                SELECT 1 FROM careers t
                 WHERE t.account_id = $1 AND t.region = server.region
             ) OR EXISTS (
                 SELECT 1 FROM trainer_play_rewards p
@@ -447,68 +425,13 @@ pub(super) fn cm_replay_recaps_sql(
         GROUP BY r.cm_id, COALESCE(r.round_no, 0)
         HAVING COUNT(*) FILTER (WHERE r.won IS NOT NULL) > 0
         ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
-        "#
-        )
-    } else {
-        format!(
-            r#"
-        WITH account_region AS (
-            SELECT CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
-            FROM (VALUES ('global'), ('jp')) AS server(region)
-            WHERE EXISTS (
-                SELECT 1 FROM trainer_inventory_sync i
-                WHERE i.account_id = $1 AND i.region = server.region
-            ) OR EXISTS (
-                SELECT 1 FROM trainer_loh_results l
-                WHERE l.account_id = $1 AND l.region = server.region
-            ) OR EXISTS (
-                SELECT 1 FROM {career_table} t
-                WHERE t.account_id = $1 AND t.region = server.region
-            ) OR EXISTS (
-                SELECT 1 FROM trainer_play_rewards p
-                WHERE p.account_id = $1 AND p.region = server.region
-            )
-        )
-        SELECT $1::varchar AS account_id,
-               r.cm_id,
-               (SELECT region FROM account_region) AS region,
-               COALESCE(r.round_no, 0)::smallint AS round_no,
-               ''::varchar AS league,
-               NULL::varchar AS group_id,
-               LEAST(COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'true'), 32767)::smallint AS wins,
-               LEAST(COUNT(*) FILTER (WHERE r.owner_overview->>'won' = 'false'), 32767)::smallint AS losses,
-               NULL::smallint AS final_rank,
-               '[]'::jsonb AS team_json,
-               MIN(r.recorded_at) AS recorded_at,
-               MAX(r.updated_at) AS updated_at
-        FROM race_replays r
-        WHERE r.account_id = $1
-          AND r.race_kind IN ('cm', 'champions_meeting')
-          AND r.cm_id IS NOT NULL AND r.cm_id > 0
-          AND r.owner_overview IS NOT NULL
-          AND r.owner_overview ? 'won'
-          AND NOT EXISTS (
-              SELECT 1 FROM trainer_cm_results t
-              WHERE t.account_id = r.account_id
-                AND t.cm_id = r.cm_id
-                AND (r.round_no IS NULL OR t.round_no = r.round_no)
-          )
-        GROUP BY r.cm_id, COALESCE(r.round_no, 0)
-        HAVING COUNT(*) FILTER (WHERE r.owner_overview->>'won' IN ('true', 'false')) > 0
-        ORDER BY r.cm_id DESC, COALESCE(r.round_no, 0) DESC
-        "#
-        )
-    }
-}
+        "#;
 
-pub(super) async fn cm_replay_recaps_with_tables(
+pub(super) async fn cm_replay_recaps(
     db: &sqlx::PgPool,
     account_id: &str,
-    use_new_race_tables: bool,
-    use_new_career_tables: bool,
 ) -> Result<Vec<CmResultEntry>, sqlx::Error> {
-    let sql = cm_replay_recaps_sql(use_new_race_tables, use_new_career_tables);
-    let result = sqlx::query_as::<_, CmResultEntry>(&sql)
+    let result = sqlx::query_as::<_, CmResultEntry>(CM_REPLAY_RECAPS_SQL)
         .bind(account_id)
         .fetch_all(db)
         .await;
@@ -522,19 +445,6 @@ pub(super) async fn cm_replay_recaps_with_tables(
         }
         Err(err) => Err(err),
     }
-}
-
-async fn cm_replay_recaps(
-    db: &sqlx::PgPool,
-    account_id: &str,
-) -> Result<Vec<CmResultEntry>, sqlx::Error> {
-    cm_replay_recaps_with_tables(
-        db,
-        account_id,
-        race_storage::read_new_race_tables(),
-        career_reads::read_new_career_tables(),
-    )
-    .await
 }
 
 pub(super) async fn cm_account_results(
@@ -1548,82 +1458,25 @@ async fn list_runs(
 ) -> Result<Json<Vec<TrainingRunRow>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     Ok(Json(
-        list_runs_with_tables(
-            &state.db,
-            &account_id,
-            &query,
-            career_reads::read_new_career_tables(),
-        )
-        .await?,
+        list_runs_from_careers(&state.db, &account_id, &query).await?,
     ))
 }
 
-async fn list_runs_with_tables(
+async fn list_runs_from_careers(
     db: &sqlx::PgPool,
     account_id: &str,
     query: &RunListQuery,
-    use_new_tables: bool,
 ) -> Result<Vec<TrainingRunRow>, AppError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
 
-    if use_new_tables {
-        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
-        let build_join = career_reads::CAREER_BUILD_JOIN;
-        let sql = format!(
-            r#"
-            SELECT {cols}, build.talent_level, build.support_card_list, build.captured_supports
-            FROM (
-                SELECT * FROM careers
-                WHERE account_id = $1
-                  AND ($2::int IS NULL OR scenario_id = $2)
-                  AND ($3::text IS NULL OR region = $3)
-                  AND ($4::text IS NULL OR run_mode = $4)
-                  AND ($5::text IS NULL OR status = $5)
-                  AND ($6::text IS NULL OR visibility = $6)
-                ORDER BY created_at DESC
-                LIMIT $7 OFFSET $8
-            ) r
-            {build_join} ON TRUE
-            ORDER BY r.created_at DESC
-            "#
-        );
-        let rows = sqlx::query_as::<_, training_logs::WithBuild<career_reads::CareerRow>>(&sql)
-            .bind(account_id)
-            .bind(query.scenario_id)
-            .bind(query.region.as_deref())
-            .bind(query.run_mode.as_deref())
-            .bind(query.status.as_deref())
-            .bind(query.visibility.as_deref())
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(db)
-            .await?;
-
-        return Ok(rows
-            .into_iter()
-            .map(|row| {
-                let talent = row.talent_level();
-                let (mut run, _) = row.run.into_run_and_prefix();
-                career_reads::apply_build_to_summary_metrics(
-                    &mut run.summary_metrics,
-                    &run.deck,
-                    &row.supports,
-                    talent,
-                    None,
-                    false,
-                );
-                run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
-                run
-            })
-            .collect());
-    }
-
+    let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+    let build_join = career_reads::CAREER_BUILD_JOIN;
     let sql = format!(
         r#"
-        SELECT r.*, build.talent_level, build.support_card_list, build.captured_supports
+        SELECT {cols}, build.talent_level, build.support_card_list, build.captured_supports
         FROM (
-            SELECT * FROM training_runs
+            SELECT * FROM careers
             WHERE account_id = $1
               AND ($2::int IS NULL OR scenario_id = $2)
               AND ($3::text IS NULL OR region = $3)
@@ -1635,10 +1488,9 @@ async fn list_runs_with_tables(
         ) r
         {build_join} ON TRUE
         ORDER BY r.created_at DESC
-        "#,
-        build_join = training_logs::BUILD_JOIN
+        "#
     );
-    let rows = sqlx::query_as::<_, training_logs::WithBuild<TrainingRunRow>>(&sql)
+    let rows = sqlx::query_as::<_, training_logs::WithBuild<career_reads::CareerRow>>(&sql)
         .bind(account_id)
         .bind(query.scenario_id)
         .bind(query.region.as_deref())
@@ -1653,7 +1505,16 @@ async fn list_runs_with_tables(
     Ok(rows
         .into_iter()
         .map(|row| {
-            let mut run = row.into_run();
+            let talent = row.talent_level();
+            let (mut run, _) = row.run.into_run_and_prefix();
+            career_reads::apply_build_to_summary_metrics(
+                &mut run.summary_metrics,
+                &run.deck,
+                &row.supports,
+                talent,
+                None,
+                false,
+            );
             run.share_id = (run.visibility != "private").then(|| run.run_id.to_string());
             run
         })
@@ -1668,38 +1529,33 @@ async fn get_run_detail(
 ) -> Result<Json<TrainingRunDetailResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
     Ok(Json(
-        get_run_detail_with_tables(
+        fetch_run_detail(
             &state,
             &account_id,
             run_id,
             query.include_log.unwrap_or(false),
-            career_reads::read_new_career_tables(),
         )
         .await?,
     ))
 }
 
-async fn get_run_detail_with_tables(
+async fn fetch_run_detail(
     state: &AppState,
     account_id: &str,
     run_id: Uuid,
     include_log: bool,
-    use_new_tables: bool,
 ) -> Result<TrainingRunDetailResponse, AppError> {
-    let (mut run, work_dir_prefix) = training_logs::detail_with_tables(
+    let (mut run, work_dir_prefix) = training_logs::detail(
         &state.db,
         training_logs::Detail::Owned { account_id, run_id },
-        use_new_tables,
     )
     .await?;
 
     let storage_run = career_reads::storage_view_for_run(&run, work_dir_prefix.as_deref());
-    if use_new_tables {
-        if let Some(run_doc) =
-            fetch_run_document(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await?
-        {
-            career_reads::apply_run_document(&mut run, &run_doc);
-        }
+    if let Some(run_doc) =
+        fetch_run_document(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await?
+    {
+        career_reads::apply_run_document(&mut run, &run_doc);
     }
 
     let turn_log = if include_log && run.has_turn_log {
@@ -1730,7 +1586,7 @@ async fn update_run_share(
     Json(body): Json<UpdateRunShareRequest>,
 ) -> Result<Json<RunShareResponse>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
+    let (run, _) = fetch_owned_run(&state.db, &account_id, run_id).await?;
 
     let desired_scope = body
         .share_scope
@@ -1741,7 +1597,7 @@ async fn update_run_share(
 
     sqlx::query(
         r#"
-        UPDATE training_runs
+        UPDATE careers
         SET sharing_decided = TRUE,
             auto_shared = FALSE,
             visibility = $3,
@@ -1786,8 +1642,8 @@ async fn delete_run(
     auth_user: AuthenticatedUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
-    remove_run(&state, &run).await?;
+    let (run, folder_prefix) = fetch_owned_run(&state.db, &account_id, run_id).await?;
+    remove_run(&state, &run, folder_prefix.as_deref()).await?;
 
     Ok(Json(
         serde_json::json!({ "deleted": true, "run_id": run_id }),
@@ -1841,113 +1697,80 @@ async fn delete_run_storage_files(
     }
 }
 
-async fn remove_run(state: &AppState, run: &TrainingRunRow) -> Result<(), AppError> {
-    sqlx::query(
-        "WITH removed AS (
-            DELETE FROM training_runs WHERE account_id = $1 AND run_id = $2
-            RETURNING region, trained_chara_id
-        )
-        DELETE FROM trainer_play_rewards p USING removed r
-        WHERE p.account_id = $1 AND p.region = r.region AND p.trained_chara_id = r.trained_chara_id",
+async fn remove_run(
+    state: &AppState,
+    run: &TrainingRunRow,
+    folder_prefix: Option<&str>,
+) -> Result<(), AppError> {
+    let mut tx = state.db.begin().await?;
+    let removed: Option<(String, Option<i64>)> = sqlx::query_as(
+        "DELETE FROM careers WHERE account_id = $1 AND run_id = $2
+         RETURNING region, trained_chara_id",
     )
-        .bind(&run.account_id)
-        .bind(run.run_id)
-        .execute(&state.db)
-        .await?;
+    .bind(&run.account_id)
+    .bind(run.run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    delete_run_storage_files(state.r2.as_deref(), state.work_dir.as_deref(), run).await;
+    if let Some((region, trained_chara_id)) = removed {
+        if sqlx::query_scalar::<_, bool>("SELECT to_regclass('career_checks') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            sqlx::query("DELETE FROM career_checks WHERE run_id = $1")
+                .bind(run.run_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(chara_id) = trained_chara_id {
+            sqlx::query(
+                "DELETE FROM trainer_play_rewards
+                 WHERE account_id = $1 AND region = $2 AND trained_chara_id = $3",
+            )
+            .bind(&run.account_id)
+            .bind(&region)
+            .bind(chara_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+
+    let storage_run = career_reads::storage_view_for_run(run, folder_prefix);
+    delete_run_storage_files(state.r2.as_deref(), state.work_dir.as_deref(), &storage_run).await;
 
     Ok(())
 }
 
-pub(super) async fn list_replays_with_tables(
+pub(super) async fn list_replays_from_races(
     db: &sqlx::PgPool,
     account_id: &str,
     race_kind: Option<&str>,
     cm_id: Option<i32>,
     limit: i64,
     offset: i64,
-    use_new_tables: bool,
 ) -> Result<Vec<RaceReplayRow>, AppError> {
-    let rows = if use_new_tables {
-        let sql = format!(
-            "SELECT {}
-             FROM races r
-             WHERE r.account_id = $1
-               AND ($2::text IS NULL OR r.race_kind = $2 OR ($2 = 'cm' AND r.race_kind = 'champions_meeting'))
-               AND ($3::int IS NULL OR r.cm_id = $3)
-             ORDER BY r.recorded_at DESC
-             LIMIT $4 OFFSET $5",
-            race_storage::RACES_SELECT_COLUMNS
-        );
-        sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
-            .bind(account_id)
-            .bind(race_kind)
-            .bind(cm_id)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .map(|row| row.into_race_replay_row(true))
-            .collect()
-    } else {
-        match sqlx::query_as::<_, RaceReplayRow>(
-            r#"
-            SELECT replay_id, account_id, race_kind, race_id, cm_id,
-                   round_no, race_num, room_id, course_id, random_seed,
-                   r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
-                   CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
-                              OR jsonb_typeof(summary) <> 'object' THEN summary
-                        ELSE summary || jsonb_build_object('overview', owner_overview)
-                   END AS summary,
-                   share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
-            FROM race_replays
-            WHERE account_id = $1
-              AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
-              AND ($3::int IS NULL OR cm_id = $3)
-            ORDER BY recorded_at DESC
-            LIMIT $4 OFFSET $5
-            "#,
-        )
+    let sql = format!(
+        "SELECT {}
+         FROM races r
+         WHERE r.account_id = $1
+           AND ($2::text IS NULL OR r.race_kind = $2 OR ($2 = 'cm' AND r.race_kind = 'champions_meeting'))
+           AND ($3::int IS NULL OR r.cm_id = $3)
+         ORDER BY r.recorded_at DESC
+         LIMIT $4 OFFSET $5",
+        race_storage::RACES_SELECT_COLUMNS
+    );
+    let rows: Vec<RaceReplayRow> = sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
         .bind(account_id)
         .bind(race_kind)
         .bind(cm_id)
         .bind(limit)
         .bind(offset)
         .fetch_all(db)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-                sqlx::query_as::<_, RaceReplayRow>(
-                    r#"
-                    SELECT replay_id, account_id, race_kind, race_id, cm_id,
-                           r2_key, r2_size_bytes,
-                           CASE WHEN owner_overview IS NULL OR owner_overview = '{}'::jsonb
-                                      OR jsonb_typeof(summary) <> 'object' THEN summary
-                                ELSE summary || jsonb_build_object('overview', owner_overview)
-                           END AS summary,
-                           share_id, visibility, redact_trainer, recorded_at, created_at, updated_at
-                    FROM race_replays
-                    WHERE account_id = $1
-                      AND ($2::text IS NULL OR race_kind = $2 OR ($2 = 'cm' AND race_kind = 'champions_meeting'))
-                      AND ($3::int IS NULL OR cm_id = $3)
-                    ORDER BY recorded_at DESC
-                    LIMIT $4 OFFSET $5
-                    "#,
-                )
-                .bind(account_id)
-                .bind(race_kind)
-                .bind(cm_id)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(db)
-                .await?
-            }
-            Err(err) => return Err(err.into()),
-        }
-    };
+        .await?
+        .into_iter()
+        .map(|row| row.into_race_replay_row(true))
+        .collect();
 
     Ok(rows
         .into_iter()
@@ -1970,14 +1793,13 @@ async fn list_replays(
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
-    let rows = list_replays_with_tables(
+    let rows = list_replays_from_races(
         &state.db,
         &account_id,
         query.race_kind.as_deref(),
         query.cm_id,
         limit,
         offset,
-        race_storage::read_new_race_tables(),
     )
     .await?;
 
@@ -2066,11 +1888,23 @@ async fn delete_replay(
     require_owner(&state, &auth_user, &account_id).await?;
     let replay = fetch_owned_replay(&state.db, &account_id, replay_id).await?;
 
-    sqlx::query("DELETE FROM race_replays WHERE account_id = $1 AND replay_id = $2")
+    let mut tx = state.db.begin().await?;
+    let deleted = sqlx::query("DELETE FROM races WHERE account_id = $1 AND replay_id = $2")
         .bind(&account_id)
         .bind(replay_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+    if deleted.rows_affected() > 0
+        && sqlx::query_scalar::<_, bool>("SELECT to_regclass('race_setups') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
+    {
+        sqlx::query("DELETE FROM race_setups WHERE replay_id = $1")
+            .bind(replay_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
 
     if let Some(wd) = state.work_dir.as_deref() {
         if let Some(r2_key) = replay.r2_key.as_deref() {
@@ -2220,16 +2054,9 @@ async fn export_companion_data(
     .fetch_all(&state.db)
     .await?;
 
-    let training_runs = export_training_runs_with_tables(
-        &state,
-        &account_id,
-        career_reads::read_new_career_tables(),
-    )
-    .await?;
+    let training_runs = export_training_runs(&state, &account_id).await?;
 
-    let race_replays =
-        export_replays_with_tables(&state.db, &account_id, race_storage::read_new_race_tables())
-            .await?;
+    let race_replays = export_replays(&state.db, &account_id).await?;
 
     let analytics_rollup = sqlx::query_as::<_, AnalyticsRollupRow>(
         r#"
@@ -2363,25 +2190,10 @@ async fn export_companion_data(
     }))
 }
 
-async fn export_training_runs_with_tables(
+async fn export_training_runs(
     state: &AppState,
     account_id: &str,
-    use_new_tables: bool,
 ) -> Result<Vec<TrainingRunRow>, AppError> {
-    if !use_new_tables {
-        return Ok(sqlx::query_as::<_, TrainingRunRow>(
-            r#"
-            SELECT *
-            FROM training_runs
-            WHERE account_id = $1
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(account_id)
-        .fetch_all(&state.db)
-        .await?);
-    }
-
     let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
     let build_join = career_reads::CAREER_BUILD_JOIN;
     let sql = format!(
@@ -2442,19 +2254,11 @@ async fn delete_companion_data(
 ) -> Result<Json<CompanionDeleteSummary>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
 
-    let mut run_share_ids: BTreeSet<String> = sqlx::query_scalar::<_, String>(
-        "SELECT share_id FROM training_runs WHERE account_id = $1 AND share_id IS NOT NULL",
-    )
-    .bind(&account_id)
-    .fetch_all(&state.db)
-    .await?
-    .into_iter()
-    .collect();
-
-    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('careers') IS NOT NULL")
+    let mut run_share_ids: BTreeSet<String> = BTreeSet::new();
+    let careers_exists: bool = sqlx::query_scalar("SELECT to_regclass('careers') IS NOT NULL")
         .fetch_one(&state.db)
-        .await?
-    {
+        .await?;
+    if careers_exists {
         let career_share_ids: Vec<String> = sqlx::query_scalar(
             "SELECT share_id FROM careers WHERE account_id = $1 AND share_id IS NOT NULL",
         )
@@ -2464,79 +2268,46 @@ async fn delete_companion_data(
         run_share_ids.extend(career_share_ids);
     }
 
-    let mut replay_share_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT share_id FROM race_replays WHERE account_id = $1 AND share_id IS NOT NULL",
-    )
-    .bind(&account_id)
-    .fetch_all(&state.db)
-    .await?;
-
-    let races_table_exists: bool = sqlx::query_scalar("SELECT to_regclass('races') IS NOT NULL")
+    let mut replay_share_ids: BTreeSet<String> = BTreeSet::new();
+    let races_exists: bool = sqlx::query_scalar("SELECT to_regclass('races') IS NOT NULL")
         .fetch_one(&state.db)
         .await?;
-    if races_table_exists {
+    if races_exists {
         let extra_share_ids: Vec<String> = sqlx::query_scalar(
             "SELECT share_id FROM races WHERE account_id = $1 AND share_id IS NOT NULL",
         )
         .bind(&account_id)
         .fetch_all(&state.db)
         .await?;
-        for share_id in extra_share_ids {
-            if !replay_share_ids.contains(&share_id) {
-                replay_share_ids.push(share_id);
-            }
-        }
+        replay_share_ids.extend(extra_share_ids);
     }
 
     let mut tx = state.db.begin().await?;
     let mut deleted_postgres_rows = 0u64;
 
-    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('career_checks') IS NOT NULL")
-        .fetch_one(&mut *tx)
-        .await?
+    if careers_exists
+        && sqlx::query_scalar::<_, bool>("SELECT to_regclass('career_checks') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?
     {
         let res = sqlx::query(
             "DELETE FROM career_checks
-             WHERE run_id IN (SELECT run_id FROM training_runs WHERE account_id = $1)",
+             WHERE run_id IN (SELECT run_id FROM careers WHERE account_id = $1)",
         )
         .bind(&account_id)
         .execute(&mut *tx)
         .await?;
         deleted_postgres_rows += res.rows_affected();
-
-        if sqlx::query_scalar::<_, bool>("SELECT to_regclass('careers') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?
-        {
-            let res = sqlx::query(
-                "DELETE FROM career_checks
-                 WHERE run_id IN (SELECT run_id FROM careers WHERE account_id = $1)",
-            )
-            .bind(&account_id)
-            .execute(&mut *tx)
-            .await?;
-            deleted_postgres_rows += res.rows_affected();
-        }
     }
 
-    let race_setups_exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('race_setups') IS NOT NULL")
+    if races_exists
+        && sqlx::query_scalar::<_, bool>("SELECT to_regclass('race_setups') IS NOT NULL")
             .fetch_one(&mut *tx)
-            .await?;
-    if race_setups_exists {
-        if races_table_exists {
-            let res = sqlx::query(
-                "DELETE FROM race_setups \
-                 WHERE replay_id IN (SELECT replay_id FROM races WHERE account_id = $1)",
-            )
-            .bind(&account_id)
-            .execute(&mut *tx)
-            .await?;
-            deleted_postgres_rows += res.rows_affected();
-        }
+            .await?
+    {
         let res = sqlx::query(
             "DELETE FROM race_setups \
-             WHERE replay_id IN (SELECT replay_id FROM race_replays WHERE account_id = $1)",
+             WHERE replay_id IN (SELECT replay_id FROM races WHERE account_id = $1)",
         )
         .bind(&account_id)
         .execute(&mut *tx)
@@ -2555,8 +2326,6 @@ async fn delete_companion_data(
         "DELETE FROM trainer_achievements WHERE account_id = $1",
         "DELETE FROM trainer_gacha_pulls WHERE account_id = $1",
         "DELETE FROM trainer_play_rewards WHERE account_id = $1",
-        "DELETE FROM training_runs WHERE account_id = $1",
-        "DELETE FROM race_replays WHERE account_id = $1",
         "DELETE FROM trainer_loh_results WHERE account_id = $1",
         "DELETE FROM trainer_loh_chara_stats WHERE account_id = $1",
         "DELETE FROM trainer_event_records WHERE account_id = $1",
@@ -2875,141 +2644,61 @@ async fn fetch_owned_run(
     db: &sqlx::PgPool,
     account_id: &str,
     run_id: Uuid,
-) -> Result<TrainingRunRow, AppError> {
-    sqlx::query_as::<_, TrainingRunRow>(
+) -> Result<(TrainingRunRow, Option<String>), AppError> {
+    let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+    let sql = format!(
         r#"
-        SELECT *
-        FROM training_runs
-        WHERE account_id = $1 AND run_id = $2
-        "#,
-    )
-    .bind(account_id)
-    .bind(run_id)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Training run not found".into()))
+        SELECT {cols}
+        FROM careers r
+        WHERE r.account_id = $1 AND r.run_id = $2
+        "#
+    );
+    sqlx::query_as::<_, career_reads::CareerRow>(&sql)
+        .bind(account_id)
+        .bind(run_id)
+        .fetch_optional(db)
+        .await?
+        .map(career_reads::CareerRow::into_run_and_prefix)
+        .ok_or_else(|| AppError::NotFound("Training run not found".into()))
 }
 
-#[derive(sqlx::FromRow)]
-struct OwnedReplayWithSetup {
-    #[sqlx(flatten)]
-    replay: RaceReplayRow,
-    #[sqlx(default)]
-    setup_json: Option<serde_json::Value>,
-}
-
-pub(super) async fn export_replays_with_tables(
+pub(super) async fn export_replays(
     db: &sqlx::PgPool,
     account_id: &str,
-    use_new_tables: bool,
 ) -> Result<Vec<RaceReplayRow>, AppError> {
-    if use_new_tables {
-        let sql = format!(
-            "SELECT {} FROM races r WHERE r.account_id = $1 ORDER BY r.recorded_at DESC",
-            race_storage::RACES_SELECT_COLUMNS
-        );
-        return Ok(sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
-            .bind(account_id)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .map(race_storage::RaceFromRacesRow::into_export_race_replay_row)
-            .collect());
-    }
-    Ok(sqlx::query_as::<_, RaceReplayRow>(
-        r#"
-        SELECT replay_id, account_id, race_kind, race_id, cm_id,
-               r2_key, r2_size_bytes, summary, share_id, visibility,
-               redact_trainer, recorded_at, created_at, updated_at
-        FROM race_replays
-        WHERE account_id = $1
-        ORDER BY recorded_at DESC
-        "#,
-    )
-    .bind(account_id)
-    .fetch_all(db)
-    .await?)
+    let sql = format!(
+        "SELECT {} FROM races r WHERE r.account_id = $1 ORDER BY r.recorded_at DESC",
+        race_storage::RACES_SELECT_COLUMNS
+    );
+    Ok(sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
+        .bind(account_id)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .map(race_storage::RaceFromRacesRow::into_export_race_replay_row)
+        .collect())
 }
 
-pub(super) async fn fetch_owned_replay_with_setup_tables(
-    db: &sqlx::PgPool,
-    account_id: &str,
-    replay_id: Uuid,
-    use_new_tables: bool,
-) -> Result<(RaceReplayRow, Option<serde_json::Value>), AppError> {
-    if use_new_tables {
-        let sql = format!(
-            "SELECT {} FROM races r WHERE r.account_id = $1 AND r.replay_id = $2",
-            race_storage::RACES_SELECT_COLUMNS
-        );
-        let row = sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
-            .bind(account_id)
-            .bind(replay_id)
-            .fetch_optional(db)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
-        let replay = row.into_race_replay_row(false);
-        let setup_json = race_storage::load_race_setup(db, replay_id)
-            .await
-            .map_err(|e| AppError::DatabaseError(format!("Corrupt race setup: {e}")))?;
-        return Ok((replay, setup_json));
-    }
-
-    let entry = match sqlx::query_as::<_, OwnedReplayWithSetup>(
-        r#"
-        SELECT replay_id, account_id, race_kind, race_id, cm_id,
-               round_no, race_num, room_id, course_id, random_seed,
-               r2_key, r2_size_bytes, sim_status, signed, race_findings, race_confirmed,
-               summary, share_id, visibility,
-               redact_trainer, recorded_at, created_at, updated_at, setup_json
-        FROM race_replays
-        WHERE account_id = $1 AND replay_id = $2
-        "#,
-    )
-    .bind(account_id)
-    .bind(replay_id)
-    .fetch_optional(db)
-    .await
-    {
-        Ok(row) => row,
-        Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-            let row = sqlx::query_as::<_, RaceReplayRow>(
-                r#"
-                SELECT replay_id, account_id, race_kind, race_id, cm_id,
-                       r2_key, r2_size_bytes, summary, share_id, visibility,
-                       redact_trainer, recorded_at, created_at, updated_at
-                FROM race_replays
-                WHERE account_id = $1 AND replay_id = $2
-                "#,
-            )
-            .bind(account_id)
-            .bind(replay_id)
-            .fetch_optional(db)
-            .await?;
-            row.map(|replay| OwnedReplayWithSetup {
-                replay,
-                setup_json: None,
-            })
-        }
-        Err(err) => return Err(err.into()),
-    }
-    .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
-
-    Ok((entry.replay, entry.setup_json))
-}
-
-async fn fetch_owned_replay_with_setup(
+pub(super) async fn fetch_owned_replay_with_setup(
     db: &sqlx::PgPool,
     account_id: &str,
     replay_id: Uuid,
 ) -> Result<(RaceReplayRow, Option<serde_json::Value>), AppError> {
-    fetch_owned_replay_with_setup_tables(
-        db,
-        account_id,
-        replay_id,
-        race_storage::read_new_race_tables(),
-    )
-    .await
+    let sql = format!(
+        "SELECT {} FROM races r WHERE r.account_id = $1 AND r.replay_id = $2",
+        race_storage::RACES_SELECT_COLUMNS
+    );
+    let row = sqlx::query_as::<_, race_storage::RaceFromRacesRow>(&sql)
+        .bind(account_id)
+        .bind(replay_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Race replay not found".into()))?;
+    let replay = row.into_race_replay_row(false);
+    let setup_json = race_storage::load_race_setup(db, replay_id)
+        .await
+        .map_err(|e| AppError::DatabaseError(format!("Corrupt race setup: {e}")))?;
+    Ok((replay, setup_json))
 }
 
 async fn fetch_owned_replay(
@@ -4127,6 +3816,7 @@ mod tests {
             include_str!("../../migrations/20261207040000_add_roster_region.sql"),
             include_str!("../../migrations/20261223000000_cm_win_rates.sql"),
             include_str!("../../migrations/20261223000001_trainee_upgrades.sql"),
+            include_str!("../../migrations/20261223000002_replay_overviews.sql"),
             include_str!("../../migrations/20261223000004_cm_result_regions.sql"),
             include_str!("../../migrations/20261223000005_cm_mood_draws.sql"),
             include_str!(
@@ -4135,8 +3825,13 @@ mod tests {
             include_str!(
                 "../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
             ),
-            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
-            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
+            include_str!("../../migrations/20261223010003_training_run_log_scores.sql"),
+            include_str!(
+                "../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+            ),
+            include_str!("../../migrations/20261223020004_record_sharing.sql"),
+            include_str!("../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+            include_str!("../../migrations/20261224000000_training_run_saved_turns.sql"),
             r#"
             CREATE TABLE IF NOT EXISTS trainer (
                 account_id TEXT PRIMARY KEY,
@@ -4240,6 +3935,16 @@ mod tests {
                 team_rating INT
             );
             "#,
+            include_str!("../../migrations/20261225000000_bot_verified_runs.sql"),
+            include_str!("../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+            include_str!("../../migrations/20261227000001_signed_companion_records.sql"),
+            include_str!("../../migrations/20261227100000_live_run_checks.sql"),
+            include_str!("../../migrations/20261227110000_race_checks.sql"),
+            include_str!("../../migrations/20261231000000_races_and_race_setups.sql"),
+            include_str!("../../migrations/20261231010000_careers_and_career_checks.sql"),
+            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
+            include_str!("../../migrations/20261231040000_drop_trainer_run_analytics_rollup.sql"),
+            include_str!("../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"),
         ] {
             sqlx::raw_sql(sql).execute(db).await?;
         }

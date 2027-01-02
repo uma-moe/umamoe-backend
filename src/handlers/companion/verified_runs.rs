@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{career_reads, fetch_owned_run, remove_run, AppState, RaceReplayRow, TrainingRunRow};
+use super::{fetch_owned_run, remove_run, AppState, RaceReplayRow, TrainingRunRow};
 use crate::errors::AppError;
 
 const FROM_VARIABLE: &str = "COMPANION_SIGNED_FROM";
@@ -199,32 +199,22 @@ async fn remove_unverified(state: &AppState, from: DateTime<Utc>) -> Result<(), 
     }
 
     for (account_id, run_id) in unverified(&state.db, from).await? {
-        let run = fetch_owned_run(&state.db, &account_id, run_id).await?;
-        remove_run(state, &run).await?;
+        let (run, folder_prefix) = fetch_owned_run(&state.db, &account_id, run_id).await?;
+        remove_run(state, &run, folder_prefix.as_deref()).await?;
         tracing::info!(%run_id, "removed an unverified run");
     }
     lock.commit().await?;
     Ok(())
 }
 
-async fn unverified(db: &PgPool, from: DateTime<Utc>) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
-    unverified_with_tables(db, from, career_reads::read_new_career_tables()).await
-}
-
-pub(super) async fn unverified_with_tables(
+pub(super) async fn unverified(
     db: &PgPool,
     from: DateTime<Utc>,
-    use_new_tables: bool,
 ) -> Result<Vec<(String, Uuid)>, sqlx::Error> {
-    let table = if use_new_tables {
-        "careers"
-    } else {
-        "training_runs"
-    };
-    let sql = format!(
+    sqlx::query_as(
         r#"
         SELECT account_id, run_id
-        FROM {table}
+        FROM careers
         WHERE created_at >= $1
           AND (NOT signed OR log_verdict = 'failed' OR bot_verification = 'mismatch')
           AND (bot_verification <> 'verified' OR log_verdict = 'failed')
@@ -232,13 +222,12 @@ pub(super) async fn unverified_with_tables(
         ORDER BY created_at
         LIMIT $3
         "#,
-    );
-    sqlx::query_as(&sql)
-        .bind(from)
-        .bind(KEPT_DAYS as i32)
-        .bind(BATCH)
-        .fetch_all(db)
-        .await
+    )
+    .bind(from)
+    .bind(KEPT_DAYS as i32)
+    .bind(BATCH)
+    .fetch_all(db)
+    .await
 }
 
 #[cfg(test)]
@@ -249,14 +238,42 @@ mod tests {
     async fn open() -> TestSchema {
         let schema = TestSchema::create().await.unwrap();
         for sql in [
-            "CREATE TABLE training_runs ( \
-                 run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(), \
-                 name TEXT, account_id VARCHAR(255) NOT NULL DEFAULT '1', \
-                 bot_verification VARCHAR(16) NOT NULL DEFAULT 'unseen', \
-                 status VARCHAR(16) NOT NULL, \
-                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
-                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
+            "CREATE TABLE IF NOT EXISTS team_stadium (
+                 trainer_id VARCHAR(255), trained_chara_id INT, card_id BIGINT, scenario_id INT,
+                 speed INT, stamina INT, power INT, guts INT, wiz INT, rank_score INT
+             );",
+            include_str!("../../../migrations/20261202000001_add_companion_tables.sql"),
+            include_str!(
+                "../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+            ),
+            include_str!("../../../migrations/20261207030000_add_inventory_source.sql"),
+            include_str!("../../../migrations/20261223000000_cm_win_rates.sql"),
+            include_str!("../../../migrations/20261223000002_replay_overviews.sql"),
+            include_str!("../../../migrations/20261223000005_cm_mood_draws.sql"),
+            include_str!(
+                "../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+            ),
+            include_str!(
+                "../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+            ),
+            include_str!("../../../migrations/20261223010003_training_run_log_scores.sql"),
+            include_str!(
+                "../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+            ),
+            include_str!("../../../migrations/20261223020004_record_sharing.sql"),
+            include_str!("../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+            include_str!("../../../migrations/20261224000000_training_run_saved_turns.sql"),
+            include_str!("../../../migrations/20261225000000_bot_verified_runs.sql"),
+            include_str!("../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+            include_str!("../../../migrations/20261227000001_signed_companion_records.sql"),
             include_str!("../../../migrations/20261227100000_live_run_checks.sql"),
+            include_str!("../../../migrations/20261227110000_race_checks.sql"),
+            include_str!("../../../migrations/20261231000000_races_and_race_setups.sql"),
+            include_str!("../../../migrations/20261231010000_careers_and_career_checks.sql"),
+            include_str!(
+                "../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"
+            ),
+            "ALTER TABLE careers ADD COLUMN name TEXT;",
         ] {
             sqlx::raw_sql(sql).execute(&schema.db).await.unwrap();
         }
@@ -268,25 +285,29 @@ mod tests {
     async fn only_new_unverified_runs_are_removed() {
         let schema = open().await;
         sqlx::raw_sql(
-            "INSERT INTO training_runs (name, status, signed, log_verdict) VALUES \
-                 ('verified', 'completed', TRUE, 'passed'), \
-                 ('unchecked', 'completed', TRUE, 'incomplete'), \
-                 ('automatic', 'completed', TRUE, NULL), \
-                 ('failed', 'completed', TRUE, 'failed'), \
-                 ('old version', 'completed', FALSE, 'passed'), \
-                 ('old version, given up', 'abandoned', FALSE, NULL), \
-                 ('given up', 'abandoned', TRUE, NULL), \
-                 ('before the start', 'completed', FALSE, NULL); \
-             INSERT INTO training_runs (name, status, signed, log_verdict, bot_verification) VALUES \
-                 ('old version, seen by a bot', 'completed', FALSE, NULL, 'verified'), \
-                 ('failed, seen by a bot', 'completed', TRUE, 'failed', 'verified'), \
-                 ('other Uma on the server', 'completed', TRUE, 'passed', 'mismatch'); \
-             UPDATE training_runs SET received_at = received_at - INTERVAL '31 days', \
+            "INSERT INTO careers (name, account_id, scenario_id, run_mode, status, signed, log_verdict) VALUES \
+                 ('verified', '1', 1, 'manual', 'completed', TRUE, 'passed'), \
+                 ('unchecked', '1', 1, 'manual', 'completed', TRUE, 'incomplete'), \
+                 ('automatic', '1', 1, 'manual', 'completed', TRUE, NULL), \
+                 ('failed', '1', 1, 'manual', 'completed', TRUE, 'failed'), \
+                 ('old version', '1', 1, 'manual', 'completed', FALSE, 'passed'), \
+                 ('old version, given up', '1', 1, 'manual', 'abandoned', FALSE, NULL), \
+                 ('given up', '1', 1, 'manual', 'abandoned', TRUE, NULL), \
+                 ('before the start', '1', 1, 'manual', 'completed', FALSE, NULL); \
+             INSERT INTO careers (name, account_id, scenario_id, run_mode, status, signed, log_verdict) VALUES \
+                 ('old version, seen by a bot', '1', 1, 'manual', 'completed', FALSE, NULL), \
+                 ('failed, seen by a bot', '1', 1, 'manual', 'completed', TRUE, 'failed'), \
+                 ('other Uma on the server', '1', 1, 'manual', 'completed', TRUE, 'passed'); \
+             UPDATE careers SET bot_verification = 'verified' \
+                 WHERE name IN ('old version, seen by a bot', 'failed, seen by a bot'); \
+             UPDATE careers SET bot_verification = 'mismatch' \
+                 WHERE name = 'other Uma on the server'; \
+             UPDATE careers SET received_at = received_at - INTERVAL '31 days', \
                  created_at = created_at - INTERVAL '31 days', \
                  updated_at = updated_at - INTERVAL '31 days'; \
-             UPDATE training_runs SET created_at = NOW() - INTERVAL '90 days' \
+             UPDATE careers SET created_at = NOW() - INTERVAL '90 days' \
                  WHERE name = 'before the start'; \
-             INSERT INTO training_runs (name, status) VALUES ('new', 'completed')",
+             INSERT INTO careers (name, account_id, scenario_id, run_mode, status) VALUES ('new', '1', 1, 'manual', 'completed')",
         )
         .execute(&schema.db)
         .await
@@ -299,13 +320,12 @@ mod tests {
             .into_iter()
             .map(|(_, run_id)| run_id)
             .collect();
-        let names: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM training_runs WHERE run_id = ANY($1) ORDER BY name",
-        )
-        .bind(removed)
-        .fetch_all(&schema.db)
-        .await
-        .unwrap();
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM careers WHERE run_id = ANY($1) ORDER BY name")
+                .bind(removed)
+                .fetch_all(&schema.db)
+                .await
+                .unwrap();
         assert_eq!(
             names,
             [
@@ -327,7 +347,7 @@ mod tests {
             let db = schema.db.clone();
             async move {
                 sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-                    "SELECT received_at FROM training_runs WHERE run_id = $1",
+                    "SELECT received_at FROM careers WHERE run_id = $1",
                 )
                 .bind(run_id)
                 .fetch_one(&db)
@@ -338,7 +358,7 @@ mod tests {
         let update = |run_id: Uuid, status: &'static str| {
             let db = schema.db.clone();
             async move {
-                sqlx::query("UPDATE training_runs SET status = $2 WHERE run_id = $1")
+                sqlx::query("UPDATE careers SET status = $2 WHERE run_id = $1")
                     .bind(run_id)
                     .bind(status)
                     .execute(&db)
@@ -348,7 +368,7 @@ mod tests {
         };
 
         let run_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO training_runs (status) VALUES ('in_progress') RETURNING run_id",
+            "INSERT INTO careers (account_id, scenario_id, run_mode, status) VALUES ('1', 1, 'manual', 'in_progress') RETURNING run_id",
         )
         .fetch_one(&schema.db)
         .await

@@ -46,21 +46,14 @@ pub(super) async fn public_history(
 ) -> Result<Json<BTreeMap<String, Option<TurnLogPayload>>>, AppError> {
     super::profile_records::require_visible(&state.db, &account_id, "rolling_luck").await?;
     Ok(Json(
-        public_history_with_tables(
-            &state,
-            &account_id,
-            &query.ids,
-            career_reads::read_new_career_tables(),
-        )
-        .await?,
+        fetch_public_history(&state, &account_id, &query.ids).await?,
     ))
 }
 
-pub(super) async fn public_history_with_tables(
+pub(super) async fn fetch_public_history(
     state: &AppState,
     account_id: &str,
     ids_param: &str,
-    use_new_tables: bool,
 ) -> Result<BTreeMap<String, Option<TurnLogPayload>>, AppError> {
     let mut ids = BTreeSet::new();
     let mut uuids = Vec::new();
@@ -86,17 +79,17 @@ pub(super) async fn public_history_with_tables(
         }
     }
 
-    let entries: Vec<(TrainingRunRow, Option<String>)> = if use_new_tables {
-        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
-        let sql = format!(
-            "SELECT {cols} FROM careers r
-             LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
-             LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-             WHERE r.account_id = $1
-               AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
-               AND r.status = 'completed'
-               AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
-        );
+    let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+    let sql = format!(
+        "SELECT {cols} FROM careers r
+         LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
+         LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
+         WHERE r.account_id = $1
+           AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
+           AND r.status = 'completed'
+           AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
+    );
+    let entries: Vec<(TrainingRunRow, Option<String>)> =
         sqlx::query_as::<_, career_reads::CareerRow>(&sql)
             .bind(account_id)
             .bind(&uuids)
@@ -105,27 +98,7 @@ pub(super) async fn public_history_with_tables(
             .await?
             .into_iter()
             .map(career_reads::CareerRow::into_run_and_prefix)
-            .collect()
-    } else {
-        let sql = format!(
-            "SELECT r.* FROM training_runs r
-             LEFT JOIN user_privacy_settings p ON p.account_id = r.account_id
-             LEFT JOIN companion_sync_prefs s ON s.account_id = r.account_id
-             WHERE r.account_id = $1
-               AND (r.run_id = ANY($2::uuid[]) OR r.share_id = ANY($3::text[]))
-               AND r.status = 'completed'
-               AND {DISCOVERABLE_RUN} AND {IDENTIFIED_TRAINER} AND {FULL_REPLAY}",
-        );
-        sqlx::query_as::<_, TrainingRunRow>(&sql)
-            .bind(account_id)
-            .bind(&uuids)
-            .bind(&legacy_share_ids)
-            .fetch_all(&state.db)
-            .await?
-            .into_iter()
-            .map(|row| (row, None))
-            .collect()
-    };
+            .collect();
 
     if entries.is_empty() {
         return Ok(BTreeMap::new());
@@ -167,31 +140,22 @@ pub(super) async fn history(
     super::RecordsViewer(auth_user): super::RecordsViewer,
 ) -> Result<Json<BTreeMap<Uuid, Option<TurnLogPayload>>>, AppError> {
     require_owner(&state, &auth_user, &account_id).await?;
-    Ok(Json(
-        history_with_tables(
-            &state,
-            &account_id,
-            &query.ids,
-            career_reads::read_new_career_tables(),
-        )
-        .await?,
-    ))
+    Ok(Json(fetch_history(&state, &account_id, &query.ids).await?))
 }
 
-pub(super) async fn history_with_tables(
+pub(super) async fn fetch_history(
     state: &AppState,
     account_id: &str,
     ids_param: &str,
-    use_new_tables: bool,
 ) -> Result<BTreeMap<Uuid, Option<TurnLogPayload>>, AppError> {
     let ids = parse_ids(ids_param)?;
-    let entries: Vec<(TrainingRunRow, Option<String>)> = if use_new_tables {
-        let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
-        let sql = format!(
-            "SELECT {cols}
-             FROM careers r
-             WHERE r.account_id = $1 AND r.run_id = ANY($2) AND r.status = 'completed' AND r.has_turn_log"
-        );
+    let cols = career_reads::CAREER_ROW_SELECT_COLUMNS;
+    let sql = format!(
+        "SELECT {cols}
+         FROM careers r
+         WHERE r.account_id = $1 AND r.run_id = ANY($2) AND r.status = 'completed' AND r.has_turn_log"
+    );
+    let entries: Vec<(TrainingRunRow, Option<String>)> =
         sqlx::query_as::<_, career_reads::CareerRow>(&sql)
             .bind(account_id)
             .bind(&ids)
@@ -199,28 +163,7 @@ pub(super) async fn history_with_tables(
             .await?
             .into_iter()
             .map(career_reads::CareerRow::into_run_and_prefix)
-            .collect()
-    } else {
-        sqlx::query_as::<_, TrainingRunRow>(
-            r#"
-            SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, region,
-                   run_mode, status, has_turn_log, turn_count, last_turn,
-                   r2_key, r2_prefix, r2_turns_prefix, r2_log_key, r2_archived_key, r2_size_bytes,
-                   rank_score, luck_score, final_stats, deck, parents, sparks, summary_metrics,
-                   share_id, visibility, share_scope, redact_trainer,
-                   started_at, completed_at, created_at, updated_at
-            FROM training_runs
-            WHERE account_id = $1 AND run_id = ANY($2) AND status = 'completed' AND has_turn_log
-            "#,
-        )
-        .bind(account_id)
-        .bind(&ids)
-        .fetch_all(&state.db)
-        .await?
-        .into_iter()
-        .map(|row| (row, None))
-        .collect()
-    };
+            .collect();
     let r2 = state
         .r2
         .as_deref()

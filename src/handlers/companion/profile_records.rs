@@ -172,7 +172,7 @@ async fn pulls(
     Ok(Json(PullHistory { summary, pulls }))
 }
 
-#[derive(FromRow, Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq)]
 pub(super) struct SharedReplay {
     share_id: String,
     race_kind: String,
@@ -180,8 +180,6 @@ pub(super) struct SharedReplay {
     cm_id: Option<i32>,
     recorded_at: DateTime<Utc>,
     summary: Value,
-    #[serde(skip)]
-    owner_overview: Option<Value>,
 }
 
 #[derive(FromRow)]
@@ -261,82 +259,21 @@ fn replay_summary(summary: &Value, overview: Option<&Value>) -> Value {
     result
 }
 
-pub(super) async fn replays_with_tables(
+pub(super) async fn fetch_public_replays(
     db: &sqlx::PgPool,
     account: &str,
     race_kind: Option<&str>,
     cm_id: Option<i32>,
     limit: i64,
     offset: i64,
-    use_new_tables: bool,
 ) -> Result<Vec<SharedReplay>, AppError> {
-    if use_new_tables {
-        let rows = sqlx::query_as::<_, SharedRaceRow>(
-            "SELECT replay_id::text AS share_id, race_kind, race_id, cm_id, recorded_at,
-                    round_no, race_num, room_id, course_id, random_seed,
-                    has_overview, race_instance_id, distance, runner_count, won,
-                    best_rank, best_card_id, winner_card_id, margin_ms, average_finish_ms,
-                    lineup_card_ids, lineup_ranks, rounds, total_score, own_gates, extra
-             FROM races
-             WHERE account_id = $1 AND visibility = 'public' AND NOT redact_trainer
-               AND ($2::text IS NULL OR race_kind = $2)
-               AND ($3::int IS NULL OR cm_id = $3)
-             ORDER BY recorded_at DESC, replay_id LIMIT $4 OFFSET $5",
-        )
-        .bind(account)
-        .bind(race_kind)
-        .bind(cm_id)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(db)
-        .await?;
-
-        return Ok(rows
-            .into_iter()
-            .map(|row| {
-                let fields = super::race_storage::RaceRebuiltFields {
-                    cm_id: row.cm_id,
-                    round_no: row.round_no,
-                    race_num: row.race_num,
-                    room_id: row.room_id,
-                    course_id: row.course_id,
-                    random_seed: row.random_seed,
-                    has_overview: row.has_overview,
-                    race_instance_id: row.race_instance_id,
-                    distance: row.distance,
-                    runner_count: row.runner_count,
-                    won: row.won,
-                    best_rank: row.best_rank,
-                    best_card_id: row.best_card_id,
-                    winner_card_id: row.winner_card_id,
-                    margin_ms: row.margin_ms,
-                    average_finish_ms: row.average_finish_ms,
-                    lineup_card_ids: row.lineup_card_ids,
-                    lineup_ranks: row.lineup_ranks,
-                    rounds: row.rounds,
-                    total_score: row.total_score,
-                    own_gates: row.own_gates,
-                    extra: row.extra,
-                };
-                let raw_summary = super::race_storage::rebuild_summary(&fields);
-                let owner_overview = super::race_storage::rebuild_overview(&fields);
-                let summary = replay_summary(&raw_summary, owner_overview.as_ref());
-                SharedReplay {
-                    share_id: row.share_id,
-                    race_kind: row.race_kind,
-                    race_id: row.race_id,
-                    cm_id: row.cm_id,
-                    recorded_at: row.recorded_at,
-                    summary,
-                    owner_overview: None,
-                }
-            })
-            .collect());
-    }
-
-    let mut rows = sqlx::query_as::<_, SharedReplay>(
-        "SELECT replay_id::text AS share_id, race_kind, race_id, cm_id, recorded_at, summary, owner_overview
-         FROM race_replays
+    let rows = sqlx::query_as::<_, SharedRaceRow>(
+        "SELECT replay_id::text AS share_id, race_kind, race_id, cm_id, recorded_at,
+                round_no, race_num, room_id, course_id, random_seed,
+                has_overview, race_instance_id, distance, runner_count, won,
+                best_rank, best_card_id, winner_card_id, margin_ms, average_finish_ms,
+                lineup_card_ids, lineup_ranks, rounds, total_score, own_gates, extra
+         FROM races
          WHERE account_id = $1 AND visibility = 'public' AND NOT redact_trainer
            AND ($2::text IS NULL OR race_kind = $2)
            AND ($3::int IS NULL OR cm_id = $3)
@@ -350,12 +287,46 @@ pub(super) async fn replays_with_tables(
     .fetch_all(db)
     .await?;
 
-    for row in &mut rows {
-        row.summary = replay_summary(&row.summary, row.owner_overview.as_ref());
-        row.owner_overview = None;
-    }
-
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let fields = super::race_storage::RaceRebuiltFields {
+                cm_id: row.cm_id,
+                round_no: row.round_no,
+                race_num: row.race_num,
+                room_id: row.room_id,
+                course_id: row.course_id,
+                random_seed: row.random_seed,
+                has_overview: row.has_overview,
+                race_instance_id: row.race_instance_id,
+                distance: row.distance,
+                runner_count: row.runner_count,
+                won: row.won,
+                best_rank: row.best_rank,
+                best_card_id: row.best_card_id,
+                winner_card_id: row.winner_card_id,
+                margin_ms: row.margin_ms,
+                average_finish_ms: row.average_finish_ms,
+                lineup_card_ids: row.lineup_card_ids,
+                lineup_ranks: row.lineup_ranks,
+                rounds: row.rounds,
+                total_score: row.total_score,
+                own_gates: row.own_gates,
+                extra: row.extra,
+            };
+            let raw_summary = super::race_storage::rebuild_summary(&fields);
+            let owner_overview = super::race_storage::rebuild_overview(&fields);
+            let summary = replay_summary(&raw_summary, owner_overview.as_ref());
+            SharedReplay {
+                share_id: row.share_id,
+                race_kind: row.race_kind,
+                race_id: row.race_id,
+                cm_id: row.cm_id,
+                recorded_at: row.recorded_at,
+                summary,
+            }
+        })
+        .collect())
 }
 
 async fn replays(
@@ -365,14 +336,13 @@ async fn replays(
     Query(query): Query<ReplayListQuery>,
 ) -> Result<Json<Vec<SharedReplay>>, AppError> {
     require_visible(&state.db, &account, "replays").await?;
-    let rows = replays_with_tables(
+    let rows = fetch_public_replays(
         &state.db,
         &account,
         query.race_kind.as_deref(),
         query.cm_id,
         query.limit.unwrap_or(50).clamp(1, 200),
         query.offset.unwrap_or(0).max(0),
-        super::race_storage::read_new_race_tables(),
     )
     .await?;
 

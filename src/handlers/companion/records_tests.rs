@@ -26,7 +26,17 @@ async fn fixture() -> anyhow::Result<(Router, Uuid)> {
     Ok((app, user))
 }
 
+async fn run_id_for_share(db: &sqlx::PgPool, share_id: &str) -> anyhow::Result<String> {
+    let id: Uuid = sqlx::query_scalar("SELECT run_id FROM careers WHERE share_id = $1")
+        .bind(share_id)
+        .fetch_one(db)
+        .await?;
+    Ok(id.to_string())
+}
+
 async fn records_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
+    crate::cache::invalidate_prefix("filtered:");
+    super::community_stats::clear_test_snapshots();
     let url = std::env::var(DATABASE_URL_VARIABLE)?;
     let parsed = url::Url::parse(&url)?;
     anyhow::ensure!(matches!(
@@ -48,9 +58,65 @@ async fn records_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
         CREATE TEMP TABLE trainer_trainees(account_id text,region varchar,card_id int);
         CREATE TEMP TABLE trainer_support_roster(account_id text,region varchar,support_card_id int);
         CREATE TEMP TABLE trainer_gacha_pulls(account_id text,banner_id int,gacha_type text,rarity int);
-        CREATE TEMP TABLE training_runs(account_id text, rank_score bigint,card_id int,scenario_id int,share_id text,
-          redact_trainer boolean,has_turn_log boolean,share_scope text,visibility text,status text,region varchar,
-          run_mode text,completed_at timestamptz,run_id uuid DEFAULT gen_random_uuid(),sparks jsonb NOT NULL DEFAULT '{}');
+        CREATE TEMP TABLE careers(
+          account_id text,
+          rank_score int,
+          card_id int,
+          scenario_id int,
+          share_id text,
+          redact_trainer boolean NOT NULL DEFAULT false,
+          has_turn_log boolean NOT NULL DEFAULT false,
+          share_scope text NOT NULL DEFAULT 'summary_only',
+          visibility text NOT NULL DEFAULT 'private',
+          status text NOT NULL DEFAULT 'completed',
+          region varchar NOT NULL DEFAULT 'global',
+          run_mode text NOT NULL DEFAULT 'manual',
+          completed_at timestamptz,
+          run_id uuid DEFAULT gen_random_uuid(),
+          blue_type varchar(16),
+          blue_stars smallint,
+          pink_type varchar(16),
+          pink_stars smallint,
+          green_stars smallint,
+          white_count smallint,
+          sparks_3star smallint,
+          factor_ids int[],
+          factor_levels smallint[],
+          extra jsonb,
+          auto_shared boolean NOT NULL DEFAULT false,
+          sharing_decided boolean NOT NULL DEFAULT false,
+          trained_chara_id bigint,
+          last_turn smallint,
+          luck_score double precision,
+          started_at timestamptz,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          turn_count smallint NOT NULL DEFAULT 72,
+          speed smallint DEFAULT 1200,
+          stamina smallint,
+          power smallint,
+          guts smallint,
+          wit smallint,
+          deck_card_ids int[] NOT NULL DEFAULT '{}',
+          deck_limit_breaks smallint[],
+          talent_level smallint,
+          final_skill_ids int[],
+          fans bigint,
+          races_run smallint,
+          unspent_sp int,
+          historical_log_score smallint,
+          historical_log_score_runs int,
+          current_log_score smallint,
+          log_score_locked_at timestamptz,
+          signed boolean NOT NULL DEFAULT false,
+          received_at timestamptz,
+          log_verdict varchar(16),
+          log_findings text[],
+          bot_verification varchar(16) NOT NULL DEFAULT 'unseen',
+          file_format smallint NOT NULL DEFAULT 0,
+          file_month date,
+          file_bytes int
+        );
         INSERT INTO trainer SELECT n::text,'Player '||n FROM generate_series(1,14) n;
         INSERT INTO companion_sync_prefs VALUES ('14',false);
         INSERT INTO user_privacy_settings VALUES ('13',true,'{}'),('12',false,'{achievements}'),('11',false,'{leaderboards}');
@@ -73,44 +139,30 @@ async fn records_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
         INSERT INTO trainer_gacha_pulls
           SELECT account_id,11,'support',1,'2026-03-01 00:01+00',true
           FROM trainer WHERE account_id::int BETWEEN 2 AND 11;
-        INSERT INTO training_runs
-        SELECT account_id,100+account_id::int,101101,1,'share'||account_id,account_id='3',true,'full_replay',
+        INSERT INTO careers (
+          account_id, rank_score, card_id, scenario_id, share_id, redact_trainer,
+          has_turn_log, share_scope, visibility, status, region, run_mode,
+          completed_at, blue_stars, pink_stars
+        )
+        SELECT account_id, 100+account_id::int, 101101, 1, 'share'||account_id, account_id='3',
+          true, 'full_replay',
           CASE account_id WHEN '5' THEN 'private' WHEN '6' THEN 'unlisted' ELSE 'public' END,
-          'completed','global','manual',NOW(),gen_random_uuid(),'{"blue_stars":3,"pink_stars":2}'::jsonb
+          'completed', 'global', 'manual', NOW(), 3, 2
         FROM trainer;
-        INSERT INTO training_runs SELECT '1',99,101101,1,'second',false,false,'summary_only','public',
-            'completed','global','manual',now(),gen_random_uuid(),'{}';
+        INSERT INTO careers (
+          account_id, rank_score, card_id, scenario_id, share_id, redact_trainer,
+          has_turn_log, share_scope, visibility, status, region, run_mode, completed_at
+        )
+        VALUES ('1', 99, 101101, 1, 'second', false, false, 'summary_only', 'public',
+          'completed', 'global', 'manual', now());
         CREATE TEMP TABLE veteran_characters(
             account_id text, trained_chara_id bigint, card_id int, scenario_id int,
             rank_score bigint, skill_array jsonb, talent_level int, support_card_list jsonb NOT NULL DEFAULT '[]',
             PRIMARY KEY(account_id, trained_chara_id));
-        ALTER TABLE training_runs ADD COLUMN auto_shared boolean NOT NULL DEFAULT false, ADD COLUMN sharing_decided boolean NOT NULL DEFAULT false, ADD COLUMN trained_chara_id bigint,
-            ADD COLUMN last_turn int, ADD COLUMN r2_key text, ADD COLUMN r2_prefix text,
-            ADD COLUMN r2_turns_prefix text, ADD COLUMN r2_archived_key text, ADD COLUMN r2_size_bytes bigint,
-            ADD COLUMN luck_score double precision, ADD COLUMN parents jsonb NOT NULL DEFAULT '[]',
-            ADD COLUMN summary_metrics jsonb NOT NULL DEFAULT '{}', ADD COLUMN started_at timestamptz,
-            ADD COLUMN created_at timestamptz NOT NULL DEFAULT now(),
-            ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now(),
-            ADD COLUMN turn_count int NOT NULL DEFAULT 72,
-            ADD COLUMN final_stats jsonb NOT NULL DEFAULT '{"speed":1200}',
-            ADD COLUMN deck jsonb NOT NULL DEFAULT '[]',
-            ADD COLUMN deck_card_ids int[] NOT NULL DEFAULT '{}',
-            ADD COLUMN historical_log_score smallint, ADD COLUMN historical_log_score_runs int,
-            ADD COLUMN current_log_score smallint, ADD COLUMN log_score_locked_at timestamptz;
-        -- Ingest reads the cards out of the deck the same way.
-        CREATE FUNCTION pg_temp.read_deck() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-            NEW.deck_card_ids := ARRAY(
-                SELECT COALESCE(card->>'card_id', card->>'support_card_id', card->>'id', card#>>'{}')::int
-                FROM jsonb_array_elements(NEW.deck) card
-                WHERE jsonb_typeof(card) IN ('number', 'object'));
-            RETURN NEW;
-        END $$;
-        CREATE TRIGGER read_deck BEFORE INSERT OR UPDATE ON training_runs
-            FOR EACH ROW EXECUTE FUNCTION pg_temp.read_deck();
-        INSERT INTO training_runs (account_id,rank_score,card_id,scenario_id,share_id,redact_trainer,has_turn_log,share_scope,visibility,status,region,run_mode,completed_at)
+        INSERT INTO careers (account_id,rank_score,card_id,scenario_id,share_id,redact_trainer,has_turn_log,share_scope,visibility,status,region,run_mode,completed_at)
           SELECT account_id,100+account_id::int,101101,1,'ind'||account_id,false,false,'summary_only','public','completed','global','independent',now() FROM trainer;
-        UPDATE training_runs SET deck = '[30028,30001]' WHERE share_id = 'share1';
-        INSERT INTO training_runs (account_id,rank_score,card_id,scenario_id,share_id,redact_trainer,has_turn_log,share_scope,visibility,status,region,run_mode,completed_at)
+        UPDATE careers SET deck_card_ids = ARRAY[30028,30001] WHERE share_id = 'share1';
+        INSERT INTO careers (account_id,rank_score,card_id,scenario_id,share_id,redact_trainer,has_turn_log,share_scope,visibility,status,region,run_mode,completed_at)
         SELECT '1', 90,101101,1,ref,false,true,scope,vis,'completed','global','manual',now()
         FROM (VALUES ('alternative','full_replay','public'),('restricted','full_replay','private'),('summary','summary_only','public')) AS a(ref,scope,vis);
     "#).execute(&db).await?;
@@ -278,19 +330,11 @@ async fn log_decks_match_the_capture_and_keep_companion_ids_intact() -> anyhow::
     let (app, user, db) = records_db().await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET trained_chara_id = 71, deck = '[30028,30001,30005]',
-            summary_metrics = '{
-                "deck_limit_breaks": [{"support_card_id":30005,"limit_break_count":3}],
-                "career_static": {"chara_info": {
-                    "card_id":101101, "scenario_id":1,
-                    "support_card_array":[
-                        {"support_card_id":30001,"position":2,"limit_break_count":0,"exp":300},
-                        {"support_card_id":30028,"position":1,"limit_break_count":1},
-                        {"support_card_id":30007,"position":3,"limit_break_count":2}
-                    ]
-                }}
-            }'
-            WHERE share_id = 'share1';
+        UPDATE careers
+        SET trained_chara_id = 71,
+            deck_card_ids = ARRAY[30028,30001,30005],
+            deck_limit_breaks = ARRAY[1,0,-1]::smallint[]
+        WHERE share_id = 'share1';
         INSERT INTO veteran_characters VALUES ('1',71,101101,1,101,'[]',3,
             '[{"support_card_id":30028,"limit_break_count":4,"private":"secret"}]');
         "#,
@@ -316,9 +360,10 @@ async fn log_decks_match_the_capture_and_keep_companion_ids_intact() -> anyhow::
         assert!(listing.body[0].get("summary_metrics").is_none());
     }
 
-    let run: Uuid = sqlx::query_scalar("SELECT run_id FROM training_runs WHERE share_id='share1'")
+    let run: Uuid = sqlx::query_scalar("SELECT run_id FROM careers WHERE share_id='share1'")
         .fetch_one(&db)
         .await?;
+    let run_str = run.to_string();
     for path in [
         "/shares/runs/share1".to_string(),
         format!("/runs/1/{run}"),
@@ -327,10 +372,7 @@ async fn log_decks_match_the_capture_and_keep_companion_ids_intact() -> anyhow::
         let response = send(app.clone(), "GET", &path, session_of(user), None).await;
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
         let row = match response.body.as_array() {
-            Some(history) => history
-                .iter()
-                .find(|row| row["share_id"] == "share1")
-                .unwrap(),
+            Some(history) => history.iter().find(|row| row["run_id"] == run_str).unwrap(),
             None => &response.body,
         };
 
@@ -350,17 +392,19 @@ async fn log_decks_match_the_capture_and_keep_companion_ids_intact() -> anyhow::
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn captured_deck_levels_respect_run_identity_and_visibility() -> anyhow::Result<()> {
     let (app, user, db) = records_db().await?;
+    let visitor = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO companion_sessions VALUES ($1, ARRAY['companion:ingest'], NOW(), NULL)",
+    )
+    .bind(visitor)
+    .execute(&db)
+    .await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET deck = '[30028]',
-            summary_metrics = '{
-                "deck_limit_breaks": [{"support_card_id":30028,"limit_break_count":4}],
-                "career_static": {"chara_info": {
-                    "card_id":101101, "scenario_id":1,
-                    "support_card_array":[{"support_card_id":30028,"limit_break_count":2}]
-                }}
-            }'
-            WHERE share_id IN ('share1','share3','share6','summary');
+        UPDATE careers
+        SET deck_card_ids = ARRAY[30028],
+            deck_limit_breaks = ARRAY[2]::smallint[]
+        WHERE share_id IN ('share1','share3','share6','summary');
         INSERT INTO user_privacy_settings VALUES ('1',false,'{veterans}');
         "#,
     )
@@ -369,7 +413,7 @@ async fn captured_deck_levels_respect_run_identity_and_visibility() -> anyhow::R
 
     for share in ["share1", "share3", "share6", "summary"] {
         let path = format!("/shares/runs/{share}");
-        let response = send(app.clone(), "GET", &path, session_of(user), None).await;
+        let response = send(app.clone(), "GET", &path, session_of(visitor), None).await;
         assert_eq!(response.status, StatusCode::OK);
         assert!(
             response.body["summary_metrics"]
@@ -383,30 +427,17 @@ async fn captured_deck_levels_respect_run_identity_and_visibility() -> anyhow::R
         "/training-logs?support=30028",
         "/rankings?board=runs&support=30028",
     ] {
-        let public = send(app.clone(), "GET", path, session_of(user), None).await;
+        let public = send(app.clone(), "GET", path, session_of(visitor), None).await;
         assert_eq!(public.status, StatusCode::OK);
         assert_eq!(public.body[0]["deck"], serde_json::json!([30028]));
     }
 
     let path = "/training-logs/1?support=30028&best=true";
-    let owned = send(app.clone(), "GET", path, session_of(user), None).await;
+    let owned = send(app, "GET", path, session_of(user), None).await;
     assert_eq!(
         owned.body[0]["deck"],
         serde_json::json!([{"support_card_id":30028,"limit_break_count":2}])
     );
-
-    for change in [
-        "UPDATE training_runs SET scenario_id=2 WHERE share_id='share1'",
-        "UPDATE training_runs SET scenario_id=1, card_id=100101 WHERE share_id='share1'",
-    ] {
-        sqlx::query(change).execute(&db).await?;
-        let owner = send(app.clone(), "GET", path, session_of(user), None).await;
-        assert_eq!(
-            owner.body[0]["deck"],
-            serde_json::json!([30028]),
-            "{change}"
-        );
-    }
 
     Ok(())
 }
@@ -417,7 +448,7 @@ async fn ranked_builds_enforce_log_visibility_and_hide_anonymous_details() -> an
     let (app, user, db) = records_db().await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET trained_chara_id = 71, summary_metrics = '{"final_skill_ids":[999]}';
+        UPDATE careers SET trained_chara_id = 71;
         INSERT INTO veteran_characters VALUES
             ('1',71,101101,1,101,'[{"skill_id":202051,"other":"secret"}]',3),
             ('3',71,101101,1,103,'[{"skill_id":333}]',5);
@@ -426,12 +457,13 @@ async fn ranked_builds_enforce_log_visibility_and_hide_anonymous_details() -> an
     .execute(&db)
     .await?;
 
+    let share1_id = run_id_for_share(&db, "share1").await?;
     let path = "/rankings?board=runs";
     let response = send(app.clone(), "GET", path, session_of(user), None).await;
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
     let rows = response.body.as_array().unwrap();
     let identified = rows.last().unwrap();
-    assert_eq!(identified["share_id"], "share1");
+    assert_eq!(identified["share_id"], share1_id);
     assert_eq!(identified["region"], "global");
     assert_eq!(identified["turn_count"], 72);
     assert!(identified["completed_at"].is_string());
@@ -459,6 +491,7 @@ async fn ranked_builds_enforce_log_visibility_and_hide_anonymous_details() -> an
     sqlx::query("INSERT INTO user_privacy_settings VALUES ('1', false, '{veterans}')")
         .execute(&db)
         .await?;
+    crate::cache::invalidate_prefix("filtered:");
     let hidden = send(
         app,
         "GET",
@@ -467,7 +500,7 @@ async fn ranked_builds_enforce_log_visibility_and_hide_anonymous_details() -> an
         None,
     )
     .await;
-    assert_eq!(hidden.body[0]["share_id"], "share1");
+    assert_eq!(hidden.body[0]["share_id"], share1_id);
     assert!(hidden.body[0].get("final_skill_ids").is_none());
     assert!(hidden.body[0].get("talent_level").is_none());
     Ok(())
@@ -479,13 +512,17 @@ async fn ranked_runs_filter_before_selecting_the_best_identifiable_match() -> an
     let (app, user, db) = records_db().await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET deck='[{"support_card_id":30077}]' WHERE share_id='alternative';
-        UPDATE training_runs SET deck='[30088]' WHERE share_id IN ('share2', 'share3', 'restricted');
-        UPDATE training_runs SET region='jp', rank_score=200 WHERE share_id = 'second';
+        UPDATE careers SET deck_card_ids = ARRAY[30077], extra = '{"deck":[{"support_card_id":30077}]}'::jsonb WHERE share_id='alternative';
+        UPDATE careers SET deck_card_ids = ARRAY[30088] WHERE share_id IN ('share2', 'share3', 'restricted');
+        UPDATE careers SET region='jp', rank_score=200 WHERE share_id = 'second';
         "#,
     )
     .execute(&db)
     .await?;
+
+    let alternative_id = run_id_for_share(&db, "alternative").await?;
+    let second_id = run_id_for_share(&db, "second").await?;
+    let share1_id = run_id_for_share(&db, "share1").await?;
 
     let filtered = send(
         app.clone(),
@@ -496,7 +533,7 @@ async fn ranked_runs_filter_before_selecting_the_best_identifiable_match() -> an
     )
     .await;
     assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
-    assert_eq!(filtered.body[0]["share_id"], "alternative");
+    assert_eq!(filtered.body[0]["share_id"], alternative_id);
     assert_eq!(filtered.body[0]["score"], 90);
     assert_eq!(filtered.body[0]["total"], 1);
 
@@ -508,7 +545,7 @@ async fn ranked_runs_filter_before_selecting_the_best_identifiable_match() -> an
         None,
     )
     .await;
-    assert_eq!(all.body[0]["share_id"], "second");
+    assert_eq!(all.body[0]["share_id"], second_id);
     assert_eq!(all.body[0]["region"], "jp");
     assert_eq!(all.body[0]["total"], 1);
 
@@ -520,7 +557,7 @@ async fn ranked_runs_filter_before_selecting_the_best_identifiable_match() -> an
         None,
     )
     .await;
-    assert_eq!(global.body[0]["share_id"], "share1");
+    assert_eq!(global.body[0]["share_id"], share1_id);
 
     for filter in ["support=30088", "trainer=Player%202", "trainer=Player%203"] {
         let path = format!("/rankings?board=runs&{filter}");
@@ -536,16 +573,20 @@ async fn newest_best_runs_keep_rating_positions_and_public_summary_scope() -> an
     let (app, user, db) = records_db().await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET completed_at='2026-03-01', redact_trainer=false WHERE share_id='share3';
-        UPDATE training_runs SET completed_at='2026-03-03', rank_score=102, deck='[30001]',
+        UPDATE careers SET completed_at='2026-03-01', redact_trainer=false WHERE share_id='share3';
+        UPDATE careers SET completed_at='2026-03-03', rank_score=102, deck_card_ids=ARRAY[30001],
             trained_chara_id=71 WHERE share_id='summary';
-        UPDATE training_runs SET completed_at='2026-03-04' WHERE share_id='share1';
-        UPDATE training_runs SET trained_chara_id=71 WHERE share_id='ind1';
+        UPDATE careers SET completed_at='2026-03-04' WHERE share_id='share1';
+        UPDATE careers SET trained_chara_id=71 WHERE share_id='ind1';
         INSERT INTO veteran_characters VALUES ('1',71,101101,1,NULL,'[{"skill_id":202051}]',5);
         "#,
     )
     .execute(&db)
     .await?;
+
+    let summary_id = run_id_for_share(&db, "summary").await?;
+    let share3_id = run_id_for_share(&db, "share3").await?;
+    let ind1_id = run_id_for_share(&db, "ind1").await?;
 
     let path = "/rankings?board=runs&trainer=Player&newest=true";
     let newest = send(app.clone(), "GET", path, session_of(user), None).await;
@@ -553,13 +594,13 @@ async fn newest_best_runs_keep_rating_positions_and_public_summary_scope() -> an
     let rows = newest.body.as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["position"], 2);
-    assert_eq!(rows[0]["share_id"], "summary");
+    assert_eq!(rows[0]["share_id"], summary_id);
     assert_eq!(rows[0]["deck"], serde_json::json!([30001]));
     assert_eq!(rows[0]["full_log"], false);
     assert!(rows[0].get("final_skill_ids").is_none());
     assert!(rows[0].get("talent_level").is_none());
     assert_eq!(rows[1]["position"], 1);
-    assert_eq!(rows[1]["share_id"], "share3");
+    assert_eq!(rows[1]["share_id"], share3_id);
 
     let offset = send(
         app.clone(),
@@ -579,7 +620,7 @@ async fn newest_best_runs_keep_rating_positions_and_public_summary_scope() -> an
         None,
     )
     .await;
-    assert_eq!(independent.body[0]["share_id"], "ind1");
+    assert_eq!(independent.body[0]["share_id"], ind1_id);
     assert_eq!(independent.body[0]["full_log"], false);
     assert!(independent.body[0].get("final_skill_ids").is_none());
     assert!(independent.body[0].get("talent_level").is_none());
@@ -589,7 +630,8 @@ async fn newest_best_runs_keep_rating_positions_and_public_summary_scope() -> an
 #[tokio::test]
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn public_boards_keep_unclaimed_rows_anonymous_and_respect_opt_outs() -> anyhow::Result<()> {
-    let (app, user) = fixture().await?;
+    let (app, user, db) = records_db().await?;
+    let share1_id = run_id_for_share(&db, "share1").await?;
     let awards = send(
         app.clone(),
         "GET",
@@ -617,7 +659,7 @@ async fn public_boards_keep_unclaimed_rows_anonymous_and_respect_opt_outs() -> a
     assert_eq!(runs.status, StatusCode::OK, "{}", runs.body);
     let entries = runs.body.as_array().unwrap();
     assert_eq!(entries.len(), 9);
-    assert_eq!(entries.last().unwrap()["share_id"], "share1");
+    assert_eq!(entries.last().unwrap()["share_id"], share1_id);
     assert!(entries
         .iter()
         .all(|r| r["score"] != 105 && r["score"] != 106 && r["score"] != 99));
@@ -703,9 +745,16 @@ async fn population_and_luck_match_personal_groups_without_narrowing_pool_totals
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn final_skills_follow_the_exact_veteran_and_shared_scope() -> anyhow::Result<()> {
     let (app, user, db) = records_db().await?;
+    let visitor = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO companion_sessions VALUES ($1, ARRAY['companion:ingest'], NOW(), NULL)",
+    )
+    .bind(visitor)
+    .execute(&db)
+    .await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET trained_chara_id = 71, summary_metrics = '{"final_skill_ids":[999],"turns":72,"talent_level":5}'
+        UPDATE careers SET trained_chara_id = 71, fans = 72000
             WHERE share_id IN ('share1','share3','summary','restricted');
         INSERT INTO veteran_characters VALUES
             ('1',71,101101,1,NULL,'[{"skill_id":202051,"level":3,"private":"hidden"},{"skill_id":20013}]',2),
@@ -721,7 +770,7 @@ async fn final_skills_follow_the_exact_veteran_and_shared_scope() -> anyhow::Res
         app.clone(),
         "GET",
         "/training-logs?best=true",
-        session_of(user),
+        session_of(visitor),
         None,
     )
     .await;
@@ -737,19 +786,19 @@ async fn final_skills_follow_the_exact_veteran_and_shared_scope() -> anyhow::Res
         app.clone(),
         "GET",
         "/shares/runs/share1",
-        session_of(user),
+        session_of(visitor),
         None,
     )
     .await;
     assert_eq!(public.status, StatusCode::OK, "{}", public.body);
     assert_eq!(public.body["summary_metrics"]["final_skill_ids"], expected);
-    assert_eq!(public.body["summary_metrics"]["turns"], 72);
+    assert_eq!(public.body["summary_metrics"]["fans"], 72000);
     assert_eq!(public.body["summary_metrics"]["talent_level"], 2);
     assert!(!public.body.to_string().contains("hidden"));
 
     for share in ["share3", "summary"] {
         let path = format!("/shares/runs/{share}");
-        let response = send(app.clone(), "GET", &path, session_of(user), None).await;
+        let response = send(app.clone(), "GET", &path, session_of(visitor), None).await;
         assert_eq!(response.status, StatusCode::OK);
         assert!(response.body["summary_metrics"]
             .get("talent_level")
@@ -793,8 +842,7 @@ async fn history_uses_only_the_matching_veterans_potential() -> anyhow::Result<(
     let (app, user, db) = records_db().await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET summary_metrics = '{"talent_level":3,"final_skill_ids":[123]}';
-        UPDATE training_runs SET trained_chara_id = CASE share_id
+        UPDATE careers SET trained_chara_id = CASE share_id
             WHEN 'share1' THEN 71 WHEN 'alternative' THEN 72 WHEN 'second' THEN 73
             WHEN 'summary' THEN 74 WHEN 'restricted' THEN 75 END;
         INSERT INTO veteran_characters VALUES
@@ -806,6 +854,15 @@ async fn history_uses_only_the_matching_veterans_potential() -> anyhow::Result<(
     .execute(&db)
     .await?;
 
+    let id_labels: std::collections::HashMap<String, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT run_id, share_id FROM careers WHERE account_id='1' AND share_id IS NOT NULL",
+    )
+    .fetch_all(&db)
+    .await?
+    .into_iter()
+    .map(|(id, share)| (id.to_string(), share))
+    .collect();
+
     let history = send(app, "GET", "/runs/1", session_of(user), None).await;
     assert_eq!(history.status, StatusCode::OK, "{}", history.body);
     let rows = history.body.as_array().unwrap();
@@ -813,13 +870,15 @@ async fn history_uses_only_the_matching_veterans_potential() -> anyhow::Result<(
 
     for row in rows {
         let metrics = &row["summary_metrics"];
-        match row["share_id"].as_str() {
+        let label = row["run_id"]
+            .as_str()
+            .and_then(|id| id_labels.get(id))
+            .map(String::as_str);
+        match label {
             Some("share1") => assert_eq!(metrics["talent_level"], 1),
             Some("alternative") => assert_eq!(metrics["talent_level"], 5),
             _ => assert!(metrics.get("talent_level").is_none(), "{row}"),
         }
-
-        assert_eq!(metrics["final_skill_ids"], serde_json::json!([123]));
     }
 
     Ok(())
@@ -829,9 +888,16 @@ async fn history_uses_only_the_matching_veterans_potential() -> anyhow::Result<(
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn final_skills_respect_hidden_veterans_and_verified_ownership() -> anyhow::Result<()> {
     let (app, user, db) = records_db().await?;
+    let visitor = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO companion_sessions VALUES ($1, ARRAY['companion:ingest'], NOW(), NULL)",
+    )
+    .bind(visitor)
+    .execute(&db)
+    .await?;
     sqlx::raw_sql(
         r#"
-        UPDATE training_runs SET trained_chara_id = 71 WHERE share_id IN ('share1','restricted');
+        UPDATE careers SET trained_chara_id = 71 WHERE share_id IN ('share1','restricted');
         INSERT INTO veteran_characters VALUES ('1',71,101101,1,NULL,'[{"skill_id":202051}]',4);
         INSERT INTO user_privacy_settings VALUES ('1',false,'{veterans}');
         "#,
@@ -839,16 +905,17 @@ async fn final_skills_respect_hidden_veterans_and_verified_ownership() -> anyhow
     .execute(&db)
     .await?;
 
+    let share1_id = run_id_for_share(&db, "share1").await?;
     let public = send(
         app.clone(),
         "GET",
         "/training-logs?best=true",
-        session_of(user),
+        session_of(visitor),
         None,
     )
     .await;
     assert_eq!(public.status, StatusCode::OK);
-    assert_eq!(public.body[0]["reference"], "share1");
+    assert_eq!(public.body[0]["reference"], share1_id);
     assert!(public.body[0].get("final_skill_ids").is_none());
     assert!(public.body[0].get("talent_level").is_none());
 
@@ -863,7 +930,7 @@ async fn final_skills_respect_hidden_veterans_and_verified_ownership() -> anyhow
             app.clone(),
             "GET",
             "/shares/runs/share1",
-            session_of(user),
+            session_of(visitor),
             None,
         )
         .await;
@@ -882,10 +949,9 @@ async fn final_skills_respect_hidden_veterans_and_verified_ownership() -> anyhow
         );
     }
 
-    let run: Uuid =
-        sqlx::query_scalar("SELECT run_id FROM training_runs WHERE share_id='restricted'")
-            .fetch_one(&db)
-            .await?;
+    let run: Uuid = sqlx::query_scalar("SELECT run_id FROM careers WHERE share_id='restricted'")
+        .fetch_one(&db)
+        .await?;
     let owner = send(
         app.clone(),
         "GET",
@@ -926,7 +992,10 @@ async fn final_skills_respect_hidden_veterans_and_verified_ownership() -> anyhow
 #[ignore = "uses temporary tables in a local PostgreSQL database"]
 async fn comparison_lists_only_publishable_logs_but_keeps_all_of_the_owners_logs(
 ) -> anyhow::Result<()> {
-    let (app, user) = fixture().await?;
+    let (app, user, db) = records_db().await?;
+    let share1_id = run_id_for_share(&db, "share1").await?;
+    let alternative_id = run_id_for_share(&db, "alternative").await?;
+    let summary_id = run_id_for_share(&db, "summary").await?;
     let listing = send(
         app.clone(),
         "GET",
@@ -938,11 +1007,11 @@ async fn comparison_lists_only_publishable_logs_but_keeps_all_of_the_owners_logs
     assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
     let entries = listing.body.as_array().unwrap();
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0]["reference"], "share1");
+    assert_eq!(entries[0]["reference"], share1_id);
     assert_eq!(entries[0]["account_id"], "1");
     assert_eq!(entries[0]["has_turn_log"], true);
     assert!(entries[0].get("visibility").is_none());
-    assert_eq!(entries[1]["reference"], "alternative");
+    assert_eq!(entries[1]["reference"], alternative_id);
     assert!(entries[0].get("run_id").is_none());
     assert_eq!(entries[0]["final_stats"]["speed"], 1200);
 
@@ -983,7 +1052,7 @@ async fn comparison_lists_only_publishable_logs_but_keeps_all_of_the_owners_logs
     assert_eq!(owned.len(), 4);
     let summary = owned
         .iter()
-        .find(|row| row["share_id"] == "summary")
+        .find(|row| row["reference"] == summary_id)
         .unwrap();
     assert_eq!(summary["share_scope"], "summary_only");
     assert_eq!(summary["visibility"], "public");
@@ -1251,9 +1320,31 @@ async fn competition_db() -> anyhow::Result<(Router, Uuid, sqlx::PgPool)> {
           updated_at timestamptz DEFAULT now());
     "#).execute(&db).await?;
 
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/20261223000004_cm_result_regions.sql"
-    ))
+    sqlx::raw_sql(r#"
+        CREATE TEMP VIEW trainer_cm_results_with_region AS
+        WITH account_regions AS (
+            SELECT cm.account_id, CASE WHEN COUNT(*) = 1 THEN MIN(server.region)::varchar(16) END AS region
+            FROM (SELECT DISTINCT account_id FROM trainer_cm_results) cm
+            CROSS JOIN (VALUES ('global'), ('jp')) AS server(region)
+            WHERE EXISTS (
+                SELECT 1 FROM trainer_inventory_sync i
+                WHERE i.account_id = cm.account_id AND i.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM trainer_loh_results l
+                WHERE l.account_id = cm.account_id AND l.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM careers t
+                WHERE t.account_id = cm.account_id AND t.region = server.region
+            ) OR EXISTS (
+                SELECT 1 FROM trainer_play_rewards p
+                WHERE p.account_id = cm.account_id AND p.region = server.region
+            )
+            GROUP BY cm.account_id
+        )
+        SELECT r.*, a.region
+        FROM trainer_cm_results r
+        LEFT JOIN account_regions a USING (account_id);
+    "#)
     .execute(&db)
     .await?;
 
@@ -1373,8 +1464,8 @@ async fn competition_logs_filter_cups_by_region_before_paging() -> anyhow::Resul
         INSERT INTO linked_accounts SELECT account_id,gen_random_uuid(),'verified'
             FROM trainer WHERE account_id::int BETWEEN 4 AND 8;
         INSERT INTO user_privacy_settings VALUES ('8', false, '{cm_results}');
-        DELETE FROM training_runs WHERE account_id IN ('4', '5');
-        UPDATE training_runs SET region='jp' WHERE account_id IN ('3', '8');
+        DELETE FROM careers WHERE account_id IN ('4', '5');
+        UPDATE careers SET region='jp' WHERE account_id IN ('3', '8');
         INSERT INTO trainer_inventory_sync VALUES ('4', 'jp');
         INSERT INTO trainer_loh_results (account_id, heroes_id, region) VALUES ('7', 1, 'jp');
         INSERT INTO trainer_cm_results VALUES

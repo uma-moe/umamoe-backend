@@ -196,8 +196,8 @@ pub(super) fn extract_setup_from_frame(
 async fn has_due_non_career_replays(db: &PgPool) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (
-             SELECT 1 FROM race_replays
-             WHERE (owner_overview IS NULL OR (sim_status = 'pending' AND r2_key IS NOT NULL))
+             SELECT 1 FROM races
+             WHERE (NOT has_overview OR (sim_status = 'pending' AND recording_key IS NOT NULL))
                AND overview_due <= NOW()
          )",
     )
@@ -1461,6 +1461,10 @@ mod tests {
         let db = &schema.db;
         let migration = include_str!("../../../migrations/20261231030000_career_races.sql");
         for sql in [
+            "CREATE TABLE IF NOT EXISTS team_stadium (
+                 trainer_id VARCHAR(255), trained_chara_id INT, card_id BIGINT, scenario_id INT,
+                 speed INT, stamina INT, power INT, guts INT, wiz INT, rank_score INT
+             );",
             include_str!("../../../migrations/20261202000001_add_companion_tables.sql"),
             include_str!(
                 "../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
@@ -1479,14 +1483,26 @@ mod tests {
             include_str!(
                 "../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
             ),
+            include_str!("../../../migrations/20261223010003_training_run_log_scores.sql"),
             include_str!(
                 "../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
             ),
             include_str!("../../../migrations/20261223020004_record_sharing.sql"),
             include_str!("../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+            include_str!("../../../migrations/20261224000000_training_run_saved_turns.sql"),
+            include_str!("../../../migrations/20261225000000_bot_verified_runs.sql"),
+            include_str!("../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+            include_str!("../../../migrations/20261227000001_signed_companion_records.sql"),
+            include_str!("../../../migrations/20261227100000_live_run_checks.sql"),
+            include_str!("../../../migrations/20261227110000_race_checks.sql"),
+            include_str!("../../../migrations/20261231000000_races_and_race_setups.sql"),
+            include_str!("../../../migrations/20261231010000_careers_and_career_checks.sql"),
             migration,
             migration,
             include_str!("../../../migrations/20270101000000_widen_sim_engine_build.sql"),
+            include_str!(
+                "../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"
+            ),
         ] {
             sqlx::raw_sql(sql).execute(db).await?;
         }

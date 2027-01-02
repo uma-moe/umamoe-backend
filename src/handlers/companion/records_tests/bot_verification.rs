@@ -4,36 +4,51 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const MIGRATION: &str = include_str!("../../../../migrations/20261225000000_bot_verified_runs.sql");
-const BACKFILL: &str =
-    include_str!("../../../../migrations/20261225000001_backfill_bot_verified_runs.sql");
+const CUTOVER_MIGRATION: &str =
+    include_str!("../../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql");
 
-/// The run tables before this feature, plus the two tables only the workers write.
-async fn before_migration() -> anyhow::Result<TestSchema> {
+async fn fixture() -> anyhow::Result<TestSchema> {
     let schema = TestSchema::create().await?;
     for sql in [
-        include_str!("../../../../migrations/20261202000001_add_companion_tables.sql"),
-        include_str!("../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"),
-        include_str!("../../../../migrations/20261223020004_record_sharing.sql"),
-        "ALTER TABLE training_runs
-             ADD COLUMN speed SMALLINT, ADD COLUMN stamina SMALLINT, ADD COLUMN power SMALLINT,
-             ADD COLUMN guts SMALLINT, ADD COLUMN wit SMALLINT;
-         CREATE TABLE team_stadium (
+        "CREATE TABLE team_stadium (
              trainer_id varchar(255), trained_chara_id int, card_id bigint, scenario_id int,
              speed int, stamina int, power int, guts int, wiz int, rank_score int);
          CREATE TABLE roombot_lobby_trained_charas (
              viewer_id bigint, trained_chara_id bigint, trained_chara jsonb);
          INSERT INTO team_stadium VALUES ('42', 7, 100101, 4, 1200, 800, 1000, 400, 1100, 15000);",
+        include_str!("../../../../migrations/20261202000001_add_companion_tables.sql"),
+        include_str!(
+            "../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+        ),
+        include_str!("../../../../migrations/20261207030000_add_inventory_source.sql"),
+        include_str!("../../../../migrations/20261223000000_cm_win_rates.sql"),
+        include_str!("../../../../migrations/20261223000002_replay_overviews.sql"),
+        include_str!("../../../../migrations/20261223000005_cm_mood_draws.sql"),
+        include_str!(
+            "../../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+        ),
+        include_str!("../../../../migrations/20261223010003_training_run_log_scores.sql"),
+        include_str!(
+            "../../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+        ),
+        include_str!("../../../../migrations/20261223020004_record_sharing.sql"),
+        include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+        include_str!("../../../../migrations/20261224000000_training_run_saved_turns.sql"),
+        include_str!("../../../../migrations/20261225000000_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261227000001_signed_companion_records.sql"),
+        include_str!("../../../../migrations/20261227100000_live_run_checks.sql"),
+        include_str!("../../../../migrations/20261227110000_race_checks.sql"),
+        include_str!("../../../../migrations/20261231000000_races_and_race_setups.sql"),
+        include_str!("../../../../migrations/20261231010000_careers_and_career_checks.sql"),
+        CUTOVER_MIGRATION,
+        CUTOVER_MIGRATION,
     ] {
         sqlx::raw_sql(sql).execute(&schema.db).await?;
     }
-    Ok(schema)
-}
-
-async fn fixture() -> anyhow::Result<TestSchema> {
-    let schema = before_migration().await?;
-    sqlx::raw_sql(MIGRATION).execute(&schema.db).await?;
-    sqlx::raw_sql(BACKFILL).execute(&schema.db).await?;
     Ok(schema)
 }
 
@@ -43,10 +58,9 @@ struct Run {
     region: &'static str,
     veteran: i64,
     speed: i16,
-    rank_score: Option<i64>,
+    rank_score: Option<i32>,
 }
 
-/// The same values as the team_stadium row in the fixture.
 fn honest_run() -> Run {
     Run {
         id: Uuid::new_v4(),
@@ -57,12 +71,11 @@ fn honest_run() -> Run {
     }
 }
 
-// Match ingest's INSERT ... ON CONFLICT path.
 async fn upload(db: &PgPool, run: &Run) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO training_runs(run_id,account_id,region,trained_chara_id,card_id,scenario_id,
-            run_mode,status,speed,stamina,power,guts,wit,rank_score)
-         VALUES($1,'42',$2,$3,100101,4,'independent','completed',$4,800,1000,400,1100,$5)
+        "INSERT INTO careers(run_id, account_id, region, trained_chara_id, card_id, scenario_id,
+            run_mode, status, speed, stamina, power, guts, wit, rank_score)
+         VALUES($1, '42', $2, $3, 100101, 4, 'independent', 'completed', $4, 800, 1000, 400, 1100, $5)
          ON CONFLICT (run_id) DO UPDATE SET region=EXCLUDED.region, speed=EXCLUDED.speed,
             trained_chara_id=EXCLUDED.trained_chara_id, rank_score=EXCLUDED.rank_score",
     )
@@ -77,7 +90,7 @@ async fn upload(db: &PgPool, run: &Run) -> sqlx::Result<()> {
 }
 
 async fn status(db: &PgPool, run: &Run) -> sqlx::Result<String> {
-    sqlx::query_scalar("SELECT bot_verification FROM training_runs WHERE run_id=$1")
+    sqlx::query_scalar("SELECT bot_verification FROM careers WHERE run_id=$1")
         .bind(run.id)
         .fetch_one(db)
         .await
@@ -98,6 +111,47 @@ async fn bot_reads(db: &PgPool, veterans: Value) -> sqlx::Result<i64> {
         .bind(veterans)
         .fetch_one(db)
         .await
+}
+
+#[tokio::test]
+#[ignore = "uses a disposable schema in a local PostgreSQL database"]
+async fn bot_triggers_preserve_security_definer_and_detach_from_legacy_tables() -> anyhow::Result<()>
+{
+    let schema = fixture().await?;
+    let db = &schema.db;
+
+    for fn_name in ["set_run_bot_verification", "count_run_mismatch"] {
+        let (secdef, config): (bool, Option<Vec<String>>) = sqlx::query_as(
+            "SELECT p.prosecdef, p.proconfig
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = current_schema() AND p.proname = $1",
+        )
+        .bind(fn_name)
+        .fetch_one(db)
+        .await?;
+        assert!(secdef, "{fn_name} must be SECURITY DEFINER");
+        let has_search_path = config
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| entry.starts_with("search_path="));
+        assert!(has_search_path, "{fn_name} must pin search_path");
+    }
+
+    let legacy_triggers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema()
+           AND c.relname IN ('training_runs', 'race_replays')
+           AND NOT t.tgisinternal",
+    )
+    .fetch_one(db)
+    .await?;
+    assert_eq!(legacy_triggers, 0);
+
+    schema.drop().await
 }
 
 #[tokio::test]
@@ -153,7 +207,6 @@ async fn uploads_are_compared_with_stored_bot_data() -> anyhow::Result<()> {
         assert_eq!(uploaded_status(db, &changed).await?, expected, "{case}");
     }
 
-    // Roombot counts as well, and a capture without a scenario proves nothing.
     let mut incomplete = bot_veteran(8, 1200);
     incomplete.as_object_mut().unwrap().remove("scenario_id");
     for (id, capture) in [(8, incomplete), (9, bot_veteran(9, 1200))] {
@@ -223,7 +276,7 @@ async fn new_bot_reads_settle_unseen_runs_without_publishing_them() -> anyhow::R
     );
 
     let exposed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM training_runs WHERE visibility <> 'private' OR share_id IS NOT NULL",
+        "SELECT COUNT(*) FROM careers WHERE visibility <> 'private' OR share_id IS NOT NULL",
     )
     .fetch_one(db)
     .await?;
@@ -234,16 +287,8 @@ async fn new_bot_reads_settle_unseen_runs_without_publishing_them() -> anyhow::R
 #[tokio::test]
 #[ignore = "uses a disposable schema in a local PostgreSQL database"]
 async fn repeated_mismatches_flag_the_uploader_once_per_run() -> anyhow::Result<()> {
-    let schema = before_migration().await?;
+    let schema = fixture().await?;
     let db = &schema.db;
-    let old = Run {
-        speed: 1,
-        ..honest_run()
-    };
-    upload(db, &old).await?;
-    sqlx::raw_sql(MIGRATION).execute(db).await?;
-    sqlx::raw_sql(BACKFILL).execute(db).await?;
-    assert_eq!(status(db, &old).await?, "mismatch");
 
     let review = || {
         sqlx::query_as::<_, (i32, bool)>(
@@ -252,7 +297,7 @@ async fn repeated_mismatches_flag_the_uploader_once_per_run() -> anyhow::Result<
         )
         .fetch_optional(db)
     };
-    assert_eq!(review().await?, None, "history starts without strikes");
+    assert_eq!(review().await?, None);
 
     let first = Run {
         speed: 1,
@@ -270,6 +315,8 @@ async fn repeated_mismatches_flag_the_uploader_once_per_run() -> anyhow::Result<
         },
     )
     .await?;
+    assert_eq!(review().await?, Some((2, false)));
+
     upload(
         db,
         &Run {
@@ -281,7 +328,7 @@ async fn repeated_mismatches_flag_the_uploader_once_per_run() -> anyhow::Result<
     bot_reads(db, json!([bot_veteran(30, 900)])).await?;
     assert_eq!(review().await?, Some((3, true)));
 
-    sqlx::query("DELETE FROM training_runs").execute(db).await?;
+    sqlx::query("DELETE FROM careers").execute(db).await?;
     assert_eq!(
         review().await?,
         Some((3, true)),
@@ -305,6 +352,10 @@ async fn a_run_from_before_the_check_is_verified_by_the_bots() -> anyhow::Result
     .await?;
     let run = honest_run();
     upload(db, &run).await?;
+    sqlx::query("UPDATE careers SET received_at = NULL WHERE run_id = $1")
+        .bind(run.id)
+        .execute(db)
+        .await?;
 
     let app = protected_router().with_state(state_with(db.clone()));
     let list = send(app.clone(), "GET", "/runs/42", session_of(owner), None).await;

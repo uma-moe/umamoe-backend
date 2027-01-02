@@ -438,27 +438,21 @@ async fn resolve_replay_race_num(
         recorded_at: DateTime<Utc>,
     }
 
-    let table = if super::super::race_storage::read_new_race_tables() {
-        "races"
-    } else {
-        "race_replays"
-    };
-    let slot_sql = format!(
+    let existing_replays = sqlx::query_as::<_, ReplaySlotRow>(
         "SELECT replay_id, round_no, race_num, recorded_at
-         FROM {table}
+         FROM races
          WHERE account_id = $1
            AND cm_id = $2
            AND race_kind IN ('cm', 'champions_meeting')
            AND (round_no = $3 OR round_no IS NULL)
-         ORDER BY recorded_at ASC, replay_id ASC"
-    );
-    let existing_replays = sqlx::query_as::<_, ReplaySlotRow>(&slot_sql)
-        .bind(account_id)
-        .bind(cm_id)
-        .bind(round_no)
-        .fetch_all(db)
-        .await
-        .ok()?;
+         ORDER BY recorded_at ASC, replay_id ASC",
+    )
+    .bind(account_id)
+    .bind(cm_id)
+    .bind(round_no)
+    .fetch_all(db)
+    .await
+    .ok()?;
 
     let mut used: HashSet<i16> = sqlx::query_scalar::<_, i16>(
         "SELECT race_num FROM trainer_cm_win_rates
@@ -766,23 +760,6 @@ pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db(
     payload: &Value,
     extra: &Value,
 ) -> Option<Vec<u8>> {
-    resolve_owner_gates_from_db_with_tables(
-        db,
-        account_id,
-        payload,
-        extra,
-        super::super::career_reads::read_new_career_tables(),
-    )
-    .await
-}
-
-pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db_with_tables(
-    db: &PgPool,
-    account_id: &str,
-    payload: &Value,
-    extra: &Value,
-    use_new_career_tables: bool,
-) -> Option<Vec<u8>> {
     let sources = payload_sources(payload, extra);
     let raw_runners = extract_raw_runners(&sources)?;
     let entrants: Vec<Value> = raw_runners.iter().filter_map(normalized_runner).collect();
@@ -797,19 +774,11 @@ pub(in crate::handlers::companion) async fn resolve_owner_gates_from_db_with_tab
         .collect();
     if !trained_ids.is_empty() {
         let mut owned_ids: HashSet<i64> = HashSet::new();
-        let runs_table = if use_new_career_tables {
-            "careers"
-        } else {
-            "training_runs"
-        };
-        let owned_runs_sql = format!(
-            "SELECT trained_chara_id FROM {runs_table}
-             WHERE account_id = $1 AND trained_chara_id = ANY($2)"
-        );
         for sql in [
             "SELECT trained_chara_id FROM veteran_characters
              WHERE account_id = $1 AND trained_chara_id = ANY($2)",
-            owned_runs_sql.as_str(),
+            "SELECT trained_chara_id FROM careers
+             WHERE account_id = $1 AND trained_chara_id = ANY($2)",
             "SELECT trained_chara_id FROM trainer_cm_chara_stats
              WHERE account_id = $1 AND trained_chara_id = ANY($2)",
             "SELECT trained_chara_id FROM trainer_loh_chara_stats
@@ -1124,19 +1093,18 @@ impl Lobby {
     }
 
     pub(super) async fn load(&self, state: &AppState) -> Result<Upload, AppError> {
-        let loaded_race_setup =
-            if self.setup_json.is_none() && super::super::race_storage::read_new_race_tables() {
-                if let Some(replay_id) = self.replay_id {
-                    super::super::race_storage::load_race_setup(&state.db, replay_id)
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                }
+        let loaded_race_setup = if self.setup_json.is_none() {
+            if let Some(replay_id) = self.replay_id {
+                super::super::race_storage::load_race_setup(&state.db, replay_id)
+                    .await
+                    .ok()
+                    .flatten()
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         let setup_ref = self.setup_json.as_ref().or(loaded_race_setup.as_ref());
         let payload = if let Some(setup) = setup_ref {
             for source in [
@@ -1523,13 +1491,9 @@ pub(crate) async fn run(state: AppState) {
     let mut since: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut sweep_start = chrono::Utc::now();
     let mut next_retry = sweep_start + chrono::Duration::hours(1);
-    let pending_sql = if super::super::race_storage::read_new_race_tables() {
-        include_str!("pending_races.sql")
-    } else {
-        include_str!("pending.sql")
-    };
+    let pending_sql = include_str!("pending_races.sql");
     loop {
-        let page = match sqlx::query_as::<_, Lobby>(pending_sql)
+        let page = sqlx::query_as::<_, Lobby>(pending_sql)
             .bind(&cursor.0)
             .bind(cursor.1)
             .bind(cursor.2)
@@ -1538,65 +1502,7 @@ pub(crate) async fn run(state: AppState) {
             .bind(cursor.4)
             .bind(since)
             .fetch_all(&state.db)
-            .await
-        {
-            Ok(rows) => Ok(rows),
-            Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("42703") => {
-                sqlx::query_as::<_, Lobby>(
-                    "WITH candidates AS (
-                        SELECT r.account_id, r.cm_id, r.round_no,
-                               CASE WHEN f.race->>'race_num' ~ '^[1-9][0-9]?$' THEN (f.race->>'race_num')::smallint END AS race_num,
-                               f.race AS source, NULL::uuid AS replay_id, NULL::text AS r2_key,
-                               NULL::jsonb AS setup_json, r.recorded_at AS recorded_at
-                        FROM trainer_cm_results r
-                        CROSS JOIN LATERAL jsonb_array_elements(
-                            CASE WHEN jsonb_typeof(team_json->'races') = 'array' THEN team_json->'races' ELSE '[]' END
-                        ) AS f(race)
-                        WHERE f.race#>'{runners,0,speed}' IS NOT NULL OR f.race#>'{race_horse_data_array,0,speed}' IS NOT NULL
-                        UNION ALL
-                        SELECT r.account_id, COALESCE(r.cm_id, 0), 0::smallint, 0::smallint,
-                               summary, replay_id, r2_key, NULL::jsonb AS setup_json, r.recorded_at
-                        FROM race_replays r
-                        WHERE $5 AND r.race_kind IN ('cm', 'champions_meeting')
-                          AND (r.r2_size_bytes IS NULL OR r.r2_size_bytes BETWEEN 1 AND 8388608)
-                          AND ($7::timestamptz IS NULL OR r.updated_at >= $7)
-                    )
-                    SELECT c.*, owner.user_id
-                    FROM candidates c
-                    JOIN LATERAL (
-                        SELECT user_id FROM linked_accounts l
-                        WHERE l.account_id = c.account_id AND verification_status = 'verified'
-                          AND EXISTS (
-                              SELECT 1 FROM companion_sessions s WHERE s.user_id = l.user_id
-                              AND s.last_used_at IS NOT NULL AND s.revoked_at IS NULL AND 'companion:ingest' = ANY(s.scopes)
-                          )
-                        ORDER BY user_id LIMIT 1
-                    ) owner ON TRUE
-                    LEFT JOIN companion_sync_prefs p ON p.account_id = c.account_id
-                    WHERE (c.account_id,c.cm_id,c.round_no,c.race_num,COALESCE(c.replay_id,'00000000-0000-0000-0000-000000000000'::uuid)) > ($1,$2,$3,$4,$6)
-                      AND c.race_num IS NOT NULL
-                      AND COALESCE(p.sync_cm_results,TRUE)
-                      AND (c.replay_id IS NULL OR COALESCE(p.sync_replays,TRUE))
-                      AND NOT EXISTS (
-                          SELECT 1 FROM trainer_cm_win_rates s
-                          WHERE (s.account_id,s.cm_id,s.round_no,s.race_num) = (c.account_id,c.cm_id,c.round_no,c.race_num)
-                            OR s.replay_id = c.replay_id
-                      )
-                    ORDER BY c.account_id,c.cm_id,c.round_no,c.race_num,c.replay_id NULLS FIRST
-                    LIMIT 16",
-                )
-                .bind(&cursor.0)
-                .bind(cursor.1)
-                .bind(cursor.2)
-                .bind(cursor.3)
-                .bind(state.r2.is_some())
-                .bind(cursor.4)
-                .bind(since)
-                .fetch_all(&state.db)
-                .await
-            }
-            Err(err) => Err(err),
-        };
+            .await;
         let more = match page {
             Ok(rows) => {
                 let more = rows.len() == 16;

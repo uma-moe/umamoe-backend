@@ -13,18 +13,8 @@ use crate::models::companion::RaceReplayRow;
 pub(crate) const SETUP_FORMAT_ZSTD: i16 = 1;
 pub(crate) const SETUP_ZSTD_LEVEL: i32 = 5;
 pub(crate) const RACE_DICTIONARY_BYTES: usize = 112_640;
-const READ_NEW_RACE_TABLES_ENV: &str = "READ_NEW_RACE_TABLES";
 const MAX_SETUP_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_DICT_SAMPLE_LIMIT: i64 = 5_000;
-
-pub(crate) fn read_new_race_tables_from(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .is_some_and(|val| val.eq_ignore_ascii_case("true") || val == "1")
-}
-
-pub(crate) fn read_new_race_tables() -> bool {
-    read_new_race_tables_from(std::env::var(READ_NEW_RACE_TABLES_ENV).ok().as_deref())
-}
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct RaceSetupWithDictRow {
@@ -34,7 +24,13 @@ pub(crate) struct RaceSetupWithDictRow {
     pub dict_data: Option<Vec<u8>>,
 }
 
-pub(crate) async fn load_race_setup(db: &PgPool, replay_id: Uuid) -> anyhow::Result<Option<Value>> {
+pub(crate) async fn load_race_setup<'e, E>(
+    executor: E,
+    replay_id: Uuid,
+) -> anyhow::Result<Option<Value>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row: Option<RaceSetupWithDictRow> = sqlx::query_as(
         "SELECT rs.format, rs.dictionary_id, rs.setup, rd.data AS dict_data
          FROM race_setups rs
@@ -42,7 +38,7 @@ pub(crate) async fn load_race_setup(db: &PgPool, replay_id: Uuid) -> anyhow::Res
          WHERE rs.replay_id = $1",
     )
     .bind(replay_id)
-    .fetch_optional(db)
+    .fetch_optional(executor)
     .await?;
 
     let Some(row) = row else {
@@ -336,23 +332,34 @@ pub(crate) async fn train_race_dictionary(
     let limit = sample_limit
         .unwrap_or(DEFAULT_DICT_SAMPLE_LIMIT)
         .clamp(1, 50_000);
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT setup_json::text \
-         FROM race_replays \
-         WHERE setup_json IS NOT NULL \
-         ORDER BY recorded_at DESC \
+    let rows: Vec<RaceSetupWithDictRow> = sqlx::query_as(
+        "SELECT rs.format, rs.dictionary_id, rs.setup, rd.data AS dict_data
+         FROM race_setups rs
+         JOIN races r ON r.replay_id = rs.replay_id
+         LEFT JOIN race_dictionaries rd ON rd.dictionary_id = rs.dictionary_id
+         ORDER BY r.recorded_at DESC
          LIMIT $1",
     )
     .bind(limit)
     .fetch_all(db)
     .await
-    .context("failed to load setup_json samples for dictionary training")?;
+    .context("failed to load race_setups samples for dictionary training")?;
 
     if rows.is_empty() {
         return Ok(None);
     }
 
-    let samples: Vec<Vec<u8>> = rows.into_iter().map(String::into_bytes).collect();
+    let mut samples = Vec::with_capacity(rows.len());
+    for row in rows {
+        let setup_row = RaceSetupRow {
+            format: row.format,
+            dictionary_id: row.dictionary_id,
+            setup: row.setup,
+        };
+        let unpacked = unpack_setup(&setup_row, row.dict_data.as_deref())?;
+        samples.push(serde_json::to_vec(&unpacked).context("failed to encode setup sample")?);
+    }
+
     let sample_count = samples.len();
     let dict = tokio::task::spawn_blocking(move || {
         train_dictionary_from_samples(&samples, RACE_DICTIONARY_BYTES)
@@ -380,6 +387,197 @@ pub(crate) async fn train_race_dictionary(
     tx.commit().await?;
 
     Ok(Some((dictionary_id, sample_count, dict_len)))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NormalizedOverview {
+    pub race_instance_id: Option<i32>,
+    pub distance: Option<i16>,
+    pub runner_count: Option<i16>,
+    pub won: Option<bool>,
+    pub best_rank: Option<i16>,
+    pub best_card_id: Option<i32>,
+    pub winner_card_id: Option<i32>,
+    pub margin_ms: Option<i32>,
+    pub average_finish_ms: Option<i32>,
+    pub lineup_card_ids: Option<Vec<i32>>,
+    pub lineup_ranks: Option<Vec<Option<i16>>>,
+    pub rounds: Option<i16>,
+    pub total_score: Option<i64>,
+    pub extra: Option<Value>,
+}
+
+fn json_exact_i64(val: &Value) -> Option<i64> {
+    val.as_i64()
+}
+
+fn json_exact_i32(val: &Value) -> Option<i32> {
+    json_exact_i64(val).and_then(|v| i32::try_from(v).ok())
+}
+
+fn json_exact_i16(val: &Value) -> Option<i16> {
+    json_exact_i64(val).and_then(|v| i16::try_from(v).ok())
+}
+
+fn json_exact_i32_array(val: &Value) -> Option<Vec<i32>> {
+    let items = val.as_array()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(json_exact_i32(item)?);
+    }
+    Some(out)
+}
+
+fn json_exact_opt_i16_array(val: &Value) -> Option<Vec<Option<i16>>> {
+    let items = val.as_array()?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if item.is_null() {
+            out.push(None);
+        } else {
+            out.push(Some(json_exact_i16(item)?));
+        }
+    }
+    Some(out)
+}
+
+fn append_omits_key(
+    extra_map: &mut Map<String, Value>,
+    container_key: &str,
+    omit_key: &str,
+    keys: &[&str],
+) {
+    if keys.is_empty() {
+        return;
+    }
+    if extra_map
+        .get(container_key)
+        .is_some_and(|val| !val.is_object())
+    {
+        return;
+    }
+    let mut list: Vec<String> = extra_map
+        .get(omit_key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for key in keys {
+        if !list.iter().any(|existing| existing == key) {
+            list.push((*key).to_owned());
+        }
+    }
+    if !list.is_empty() {
+        extra_map.insert(omit_key.into(), json!(list));
+    }
+}
+
+pub(crate) fn merge_extra_omits(
+    existing_extra: Option<&Value>,
+    summary_omits: &[&str],
+    overview_omits: &[&str],
+) -> Option<Value> {
+    let mut extra_map = existing_extra
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    append_omits_key(&mut extra_map, "summary", "summary_omit", summary_omits);
+    append_omits_key(&mut extra_map, "overview", "overview_omit", overview_omits);
+    (!extra_map.is_empty()).then_some(Value::Object(extra_map))
+}
+
+pub(crate) fn normalize_overview_for_race(
+    overview: &Value,
+    effective_course_id: Option<i32>,
+    existing_extra: Option<&Value>,
+    newly_filled_summary_omits: &[&str],
+) -> NormalizedOverview {
+    let mut extra_map = existing_extra
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    extra_map.remove("overview");
+    extra_map.remove("overview_omit");
+    append_omits_key(
+        &mut extra_map,
+        "summary",
+        "summary_omit",
+        newly_filled_summary_omits,
+    );
+
+    let mut normalized = NormalizedOverview {
+        race_instance_id: None,
+        distance: None,
+        runner_count: None,
+        won: None,
+        best_rank: None,
+        best_card_id: None,
+        winner_card_id: None,
+        margin_ms: None,
+        average_finish_ms: None,
+        lineup_card_ids: None,
+        lineup_ranks: None,
+        rounds: None,
+        total_score: None,
+        extra: None,
+    };
+
+    if let Some(obj) = overview.as_object() {
+        normalized.race_instance_id = obj.get("race_instance_id").and_then(json_exact_i32);
+        normalized.distance = obj.get("distance").and_then(json_exact_i16);
+        normalized.runner_count = obj.get("runner_count").and_then(json_exact_i16);
+        normalized.won = obj.get("won").and_then(Value::as_bool);
+        normalized.best_rank = obj.get("best_rank").and_then(json_exact_i16);
+        normalized.best_card_id = obj.get("best_card_id").and_then(json_exact_i32);
+        normalized.winner_card_id = obj.get("winner_card_id").and_then(json_exact_i32);
+        normalized.margin_ms = obj.get("margin_ms").and_then(json_exact_i32);
+        normalized.average_finish_ms = obj.get("average_finish_ms").and_then(json_exact_i32);
+        normalized.lineup_card_ids = obj.get("lineup_card_ids").and_then(json_exact_i32_array);
+        normalized.lineup_ranks = obj.get("lineup_ranks").and_then(json_exact_opt_i16_array);
+        normalized.rounds = obj.get("rounds").and_then(json_exact_i16);
+        normalized.total_score = obj.get("total_score").and_then(json_exact_i64);
+
+        let mut overview_extra = Map::new();
+        for (key, val) in obj {
+            let stored_in_column = match key.as_str() {
+                "race_instance_id" => normalized.race_instance_id.is_some(),
+                "distance" => normalized.distance.is_some(),
+                "runner_count" => normalized.runner_count.is_some(),
+                "won" => normalized.won.is_some(),
+                "best_rank" => normalized.best_rank.is_some(),
+                "best_card_id" => normalized.best_card_id.is_some(),
+                "winner_card_id" => normalized.winner_card_id.is_some(),
+                "margin_ms" => normalized.margin_ms.is_some(),
+                "average_finish_ms" => normalized.average_finish_ms.is_some(),
+                "lineup_card_ids" => normalized.lineup_card_ids.is_some(),
+                "lineup_ranks" => normalized.lineup_ranks.is_some(),
+                "rounds" => normalized.rounds.is_some(),
+                "total_score" => normalized.total_score.is_some(),
+                "course_id" => {
+                    effective_course_id.is_some() && json_exact_i32(val) == effective_course_id
+                }
+                _ => false,
+            };
+            if !stored_in_column {
+                overview_extra.insert(key.clone(), val.clone());
+            }
+        }
+        if !overview_extra.is_empty() {
+            extra_map.insert("overview".into(), Value::Object(overview_extra));
+        }
+        if effective_course_id.is_some() && !obj.contains_key("course_id") {
+            extra_map.insert("overview_omit".into(), json!(["course_id"]));
+        }
+    } else {
+        extra_map.insert("overview".into(), overview.clone());
+    }
+
+    normalized.extra = (!extra_map.is_empty()).then_some(Value::Object(extra_map));
+    normalized
 }
 
 fn omit_set<'a>(extra: Option<&'a Value>, key: &str) -> HashSet<&'a str> {
@@ -938,15 +1136,27 @@ mod tests {
     }
 
     #[test]
-    fn read_new_race_tables_defaults_off_and_rebuilds_summary_with_overview() {
-        assert!(!read_new_race_tables_from(None));
-        assert!(!read_new_race_tables_from(Some("")));
-        assert!(!read_new_race_tables_from(Some("false")));
-        assert!(!read_new_race_tables_from(Some("0")));
-        assert!(read_new_race_tables_from(Some("true")));
-        assert!(read_new_race_tables_from(Some("TRUE")));
-        assert!(read_new_race_tables_from(Some("1")));
-
+    fn normalize_overview_and_rebuild_summary_with_overview_round_trip() {
+        let overview = json!({
+            "race_instance_id": 600027,
+            "distance": 1600,
+            "runner_count": 9,
+            "won": true,
+            "best_rank": 1,
+            "best_card_id": 100101,
+            "winner_card_id": 100101,
+            "margin_ms": 120,
+            "average_finish_ms": 95120,
+            "lineup_card_ids": [100101, 100201],
+            "lineup_ranks": [1, null],
+            "custom_note": "extra"
+        });
+        let normalized = normalize_overview_for_race(
+            &overview,
+            Some(10301),
+            Some(&json!({"summary": {"round_no": 1}})),
+            &["course_id"],
+        );
         let fields = RaceRebuiltFields {
             cm_id: Some(25),
             round_no: Some(1),
@@ -955,39 +1165,39 @@ mod tests {
             course_id: Some(10301),
             random_seed: Some(42),
             has_overview: true,
-            race_instance_id: Some(10301),
-            distance: Some(1600),
-            runner_count: Some(9),
-            won: Some(true),
-            best_rank: Some(1),
-            best_card_id: Some(100101),
-            winner_card_id: Some(100101),
-            margin_ms: Some(120),
-            average_finish_ms: Some(95120),
-            lineup_card_ids: Some(vec![100101, 100201]),
-            lineup_ranks: Some(vec![Some(1), Some(2)]),
-            rounds: None,
-            total_score: None,
+            race_instance_id: normalized.race_instance_id,
+            distance: normalized.distance,
+            runner_count: normalized.runner_count,
+            won: normalized.won,
+            best_rank: normalized.best_rank,
+            best_card_id: normalized.best_card_id,
+            winner_card_id: normalized.winner_card_id,
+            margin_ms: normalized.margin_ms,
+            average_finish_ms: normalized.average_finish_ms,
+            lineup_card_ids: normalized.lineup_card_ids,
+            lineup_ranks: normalized.lineup_ranks,
+            rounds: normalized.rounds,
+            total_score: normalized.total_score,
             own_gates: Some(vec![1, 4, 7]),
-            extra: None,
+            extra: normalized.extra,
         };
+        assert_eq!(rebuild_overview(&fields), Some(overview));
+        let summary = rebuild_summary(&fields);
+        assert!(summary.get("course_id").is_none());
+        assert_eq!(summary["cm_id"], 25);
+        assert_eq!(summary["round_no"], 1);
         let combined = rebuild_summary_with_overview(&fields);
-        assert_eq!(combined["cm_id"], 25);
         assert_eq!(combined["overview"]["won"], true);
-        assert_eq!(combined["overview"]["course_id"], 10301);
-        assert_eq!(
-            combined["overview"]["lineup_card_ids"],
-            json!([100101, 100201])
-        );
+        assert_eq!(combined["overview"]["custom_note"], "extra");
     }
 
     #[tokio::test]
     #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
-    async fn races_read_cutover_parity_end_to_end() -> anyhow::Result<()> {
+    async fn races_cutover_end_to_end_and_dictionary_trainer() -> anyhow::Result<()> {
         use crate::handlers::companion::{
-            cm_replay_recaps_with_tables, cm_win_rates, competition_logs,
-            export_replays_with_tables, fetch_owned_replay_with_setup_tables,
-            list_replays_with_tables, profile_records, race_backfill, race_rooms, replay_shares,
+            cm_replay_recaps, cm_win_rates, competition_logs, export_replays,
+            fetch_owned_replay_with_setup, list_replays_from_races, profile_records, race_rooms,
+            replay_shares,
         };
         use crate::handlers::test_support::insert_user;
         use crate::models::region::Region;
@@ -1015,15 +1225,22 @@ mod tests {
             include_str!(
                 "../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
             ),
+            include_str!("../../../migrations/20261223010003_training_run_log_scores.sql"),
             include_str!("../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"),
             include_str!("../../../migrations/20261223020003_idx_race_replays_cm_slot.sql"),
             include_str!("../../../migrations/20261223020004_record_sharing.sql"),
             include_str!("../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+            include_str!("../../../migrations/20261224000000_training_run_saved_turns.sql"),
+            include_str!("../../../migrations/20261225000000_bot_verified_runs.sql"),
+            include_str!("../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
             include_str!("../../../migrations/20261227000001_signed_companion_records.sql"),
+            include_str!("../../../migrations/20261227100000_live_run_checks.sql"),
             include_str!("../../../migrations/20261227110000_race_checks.sql"),
             include_str!("../../../migrations/20261231000000_races_and_race_setups.sql"),
             include_str!("../../../migrations/20261231000001_reset_matched_unverifiable_replays.sql"),
-            include_str!("../../../migrations/20261231020000_storage_copy_tables.sql"),
+            include_str!("../../../migrations/20261231010000_careers_and_career_checks.sql"),
+            include_str!("../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"),
+            include_str!("../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"),
         ] {
             sqlx::raw_sql(sql).execute(db).await?;
         }
@@ -1052,8 +1269,8 @@ mod tests {
         .execute(db)
         .await?;
         sqlx::query(
-            "INSERT INTO training_runs (run_id, account_id, region, run_mode, status, scenario_id, has_turn_log, turn_count, r2_key)
-             VALUES ($1, $2, 'global', 'independent', 'completed', 4, FALSE, 0, 'u/123456789012/runs/independent/2026-12/meta.json.gz')",
+            "INSERT INTO careers (run_id, account_id, region, run_mode, status, scenario_id)
+             VALUES ($1, $2, 'global', 'independent', 'completed', 4)",
         )
         .bind(Uuid::new_v4())
         .bind(account)
@@ -1077,17 +1294,17 @@ mod tests {
         });
 
         sqlx::query(
-            "INSERT INTO race_replays (
+            "INSERT INTO races (
                  replay_id, account_id, race_kind, cm_id, round_no, race_num,
-                 course_id, random_seed, summary, owner_overview, setup_json,
+                 course_id, random_seed, has_overview, won, best_rank,
+                 lineup_card_ids, lineup_ranks, own_gates,
                  sim_status, signed, race_confirmed, visibility, redact_trainer,
                  sharing_decided, share_id, recorded_at, created_at, updated_at
              ) VALUES (
                  $1, $2, 'cm', 30, 1, 1,
-                 10301, 777,
-                 '{\"cm_id\":30,\"round_no\":1,\"race_num\":1,\"own_gates\":[1,4,7]}'::jsonb,
-                 '{\"won\":true,\"course_id\":10301,\"best_rank\":1,\"lineup_card_ids\":[100101,100201],\"lineup_ranks\":[1,2]}'::jsonb,
-                 $3, 'verified', TRUE, TRUE, 'public', FALSE,
+                 10301, 777, TRUE, TRUE, 1,
+                 ARRAY[100101, 100201]::int[], ARRAY[1, 2]::smallint[], ARRAY[1, 4, 7]::smallint[],
+                 'verified', TRUE, TRUE, 'public', FALSE,
                  TRUE, 'share-cm-30',
                  date_trunc('second', NOW()) - INTERVAL '10 minutes',
                  date_trunc('second', NOW()) - INTERVAL '10 minutes',
@@ -1096,22 +1313,19 @@ mod tests {
         )
         .bind(cm_verified_id)
         .bind(account)
-        .bind(&setup_cm)
         .execute(db)
         .await?;
 
         sqlx::query(
-            "INSERT INTO race_replays (
+            "INSERT INTO races (
                  replay_id, account_id, race_kind, cm_id, round_no, race_num,
-                 course_id, random_seed, summary, owner_overview, setup_json,
+                 course_id, random_seed, has_overview, won, best_rank,
                  sim_status, signed, visibility, redact_trainer, sharing_decided,
                  recorded_at, created_at, updated_at
              ) VALUES (
                  $1, $2, 'cm', 30, 1, 2,
-                 10401, 888,
-                 '{\"cm_id\":30,\"round_no\":1,\"race_num\":2}'::jsonb,
-                 '{\"won\":false,\"course_id\":10401,\"best_rank\":3}'::jsonb,
-                 $3, 'mismatch', TRUE, 'private', TRUE, TRUE,
+                 10401, 888, TRUE, FALSE, 3,
+                 'mismatch', TRUE, 'private', TRUE, TRUE,
                  date_trunc('second', NOW()) - INTERVAL '5 minutes',
                  date_trunc('second', NOW()) - INTERVAL '5 minutes',
                  date_trunc('second', NOW()) - INTERVAL '5 minutes'
@@ -1119,12 +1333,11 @@ mod tests {
         )
         .bind(cm_private_id)
         .bind(account)
-        .bind(&setup_private)
         .execute(db)
         .await?;
 
         sqlx::query(
-            "INSERT INTO race_replays (
+            "INSERT INTO races (
                  replay_id, account_id, race_kind, race_room, race_print,
                  sim_status, race_confirmed, race_findings, visibility, sharing_decided,
                  recorded_at, created_at, updated_at
@@ -1149,6 +1362,16 @@ mod tests {
         .bind(account)
         .execute(db)
         .await?;
+
+        for (rid, setup) in [(cm_verified_id, &setup_cm), (cm_private_id, &setup_private)] {
+            let packed = pack_and_verify_setup(setup, None)?;
+            sqlx::query("INSERT INTO race_setups (replay_id, format, setup) VALUES ($1, $2, $3)")
+                .bind(rid)
+                .bind(SETUP_FORMAT_ZSTD)
+                .bind(&packed)
+                .execute(db)
+                .await?;
+        }
 
         let runners_json = Value::Array(
             (1..=9)
@@ -1178,72 +1401,38 @@ mod tests {
         .execute(db)
         .await?;
 
-        let outcome = race_backfill::process_batch_with_limit(db, None, None, 200).await?;
-        assert!(matches!(
-            outcome,
-            race_backfill::BackfillBatchOutcome::Processed(4)
-        ));
+        let list = list_replays_from_races(db, account, None, None, 50, 0).await?;
+        assert_eq!(list.len(), 3);
 
-        let old_list = list_replays_with_tables(db, account, None, None, 50, 0, false).await?;
-        let new_list = list_replays_with_tables(db, account, None, None, 50, 0, true).await?;
-        assert_eq!(json!(old_list), json!(new_list));
-        assert_eq!(old_list.len(), 3);
+        let (_, setup) = fetch_owned_replay_with_setup(db, account, cm_verified_id).await?;
+        assert_eq!(setup, Some(setup_cm.clone()));
 
-        let (old_detail, old_setup) =
-            fetch_owned_replay_with_setup_tables(db, account, cm_verified_id, false).await?;
-        let (new_detail, new_setup) =
-            fetch_owned_replay_with_setup_tables(db, account, cm_verified_id, true).await?;
-        assert_eq!(json!(old_detail), json!(new_detail));
-        assert_eq!(old_setup, new_setup);
-        assert_eq!(new_setup, Some(setup_cm.clone()));
+        let exported = export_replays(db, account).await?;
+        assert_eq!(exported.len(), 3);
 
-        let old_export = export_replays_with_tables(db, account, false).await?;
-        let new_export = export_replays_with_tables(db, account, true).await?;
-        assert_eq!(json!(old_export), json!(new_export));
+        let recaps = cm_replay_recaps(db, account).await?;
+        assert_eq!(recaps.len(), 1);
 
-        let old_recaps = cm_replay_recaps_with_tables(db, account, false, false).await?;
-        let new_recaps = cm_replay_recaps_with_tables(db, account, true, false).await?;
-        assert_eq!(json!(old_recaps), json!(new_recaps));
-
-        let old_share_pub =
-            replay_shares::fetch_shareable_with_tables(db, "share-cm-30", stranger_user_id, false)
+        let share_pub = replay_shares::fetch_shareable(db, "share-cm-30", stranger_user_id)
+            .await?
+            .unwrap();
+        assert_eq!(share_pub.setup_json, Some(setup_cm.clone()));
+        assert!(
+            replay_shares::fetch_shareable(db, &cm_private_id.to_string(), stranger_user_id)
                 .await?
-                .unwrap();
-        let new_share_pub =
-            replay_shares::fetch_shareable_with_tables(db, "share-cm-30", stranger_user_id, true)
+                .is_none()
+        );
+        assert!(
+            replay_shares::fetch_shareable(db, &cm_private_id.to_string(), viewer_user_id)
                 .await?
-                .unwrap();
-        assert_eq!(json!(old_share_pub.row), json!(new_share_pub.row));
-        assert_eq!(old_share_pub.setup_json, new_share_pub.setup_json);
-        assert!(replay_shares::fetch_shareable_with_tables(
-            db,
-            &cm_private_id.to_string(),
-            stranger_user_id,
-            true,
-        )
-        .await?
-        .is_none());
-        assert!(replay_shares::fetch_shareable_with_tables(
-            db,
-            &cm_private_id.to_string(),
-            viewer_user_id,
-            true,
-        )
-        .await?
-        .is_some());
+                .is_some()
+        );
 
-        let old_profile =
-            profile_records::replays_with_tables(db, account, None, None, 50, 0, false).await?;
-        let new_profile =
-            profile_records::replays_with_tables(db, account, None, None, 50, 0, true).await?;
-        assert_eq!(old_profile, new_profile);
+        let profile = profile_records::fetch_public_replays(db, account, None, None, 50, 0).await?;
+        assert_eq!(profile.len(), 2);
 
-        let old_events =
-            competition_logs::cm_events_with_tables(db, Some(Region::Global), false, false).await?;
-        let new_events =
-            competition_logs::cm_events_with_tables(db, Some(Region::Global), true, false).await?;
-        assert_eq!(old_events, new_events);
-        assert_eq!(new_events, vec![30]);
+        let events = competition_logs::cm_events(db, Some(Region::Global)).await?;
+        assert_eq!(events, vec![30]);
 
         let filter = competition_logs::Filter {
             kind: competition_logs::Competition::Cm,
@@ -1254,33 +1443,14 @@ mod tests {
             offset: 0,
             limit: Some(26),
         };
-        let old_fast = competition_logs::fast_cm_reports_with_tables(
-            db, &filter, None, None, 26, false, false,
-        )
-        .await?
-        .unwrap();
-        let new_fast =
-            competition_logs::fast_cm_reports_with_tables(db, &filter, None, None, 26, true, false)
-                .await?
-                .unwrap();
-        assert_eq!(old_fast, new_fast);
-        let old_fallback = competition_logs::fallback_cm_reports_with_tables(
-            db, &filter, None, None, 26, false, false,
-        )
-        .await?;
-        let new_fallback = competition_logs::fallback_cm_reports_with_tables(
-            db, &filter, None, None, 26, true, false,
-        )
-        .await?;
-        assert_eq!(old_fallback, new_fallback);
+        let fast = competition_logs::fast_cm_reports(db, &filter, None, None, 26)
+            .await?
+            .unwrap();
+        let fallback = competition_logs::fallback_cm_reports(db, &filter, None, None, 26).await?;
+        assert_eq!(fast, fallback);
 
-        let old_outcomes =
-            cm_win_rates::outcomes_with_tables(db, account, Some(30), stranger_user_id, false)
-                .await?;
-        let new_outcomes =
-            cm_win_rates::outcomes_with_tables(db, account, Some(30), stranger_user_id, true)
-                .await?;
-        assert_eq!(json!(old_outcomes), json!(new_outcomes));
+        let outcomes = cm_win_rates::outcomes(db, account, Some(30), stranger_user_id).await?;
+        assert_eq!(outcomes.len(), 1);
 
         type PendingRow = (
             String,
@@ -1294,17 +1464,7 @@ mod tests {
             DateTime<Utc>,
             Uuid,
         );
-        let pending_old: Vec<PendingRow> = sqlx::query_as(include_str!("cm_win_rates/pending.sql"))
-            .bind("")
-            .bind(0_i32)
-            .bind(0_i16)
-            .bind(0_i16)
-            .bind(false)
-            .bind(Uuid::nil())
-            .bind(None::<DateTime<Utc>>)
-            .fetch_all(db)
-            .await?;
-        let pending_new_rows: Vec<PendingRow> =
+        let pending_rows: Vec<PendingRow> =
             sqlx::query_as(include_str!("cm_win_rates/pending_races.sql"))
                 .bind("")
                 .bind(0_i32)
@@ -1315,19 +1475,10 @@ mod tests {
                 .bind(None::<DateTime<Utc>>)
                 .fetch_all(db)
                 .await?;
-        assert_eq!(pending_old.len(), 1);
-        assert_eq!(pending_new_rows.len(), 1);
-        assert_eq!(pending_old[0].0, pending_new_rows[0].0);
-        assert_eq!(pending_old[0].1, pending_new_rows[0].1);
-        assert_eq!(pending_old[0].2, pending_new_rows[0].2);
-        assert_eq!(pending_old[0].3, pending_new_rows[0].3);
-        assert_eq!(pending_old[0].4, pending_new_rows[0].4);
-        assert_eq!(pending_old[0].5, Some(cm_private_id));
-        assert_eq!(pending_new_rows[0].5, Some(cm_private_id));
-        assert_eq!(pending_old[0].8, pending_new_rows[0].8);
-        assert_eq!(pending_old[0].9, pending_new_rows[0].9);
+        assert_eq!(pending_rows.len(), 1);
+        assert_eq!(pending_rows[0].5, Some(cm_private_id));
 
-        race_rooms::settle_with_tables(db, room_id_1, true).await?;
+        race_rooms::settle(db, room_id_1).await?;
         let (conf_1, findings_1, conf_2, findings_2): (
             bool,
             Option<Vec<String>>,
@@ -1335,8 +1486,8 @@ mod tests {
             Option<Vec<String>>,
         ) = sqlx::query_as(
             "SELECT r1.race_confirmed, r1.race_findings, r2.race_confirmed, r2.race_findings
-                 FROM races r1, races r2
-                 WHERE r1.replay_id = $1 AND r2.replay_id = $2",
+             FROM races r1, races r2
+             WHERE r1.replay_id = $1 AND r2.replay_id = $2",
         )
         .bind(room_id_1)
         .bind(room_id_2)
@@ -1349,6 +1500,17 @@ mod tests {
             findings_2.unwrap_or_default(),
             vec!["room_differs".to_string()]
         );
+
+        sqlx::query("DELETE FROM races WHERE replay_id = $1")
+            .bind(cm_verified_id)
+            .execute(db)
+            .await?;
+        let win_rates_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM trainer_cm_win_rates WHERE replay_id = $1")
+                .bind(cm_verified_id)
+                .fetch_one(db)
+                .await?;
+        assert_eq!(win_rates_left, 0);
 
         schema.drop().await?;
         Ok(())

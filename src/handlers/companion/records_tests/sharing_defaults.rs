@@ -3,26 +3,59 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-const MIGRATION: &str = include_str!("../../../../migrations/20261223020004_record_sharing.sql");
-const UUID_DEFAULT_MIGRATION: &str =
-    include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql");
-const ROLLOUT: &str = include_str!("../../../../scripts/alpha_record_sharing.sql");
+const CUTOVER_MIGRATION: &str =
+    include_str!("../../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql");
 
 async fn fixture() -> anyhow::Result<TestSchema> {
     let schema = TestSchema::create().await?;
     let db = &schema.db;
     for migration in [
+        "CREATE TABLE IF NOT EXISTS team_stadium (
+             trainer_id VARCHAR(255), trained_chara_id INT, card_id BIGINT, scenario_id INT,
+             speed INT, stamina INT, power INT, guts INT, wiz INT, rank_score INT
+         );",
         include_str!("../../../../migrations/20261202000001_add_companion_tables.sql"),
-        include_str!("../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"),
+        include_str!(
+            "../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+        ),
+        include_str!("../../../../migrations/20261207030000_add_inventory_source.sql"),
+        include_str!("../../../../migrations/20261223000000_cm_win_rates.sql"),
+        include_str!("../../../../migrations/20261223000002_replay_overviews.sql"),
+        include_str!("../../../../migrations/20261223000005_cm_mood_draws.sql"),
+        include_str!(
+            "../../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+        ),
+        include_str!("../../../../migrations/20261223010003_training_run_log_scores.sql"),
+        include_str!(
+            "../../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+        ),
+        include_str!("../../../../migrations/20261223020004_record_sharing.sql"),
+        include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+        include_str!("../../../../migrations/20261224000000_training_run_saved_turns.sql"),
+        include_str!("../../../../migrations/20261225000000_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261227000001_signed_companion_records.sql"),
+        include_str!("../../../../migrations/20261227100000_live_run_checks.sql"),
+        include_str!("../../../../migrations/20261227110000_race_checks.sql"),
+        include_str!("../../../../migrations/20261231000000_races_and_race_setups.sql"),
+        include_str!("../../../../migrations/20261231010000_careers_and_career_checks.sql"),
+        CUTOVER_MIGRATION,
+        CUTOVER_MIGRATION,
     ] {
         sqlx::raw_sql(migration).execute(db).await?;
     }
 
     let owner = insert_user(db, "Trainer").await?;
-    sqlx::query("INSERT INTO linked_accounts(account_id, user_id, verification_status) VALUES('42', $1, 'verified')")
-        .bind(owner)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO linked_accounts(account_id, user_id, verification_status)
+         VALUES('42', $1, 'verified')",
+    )
+    .bind(owner)
+    .execute(db)
+    .await?;
     Ok(schema)
 }
 
@@ -55,7 +88,7 @@ impl Sharing {
 async fn run(db: &PgPool, id: Uuid) -> sqlx::Result<Sharing> {
     sqlx::query_as(
         "SELECT visibility,share_id,auto_shared,sharing_decided,redact_trainer,share_scope
-         FROM training_runs WHERE run_id=$1",
+         FROM careers WHERE run_id=$1",
     )
     .bind(id)
     .fetch_one(db)
@@ -65,7 +98,7 @@ async fn run(db: &PgPool, id: Uuid) -> sqlx::Result<Sharing> {
 async fn replay(db: &PgPool, id: Uuid) -> sqlx::Result<Sharing> {
     sqlx::query_as(
         "SELECT visibility,share_id,auto_shared,sharing_decided,redact_trainer,NULL::text AS share_scope
-         FROM race_replays WHERE replay_id=$1",
+         FROM races WHERE replay_id=$1",
     )
     .bind(id)
     .fetch_one(db)
@@ -74,20 +107,19 @@ async fn replay(db: &PgPool, id: Uuid) -> sqlx::Result<Sharing> {
 
 async fn new_replay(db: &PgPool) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
-        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','recording') RETURNING replay_id",
+        "INSERT INTO races(account_id, recording_key) VALUES('42', 'recording') RETURNING replay_id",
     )
     .fetch_one(db)
     .await
 }
 
-// Match ingest's INSERT ... ON CONFLICT path, where visibility is never in the update list.
 async fn upload(db: &PgPool, id: Uuid, status: &str) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO training_runs(run_id,account_id,scenario_id,run_mode,status,has_turn_log,
-            turn_count,r2_turns_prefix,visibility,share_scope)
-         VALUES($1,'42',1,'manual',$2,true,72,'turns/','private','summary_only')
+        "INSERT INTO careers(run_id, account_id, scenario_id, run_mode, status, has_turn_log,
+            turn_count, visibility, share_scope)
+         VALUES($1, '42', 1, 'manual', $2, true, 72, 'private', 'summary_only')
          ON CONFLICT (run_id) DO UPDATE SET status=EXCLUDED.status,
-            turn_count=GREATEST(training_runs.turn_count,EXCLUDED.turn_count)",
+            turn_count=GREATEST(careers.turn_count, EXCLUDED.turn_count)",
     )
     .bind(id)
     .bind(status)
@@ -98,57 +130,43 @@ async fn upload(db: &PgPool, id: Uuid, status: &str) -> sqlx::Result<()> {
 
 #[tokio::test]
 #[ignore = "uses a disposable schema in a local PostgreSQL database"]
-async fn rollout_backfills_old_records_only_when_explicitly_enabled() -> anyhow::Result<()> {
+async fn cutover_migration_is_idempotent_and_preserves_explicit_shares() -> anyhow::Result<()> {
     let schema = fixture().await?;
     let db = &schema.db;
-    let old = Uuid::new_v4();
-    upload(db, old, "completed").await?;
-    let recording = new_replay(db).await?;
+
     let existing: Uuid = sqlx::query_scalar(
-        "INSERT INTO training_runs(account_id,scenario_id,run_mode,visibility,share_id,redact_trainer)
-         VALUES('42',1,'independent','unlisted','old-token',true) RETURNING run_id",
+        "INSERT INTO careers(account_id, scenario_id, run_mode, visibility, share_id, redact_trainer)
+         VALUES('42', 1, 'independent', 'unlisted', 'old-token', true) RETURNING run_id",
     )
     .fetch_one(db)
     .await?;
 
-    sqlx::raw_sql(MIGRATION).execute(db).await?;
-    let before_alpha = Uuid::new_v4();
-    upload(db, before_alpha, "completed").await?;
-    let second_recording = new_replay(db).await?;
-    run(db, old).await?.assert_private();
-    run(db, before_alpha).await?.assert_private();
-    replay(db, recording).await?.assert_private();
-    replay(db, second_recording).await?.assert_private();
+    let completed = Uuid::new_v4();
+    upload(db, completed, "completed").await?;
+    let recording = new_replay(db).await?;
 
-    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
-    let original = run(db, old).await?;
-    let original_replay = replay(db, recording).await?;
-    original.assert_automatic("public", Some("full_replay"));
-    original_replay.assert_automatic("public", None);
-    run(db, before_alpha)
+    sqlx::raw_sql(CUTOVER_MIGRATION).execute(db).await?;
+
+    run(db, completed)
         .await?
         .assert_automatic("public", Some("full_replay"));
-    replay(db, second_recording)
+    replay(db, recording)
         .await?
         .assert_automatic("public", None);
+
     let unchanged = run(db, existing).await?;
     assert_eq!(unchanged.share_id.as_deref(), Some("old-token"));
     assert_eq!(unchanged.visibility, "unlisted");
     assert!(!unchanged.auto_shared);
-
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
-    assert_eq!(run(db, old).await?, original);
-    assert_eq!(replay(db, recording).await?, original_replay);
+    assert!(unchanged.sharing_decided);
     schema.drop().await
 }
 
 #[tokio::test]
 #[ignore = "uses a disposable schema in a local PostgreSQL database"]
-async fn alpha_shares_completed_runs_once_and_preserves_manual_changes() -> anyhow::Result<()> {
+async fn shares_completed_runs_once_and_preserves_manual_changes() -> anyhow::Result<()> {
     let schema = fixture().await?;
     let db = &schema.db;
-    sqlx::raw_sql(MIGRATION).execute(db).await?;
-    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
 
     let live = Uuid::new_v4();
     upload(db, live, "in_progress").await?;
@@ -161,9 +179,16 @@ async fn alpha_shares_completed_runs_once_and_preserves_manual_changes() -> anyh
     upload(db, live, "completed").await?;
     assert_eq!(run(db, live).await?, published);
 
+    let received_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT received_at FROM careers WHERE run_id = $1")
+            .bind(live)
+            .fetch_one(db)
+            .await?;
+    assert!(received_at.is_some());
+
     let independent: Uuid = sqlx::query_scalar(
-        "INSERT INTO training_runs(account_id,scenario_id,run_mode)
-         VALUES('42',1,'independent') RETURNING run_id",
+        "INSERT INTO careers(account_id, scenario_id, run_mode)
+         VALUES('42', 1, 'independent') RETURNING run_id",
     )
     .fetch_one(db)
     .await?;
@@ -181,14 +206,14 @@ async fn alpha_shares_completed_runs_once_and_preserves_manual_changes() -> anyh
         .assert_automatic("public", None);
 
     sqlx::query(
-        "UPDATE training_runs SET sharing_decided=true, auto_shared=false,
+        "UPDATE careers SET sharing_decided=true, auto_shared=false,
           visibility='private', share_id=NULL WHERE run_id=$1",
     )
     .bind(live)
     .execute(db)
     .await?;
     sqlx::query(
-        "UPDATE training_runs SET sharing_decided=true, auto_shared=false,
+        "UPDATE careers SET sharing_decided=true, auto_shared=false,
           visibility='unlisted', share_scope='summary_only', share_id='explicit' WHERE run_id=$1",
     )
     .bind(finished)
@@ -198,7 +223,6 @@ async fn alpha_shares_completed_runs_once_and_preserves_manual_changes() -> anyh
 
     upload(db, live, "completed").await?;
     upload(db, finished, "completed").await?;
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
     run(db, live).await?.assert_private();
     assert_eq!(run(db, finished).await?, explicit);
     schema.drop().await
@@ -209,20 +233,12 @@ async fn alpha_shares_completed_runs_once_and_preserves_manual_changes() -> anyh
 async fn private_default_and_hidden_profile_protect_both_kinds_of_upload() -> anyhow::Result<()> {
     let schema = fixture().await?;
     let db = &schema.db;
-    sqlx::raw_sql(MIGRATION).execute(db).await?;
     sqlx::query(
         "INSERT INTO user_privacy_settings (account_id, hidden_sections)
          VALUES ('42', '{private_new_uploads}')",
     )
     .execute(db)
     .await?;
-
-    let old = Uuid::new_v4();
-    upload(db, old, "completed").await?;
-    let old_replay = new_replay(db).await?;
-    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
-    run(db, old).await?.assert_private();
-    replay(db, old_replay).await?.assert_private();
 
     let fresh = Uuid::new_v4();
     upload(db, fresh, "completed").await?;
@@ -234,17 +250,12 @@ async fn private_default_and_hidden_profile_protect_both_kinds_of_upload() -> an
         .execute(db)
         .await?;
     upload(db, fresh, "completed").await?;
-    sqlx::raw_sql(ROLLOUT).execute(db).await?;
-    for id in [old, fresh] {
-        let saved = run(db, id).await?;
-        saved.assert_private();
-        assert!(saved.sharing_decided);
-    }
-    for id in [old_replay, fresh_replay] {
-        let saved = replay(db, id).await?;
-        saved.assert_private();
-        assert!(saved.sharing_decided);
-    }
+    let saved = run(db, fresh).await?;
+    saved.assert_private();
+    assert!(saved.sharing_decided);
+    let saved_replay = replay(db, fresh_replay).await?;
+    saved_replay.assert_private();
+    assert!(saved_replay.sharing_decided);
 
     sqlx::query("UPDATE user_privacy_settings SET profile_hidden=true")
         .execute(db)
@@ -262,30 +273,23 @@ async fn private_default_and_hidden_profile_protect_both_kinds_of_upload() -> an
 async fn unlisted_default_keeps_full_links_and_private_takes_precedence() -> anyhow::Result<()> {
     let schema = fixture().await?;
     let db = &schema.db;
-    sqlx::raw_sql(MIGRATION).execute(db).await?;
     sqlx::query(
         "INSERT INTO user_privacy_settings (account_id, hidden_sections)
          VALUES ('42', '{unlisted_new_uploads}')",
     )
     .execute(db)
     .await?;
-    let existing = Uuid::new_v4();
-    upload(db, existing, "completed").await?;
-    let existing_replay = new_replay(db).await?;
-    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
 
     let fresh = Uuid::new_v4();
     upload(db, fresh, "in_progress").await?;
     upload(db, fresh, "completed").await?;
     let fresh_replay = new_replay(db).await?;
-    for id in [existing, fresh] {
-        run(db, id)
-            .await?
-            .assert_automatic("unlisted", Some("full_replay"));
-    }
-    for id in [existing_replay, fresh_replay] {
-        replay(db, id).await?.assert_automatic("unlisted", None);
-    }
+    run(db, fresh)
+        .await?
+        .assert_automatic("unlisted", Some("full_replay"));
+    replay(db, fresh_replay)
+        .await?
+        .assert_automatic("unlisted", None);
 
     sqlx::query(
         "UPDATE user_privacy_settings SET hidden_sections='{private_new_uploads,unlisted_new_uploads}'",
@@ -309,8 +313,6 @@ async fn unlisted_default_keeps_full_links_and_private_takes_precedence() -> any
 async fn legacy_preferences_use_the_stricter_choice_for_both_uploads() -> anyhow::Result<()> {
     let schema = fixture().await?;
     let db = &schema.db;
-    sqlx::raw_sql(MIGRATION).execute(db).await?;
-    sqlx::raw_sql(UUID_DEFAULT_MIGRATION).execute(db).await?;
     let app = crate::handlers::profile::router().with_state(state_with(db.clone()));
     let owner = sqlx::query_scalar("SELECT user_id FROM linked_accounts WHERE account_id='42'")
         .fetch_one(db)

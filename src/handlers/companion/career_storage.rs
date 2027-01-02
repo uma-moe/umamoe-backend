@@ -900,7 +900,194 @@ mod tests {
         .execute(db)
         .await?;
 
-        let app = protected_router().with_state(state_with(db.clone()));
+        for sql in [
+            include_str!("../../../migrations/20261223000002_replay_overviews.sql"),
+            include_str!(
+                "../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+            ),
+            include_str!("../../../migrations/20261227110000_race_checks.sql"),
+            include_str!("../../../migrations/20261231000000_races_and_race_setups.sql"),
+            include_str!("../../../migrations/20261231020000_storage_copy_tables.sql"),
+            include_str!("../../../migrations/20261231030000_career_races.sql"),
+            include_str!(
+                "../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"
+            ),
+            include_str!(
+                "../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql"
+            ),
+        ] {
+            sqlx::raw_sql(sql).execute(db).await?;
+        }
+
+        let owner_race_id = Uuid::new_v4();
+        let owner_race_key = format!("u/{account}/2026-12/{owner_race_id}.json.gz");
+        sqlx::query(
+            "INSERT INTO races (replay_id, account_id, race_kind, recording_key)
+             VALUES ($1, $2, 'cm', $3)",
+        )
+        .bind(owner_race_id)
+        .bind(account)
+        .bind(&owner_race_key)
+        .execute(db)
+        .await?;
+        sqlx::query("INSERT INTO race_setups (replay_id, format, setup) VALUES ($1, 1, $2)")
+            .bind(owner_race_id)
+            .bind(b"setup-bytes".as_slice())
+            .execute(db)
+            .await?;
+
+        let other_race_id = Uuid::new_v4();
+        let other_race_key = format!("u/{other_account}/2026-12/{other_race_id}.json.gz");
+        sqlx::query(
+            "INSERT INTO races (replay_id, account_id, race_kind, recording_key)
+             VALUES ($1, $2, 'cm', $3)",
+        )
+        .bind(other_race_id)
+        .bind(other_account)
+        .bind(&other_race_key)
+        .execute(db)
+        .await?;
+
+        let waiting_id = Uuid::new_v4();
+        let waiting_key = format!("u/{account}/career-races/{waiting_id}.json.gz");
+        sqlx::query(
+            "INSERT INTO career_races_waiting (
+                 replay_id, account_id, run_id, region, turn, race_id,
+                 recorded_at, signed, recording_key
+             ) VALUES ($1, $2, $3, 'global', 12, 1001, NOW(), TRUE, $4)",
+        )
+        .bind(waiting_id)
+        .bind(account)
+        .bind(normal_id)
+        .bind(&waiting_key)
+        .execute(db)
+        .await?;
+
+        let set_id = normal_id;
+        let file_key = format!("career-races/2026-12/pack-{set_id}.races.zst");
+        let file_id: i32 = sqlx::query_scalar(
+            "INSERT INTO career_race_files (file_key, file_bytes, race_count)
+             VALUES ($1, 128, 1) RETURNING file_id",
+        )
+        .bind(&file_key)
+        .fetch_one(db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO career_race_sets (
+                 set_id, account_id, is_career_known, region, recorded_at, signed,
+                 replay_ids, turns, race_ids, ranks, file_id, block_offset, block_bytes
+             ) VALUES (
+                 $1, $2, TRUE, 'global', NOW(), TRUE,
+                 ARRAY[$3]::uuid[], ARRAY[12]::smallint[], ARRAY[1001]::int[], ARRAY[1]::smallint[],
+                 $4, 0, 128
+             )",
+        )
+        .bind(set_id)
+        .bind(account)
+        .bind(waiting_id)
+        .bind(file_id)
+        .execute(db)
+        .await?;
+
+        let work_dir_root =
+            std::env::temp_dir().join(format!("umamoe-delete-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(
+            work_dir_root.join(format!("runs/u/{account}/runs/manual/2026-10")),
+        )?;
+        std::fs::create_dir_all(work_dir_root.join(format!("replays/u/{account}/2026-12")))?;
+        std::fs::create_dir_all(work_dir_root.join(format!("replays/u/{account}/career-races")))?;
+        std::fs::write(work_dir_root.join(".umapyon-work-dir"), b"ok")?;
+        let owner_run_jsonl = work_dir_root.join(format!(
+            "runs/u/{account}/runs/manual/2026-10/{old_id}.jsonl"
+        ));
+        let owner_replay_file = work_dir_root.join(format!("replays/{owner_race_key}"));
+        let owner_waiting_file = work_dir_root.join(format!("replays/{waiting_key}"));
+        std::fs::write(&owner_run_jsonl, b"{\"turn_doc\":{}}\n")?;
+        std::fs::write(&owner_replay_file, b"replay")?;
+        std::fs::write(&owner_waiting_file, b"waiting")?;
+
+        let r2_store =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+                format!("runs/{normal_log_key}"),
+                format!("runs/u/{account}/runs/manual/2026-10/{old_id}/run.json.gz"),
+                format!("runs/u/{account}/runs/manual/2026-10/{old_id}/turns/turn-001.json.gz"),
+                format!("replays/{owner_race_key}"),
+                format!("replays/{waiting_key}"),
+                format!("replays/{other_race_key}"),
+            ])));
+        let mock_r2_app = {
+            use axum::{
+                extract::{Path as AxumPath, Query as AxumQuery, State as AxumState},
+                routing::get,
+                Router,
+            };
+            use std::collections::{HashMap, HashSet};
+            use std::sync::{Arc, Mutex};
+
+            async fn list_objs(
+                AxumState(store): AxumState<Arc<Mutex<HashSet<String>>>>,
+                AxumPath(bucket): AxumPath<String>,
+                AxumQuery(params): AxumQuery<HashMap<String, String>>,
+            ) -> String {
+                let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+                let bucket_prefix = format!("{bucket}/");
+                let mut keys: Vec<String> = store
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|full| full.strip_prefix(&bucket_prefix))
+                    .filter(|key| key.starts_with(prefix))
+                    .map(str::to_owned)
+                    .collect();
+                keys.sort_unstable();
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                for key in keys {
+                    xml.push_str("<Contents><Key>");
+                    xml.push_str(&key);
+                    xml.push_str("</Key></Contents>");
+                }
+                xml.push_str("</ListBucketResult>");
+                xml
+            }
+
+            async fn delete_obj(
+                AxumState(store): AxumState<Arc<Mutex<HashSet<String>>>>,
+                AxumPath((bucket, key)): AxumPath<(String, String)>,
+            ) -> StatusCode {
+                store.lock().unwrap().remove(&format!("{bucket}/{key}"));
+                StatusCode::NO_CONTENT
+            }
+
+            Router::new()
+                .route("/:bucket", get(list_objs))
+                .route("/:bucket/*key", axum::routing::delete(delete_obj))
+                .with_state(r2_store.clone())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let r2_server =
+            tokio::spawn(async move { axum::serve(listener, mock_r2_app).await.unwrap() });
+
+        let mut app_state = state_with(db.clone());
+        app_state.work_dir = Some(std::sync::Arc::new(
+            crate::handlers::companion::work_dir::WorkDir::new(work_dir_root.clone()),
+        ));
+        app_state.r2 = Some(std::sync::Arc::new(crate::r2::R2Client::with_config(
+            crate::r2::R2Config {
+                endpoint: format!("http://{addr}"),
+                host: addr.to_string(),
+                access_key_id: "AKIA".into(),
+                secret_access_key: "SECRET".into(),
+                runs_bucket: "runs".into(),
+                replays_bucket: "replays".into(),
+                shares_bucket: "shares".into(),
+                data_bucket: "data".into(),
+                shares_public_url: "https://share.uma.moe".into(),
+                data_public_url: "https://data.uma.moe".into(),
+            },
+        )));
+
+        let app = protected_router().with_state(app_state);
         let reply = send(
             app,
             "DELETE",
@@ -911,10 +1098,14 @@ mod tests {
         .await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
 
-        let owner_left: (i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM training_runs WHERE account_id = $1),
-                    (SELECT COUNT(*) FROM careers WHERE account_id = $1),
-                    (SELECT COUNT(*) FROM career_checks WHERE run_id IN ($2, $3, $4, $5, $6))",
+        let owner_left: (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM careers WHERE account_id = $1),
+                    (SELECT COUNT(*) FROM career_checks WHERE run_id IN ($2, $3, $4, $5, $6)),
+                    (SELECT COUNT(*) FROM races WHERE account_id = $1),
+                    (SELECT COUNT(*) FROM race_setups WHERE replay_id = $7),
+                    (SELECT COUNT(*) FROM career_races_waiting WHERE account_id = $1),
+                    (SELECT COUNT(*) FROM career_race_sets WHERE account_id = $1 AND deleted_at IS NULL),
+                    (SELECT COUNT(*) FROM career_race_files WHERE file_id = $8 AND dirty_since IS NULL)",
         )
         .bind(account)
         .bind(normal_id)
@@ -922,14 +1113,22 @@ mod tests {
         .bind(array_stats_id)
         .bind(missing_id)
         .bind(orphan_id)
+        .bind(owner_race_id)
+        .bind(file_id)
         .fetch_one(db)
         .await?;
-        assert_eq!(owner_left, (0, 0, 0));
+        assert_eq!(owner_left, (0, 0, 0, 0, 0, 0, 0));
+
+        assert!(!owner_run_jsonl.exists());
+        assert!(!owner_replay_file.exists());
+        assert!(!owner_waiting_file.exists());
+        let remaining_r2: Vec<String> = r2_store.lock().unwrap().iter().cloned().collect();
+        assert_eq!(remaining_r2, vec![format!("replays/{other_race_key}")]);
 
         let other_left: (i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM training_runs WHERE account_id = $1),
-                    (SELECT COUNT(*) FROM careers WHERE account_id = $1),
-                    (SELECT COUNT(*) FROM career_checks WHERE run_id = $2)",
+            "SELECT (SELECT COUNT(*) FROM careers WHERE account_id = $1),
+                    (SELECT COUNT(*) FROM career_checks WHERE run_id = $2),
+                    (SELECT COUNT(*) FROM races WHERE account_id = $1)",
         )
         .bind(other_account)
         .bind(other_id)
@@ -937,6 +1136,33 @@ mod tests {
         .await?;
         assert_eq!(other_left, (1, 1, 1));
 
+        let part2_sql = include_str!("../../../scripts/part2-drop-legacy-tables.sql");
+        sqlx::raw_sql(part2_sql).execute(db).await?;
+        sqlx::raw_sql(part2_sql).execute(db).await?;
+
+        let legacy_tables_left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.tables
+             WHERE table_schema = current_schema()
+               AND table_name IN (
+                   'race_replays', 'training_runs', 'training_run_derived',
+                   'storage_copy_state', 'storage_copy_failures'
+               )",
+        )
+        .fetch_one(db)
+        .await?;
+        assert_eq!(legacy_tables_left, 0);
+
+        let new_tables_left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.tables
+             WHERE table_schema = current_schema()
+               AND table_name IN ('careers', 'career_checks', 'races', 'race_setups')",
+        )
+        .fetch_one(db)
+        .await?;
+        assert_eq!(new_tables_left, 4);
+
+        r2_server.abort();
+        let _ = std::fs::remove_dir_all(&work_dir_root);
         schema.drop().await?;
         Ok(())
     }

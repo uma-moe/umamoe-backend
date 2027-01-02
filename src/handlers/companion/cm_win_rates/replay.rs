@@ -16,21 +16,12 @@ pub(in crate::handlers::companion) async fn replay(
     Path((account, cm_id, round_no, race_num)): Path<(String, i32, i16, i16)>,
 ) -> Result<Response, AppError> {
     enforce_section_visibility(&state, Some(&viewer), &account, "cm_results").await?;
-    let sql = if super::super::race_storage::read_new_race_tables() {
-        "SELECT w.replay_input FROM trainer_cm_win_rates w
+    let sql = "SELECT w.replay_input FROM trainer_cm_win_rates w
          JOIN linked_accounts l ON l.user_id=w.user_id AND l.account_id=w.account_id
          LEFT JOIN races r ON r.replay_id=w.replay_id AND r.account_id=w.account_id
          WHERE w.account_id=$1 AND w.cm_id=$2 AND w.round_no=$3 AND w.race_num=$4
            AND w.replay_input IS NOT NULL AND l.verification_status='verified'
-           AND (l.user_id=$5 OR (r.visibility='public' AND NOT r.redact_trainer))"
-    } else {
-        "SELECT w.replay_input FROM trainer_cm_win_rates w
-         JOIN linked_accounts l ON l.user_id=w.user_id AND l.account_id=w.account_id
-         LEFT JOIN race_replays r ON r.replay_id=w.replay_id AND r.account_id=w.account_id
-         WHERE w.account_id=$1 AND w.cm_id=$2 AND w.round_no=$3 AND w.race_num=$4
-           AND w.replay_input IS NOT NULL AND l.verification_status='verified'
-           AND (l.user_id=$5 OR (r.visibility='public' AND NOT r.redact_trainer))"
-    };
+           AND (l.user_id=$5 OR (r.visibility='public' AND NOT r.redact_trainer))";
     let sqlx::types::Json(mut race) = sqlx::query_scalar::<_, sqlx::types::Json<Upload>>(sql)
         .bind(account)
         .bind(cm_id)

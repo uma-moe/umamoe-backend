@@ -1,4 +1,5 @@
 use super::has_recording;
+use crate::handlers::companion::race_storage;
 use serde_json::json;
 
 use crate::handlers::test_support::{insert_user, send, session_of, state_with, TestSchema};
@@ -17,6 +18,9 @@ use std::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+const CUTOVER_MIGRATION: &str =
+    include_str!("../../../../migrations/20270101010000_cutover_writes_to_careers_and_races.sql");
 
 #[test]
 fn accepts_single_and_multi_race_replays() {
@@ -86,20 +90,41 @@ async fn share_link_persists_until_revoked() -> anyhow::Result<()> {
 }
 
 async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261202000001_add_companion_tables.sql"
-    ))
-    .execute(db)
-    .await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261223000002_replay_overviews.sql"
-    ))
-    .execute(db)
-    .await?;
     for migration in [
-        include_str!("../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"),
-        include_str!("../../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"),
+        "CREATE TABLE IF NOT EXISTS team_stadium (
+             trainer_id VARCHAR(255), trained_chara_id INT, card_id BIGINT, scenario_id INT,
+             speed INT, stamina INT, power INT, guts INT, wiz INT, rank_score INT
+         );",
+        include_str!("../../../../migrations/20261202000001_add_companion_tables.sql"),
+        include_str!(
+            "../../../../migrations/20261202000002_training_runs_turn_folders_and_mode_separation.sql"
+        ),
+        include_str!("../../../../migrations/20261207030000_add_inventory_source.sql"),
+        include_str!("../../../../migrations/20261223000000_cm_win_rates.sql"),
+        include_str!("../../../../migrations/20261223000002_replay_overviews.sql"),
+        include_str!("../../../../migrations/20261223000005_cm_mood_draws.sql"),
+        include_str!(
+            "../../../../migrations/20261223010001_companion_normalized_columns_and_indexes.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261223010002_companion_rollups_and_derived_tables.sql"
+        ),
+        include_str!("../../../../migrations/20261223010003_training_run_log_scores.sql"),
+        include_str!(
+            "../../../../migrations/20261223020001_race_replays_setup_and_sim_verification.sql"
+        ),
         include_str!("../../../../migrations/20261223020004_record_sharing.sql"),
+        include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql"),
+        include_str!("../../../../migrations/20261224000000_training_run_saved_turns.sql"),
+        include_str!("../../../../migrations/20261225000000_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261225000001_backfill_bot_verified_runs.sql"),
+        include_str!("../../../../migrations/20261227000001_signed_companion_records.sql"),
+        include_str!("../../../../migrations/20261227100000_live_run_checks.sql"),
+        include_str!("../../../../migrations/20261227110000_race_checks.sql"),
+        include_str!("../../../../migrations/20261231000000_races_and_race_setups.sql"),
+        include_str!("../../../../migrations/20261231010000_careers_and_career_checks.sql"),
+        CUTOVER_MIGRATION,
+        CUTOVER_MIGRATION,
     ] {
         sqlx::raw_sql(migration).execute(db).await?;
     }
@@ -107,10 +132,14 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     let viewer = insert_user(db, "Visitor").await?;
     sqlx::query("INSERT INTO linked_accounts(account_id,user_id,verification_status) VALUES('42',$1,'verified')")
         .bind(owner).execute(db).await?;
-    sqlx::query("INSERT INTO companion_sessions(user_id,token_prefix,token_hash,last_used_at) VALUES($1,'abc','hash',now())")
-        .bind(viewer).execute(db).await?;
+    sqlx::query("INSERT INTO companion_sessions(user_id,token_prefix,token_hash,last_used_at) VALUES($1,'abc','hash',now()), ($2,'own','own-hash',now())")
+        .bind(viewer)
+        .bind(owner)
+        .execute(db)
+        .await?;
     let id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO race_replays(account_id,r2_key,summary) VALUES('42','private','{\"round_no\":1}') RETURNING replay_id",
+        "INSERT INTO races(account_id, recording_key, round_no, visibility, sharing_decided)
+         VALUES('42', 'private', 1, 'private', TRUE) RETURNING replay_id",
     )
     .fetch_one(db)
     .await?;
@@ -236,17 +265,20 @@ async fn check_sharing(db: &PgPool) -> anyhow::Result<()> {
     assert_eq!(visible_again.status, StatusCode::OK);
 
     update(owner, "private").await;
-    sqlx::query("UPDATE race_replays SET r2_key=NULL, setup_json=NULL WHERE replay_id=$1")
+    sqlx::query("UPDATE races SET recording_key=NULL WHERE replay_id=$1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    sqlx::query("DELETE FROM race_setups WHERE replay_id=$1")
         .bind(id)
         .execute(db)
         .await?;
     let failed = update(owner, "public").await;
     assert_eq!(failed.status, StatusCode::BAD_REQUEST);
-    let visibility: String =
-        sqlx::query_scalar("SELECT visibility FROM race_replays WHERE replay_id=$1")
-            .bind(id)
-            .fetch_one(db)
-            .await?;
+    let visibility: String = sqlx::query_scalar("SELECT visibility FROM races WHERE replay_id=$1")
+        .bind(id)
+        .fetch_one(db)
+        .await?;
     assert_eq!(visibility, "private");
     assert!(files.lock().unwrap().is_empty());
 
@@ -268,12 +300,18 @@ async fn check_setup_only_playback(
         "race_horse_data_array": [{"frame_order":1, "card_id":100101}]
     });
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO race_replays(account_id, course_id, setup_json)
-         VALUES('42', 10606, $1) RETURNING replay_id",
+        "INSERT INTO races(account_id, course_id)
+         VALUES('42', 10606) RETURNING replay_id",
     )
-    .bind(&setup)
     .fetch_one(db)
     .await?;
+    let packed = race_storage::pack_and_verify_setup(&setup, None)?;
+    sqlx::query("INSERT INTO race_setups(replay_id, format, setup) VALUES($1, $2, $3)")
+        .bind(id)
+        .bind(race_storage::SETUP_FORMAT_ZSTD)
+        .bind(&packed)
+        .execute(db)
+        .await?;
     let token = id.to_string();
 
     let url = format!("/shares/replays/{token}?include_payload=true");
@@ -315,11 +353,8 @@ async fn check_automatic_playback(
     payload: &serde_json::Value,
     files: &Snapshots,
 ) -> anyhow::Result<()> {
-    let uuid_migration =
-        include_str!("../../../../migrations/20261223030001_uuid_direct_record_sharing.sql");
-    sqlx::raw_sql(uuid_migration).execute(db).await?;
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private')
+        "INSERT INTO races(account_id, recording_key) VALUES('42', 'private')
          RETURNING replay_id",
     )
     .fetch_one(db)
@@ -346,13 +381,13 @@ async fn check_automatic_playback(
     )
     .await;
     assert_eq!(revoked.status, StatusCode::OK, "{}", revoked.body);
-    sqlx::raw_sql(uuid_migration).execute(db).await?;
+    sqlx::raw_sql(CUTOVER_MIGRATION).execute(db).await?;
 
     let missing = send(app.clone(), "GET", &url, session_of(viewer), None).await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     let stays_private: bool = sqlx::query_scalar(
         "SELECT visibility='private' AND share_id IS NULL AND NOT auto_shared AND sharing_decided
-         FROM race_replays WHERE replay_id=$1",
+         FROM races WHERE replay_id=$1",
     )
     .bind(id)
     .fetch_one(db)
@@ -363,7 +398,7 @@ async fn check_automatic_playback(
         .execute(db)
         .await?;
     let unlisted_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO race_replays(account_id,r2_key) VALUES('42','private') RETURNING replay_id",
+        "INSERT INTO races(account_id, recording_key) VALUES('42', 'private') RETURNING replay_id",
     )
     .fetch_one(db)
     .await?;

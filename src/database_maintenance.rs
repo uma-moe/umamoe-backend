@@ -338,6 +338,7 @@ pub(crate) async fn recover_stale_processing_tasks(
     .await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn count_stale_processing_tasks(
     pool: &PgPool,
     stale_hours: u64,
@@ -363,6 +364,7 @@ pub(crate) async fn count_stale_processing_tasks(
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn recover_zombie_processing_tasks(
     pool: &PgPool,
     stale_hours: u64,
