@@ -1,0 +1,59 @@
+name: Test
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+# A new push stops the old run.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Rust Tests
+    # Tests run on our own server, so they use no paid GitHub minutes. Pull requests from forks run on
+    # GitHub, because the server must not run code from strangers. The server also enforces this itself.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.BUILD_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    # Some tests create and drop their own databases here. The port is free to change, so runs side by
+    # side do not collide.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 127.0.0.1::5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Every job starts in an empty directory, so our own server keeps compiled code outside of it.
+      - name: Keep compiled code
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$HOME/target/umamoe-backend" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+        run: cargo test
