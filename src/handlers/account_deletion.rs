@@ -115,6 +115,7 @@ pub(crate) async fn delete_user_in(
     for sql in [
         "DELETE FROM career_plans WHERE account_id = ANY($1) OR user_id_owner = $2",
         "DELETE FROM race_schedules WHERE account_id = ANY($1) OR user_id_owner = $2",
+        "DELETE FROM support_decks WHERE account_id = ANY($1) OR user_id_owner = $2",
     ] {
         sqlx::query(sql)
             .bind(&solely_owned_account_ids)

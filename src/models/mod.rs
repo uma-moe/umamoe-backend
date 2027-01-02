@@ -16,6 +16,7 @@ mod sharing;
 pub mod simulator;
 mod stats;
 mod support_cards;
+pub mod support_deck;
 mod tasks;
 
 // Re-export everything from each module except common (items from common are imported directly where needed)
