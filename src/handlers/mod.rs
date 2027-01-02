@@ -21,6 +21,7 @@ pub mod simulator;
 pub mod simulator_guard;
 pub mod stats;
 pub mod suggestions;
+pub mod support_decks;
 pub mod tasks;
 #[cfg(test)]
 pub(crate) mod test_support;

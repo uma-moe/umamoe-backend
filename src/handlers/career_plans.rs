@@ -21,7 +21,7 @@ use crate::models::career_plan::{
 use crate::models::region::Region;
 
 const SHARE_URL_BASE: &str = "/career-plans";
-const MAX_DECK_SLOTS: usize = 6;
+pub(crate) const MAX_DECK_SLOTS: usize = 6;
 const MAX_PLANS_PER_ACCOUNT: i64 = 200;
 const MAX_TARGET_STAT: i64 = 2000;
 pub(crate) const MAX_NAME_CHARS: usize = 64;
@@ -387,7 +387,7 @@ fn validate_parent(parent: &Value, field: &str) -> Result<(), AppError> {
     }
 }
 
-fn array_or_empty<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], AppError> {
+pub(crate) fn array_or_empty<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], AppError> {
     match value {
         Value::Null => Ok(&[]),
         Value::Array(items) => Ok(items),
@@ -446,7 +446,7 @@ fn validate_id_lists<'a>(
     Ok(())
 }
 
-fn validate_deck_slot(slot: &Value, field: &str) -> Result<(), AppError> {
+pub(crate) fn validate_deck_slot(slot: &Value, field: &str) -> Result<(), AppError> {
     let object = as_object(slot, field)?;
     let role = object
         .get("role")

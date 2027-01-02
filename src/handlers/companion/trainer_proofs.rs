@@ -48,13 +48,14 @@ const MOST_PROOFS_PER_DAY: i64 = 20;
 const MOST_TRUSTED: i64 = 5;
 /// Everything a linked trainer opens to its owner. Unlinking keeps these rows, so a login alone must
 /// not open them. A new table with data of a trainer belongs in here.
-const OWNER_TABLES: [&str; 20] = [
+const OWNER_TABLES: [&str; 21] = [
     "career_plans",
     "career_race_sets",
     "career_races_waiting",
     "careers",
     "race_schedules",
     "races",
+    "support_decks",
     "trainer_achievements",
     "trainer_cm_chara_stats",
     "trainer_cm_results",
