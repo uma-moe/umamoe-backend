@@ -139,7 +139,7 @@ Usage: umamoe-backend backfill-companion <all|races|careers|compaction|verify> [
 Targets:
   all                 Run races backfill, careers backfill, and career compaction
   races               Backfill races and race_setups (re-packs dictionary-less setups with --reset)
-  careers             Backfill careers and career_checks from training_runs
+  careers             Backfill careers and career_checks from training_runs, and retry rows that failed before
   compaction          Queue legacy file_format = 0 careers for umamoe-ingest log.json.zst compaction
   verify              Run full parity verification across legacy and new companion tables
 

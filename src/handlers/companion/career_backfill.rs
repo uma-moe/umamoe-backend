@@ -46,6 +46,13 @@ pub(super) enum CompactionBatchOutcome {
 pub(crate) struct CareerCopySummary {
     pub batches: usize,
     pub processed: usize,
+    pub retry: CopyRetrySummary,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CopyRetrySummary {
+    pub copied: usize,
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::FromRow)]
@@ -462,9 +469,20 @@ pub(crate) async fn run_copy(state: AppState) {
     loop {
         let delay = match process_copy_batch(&state.db).await {
             Ok(BackfillBatchOutcome::Processed(n)) if n as i64 >= COPY_BATCH_SIZE => BATCH_PAUSE,
-            Ok(BackfillBatchOutcome::Processed(_))
-            | Ok(BackfillBatchOutcome::Locked)
-            | Ok(BackfillBatchOutcome::Finished) => IDLE_TICK,
+            Ok(BackfillBatchOutcome::Processed(_)) | Ok(BackfillBatchOutcome::Locked) => IDLE_TICK,
+            Ok(BackfillBatchOutcome::Finished) => {
+                match retry_uncopied_runs(&state.db, COPY_BATCH_SIZE).await {
+                    Ok(CopyRetrySummary { failed: 0, .. }) => {}
+                    Ok(CopyRetrySummary { failed, .. }) => tracing::warn!(
+                        failed,
+                        "Some training_runs rows could not be copied to careers, see storage_copy_failures"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, "Companion career backfill copy retry failed");
+                    }
+                }
+                IDLE_TICK
+            }
             Err(error) => {
                 tracing::warn!(%error, "Companion career backfill copy batch failed");
                 ERROR_TICK
@@ -654,11 +672,18 @@ pub(crate) async fn run_copy_to_completion(
     if summary.processed > 0 {
         reopen_compaction_state(db).await?;
     }
+    summary.retry = retry_uncopied_runs(db, limit).await?;
 
     println!(
-        "careers backfill complete: batches={} processed={}",
-        summary.batches, summary.processed
+        "careers backfill complete: batches={} processed={} retried_ok={} still_failing={}",
+        summary.batches, summary.processed, summary.retry.copied, summary.retry.failed
     );
+    if summary.retry.failed > 0 {
+        println!(
+            "careers backfill: WARNING {} training_runs row(s) could not be copied; see storage_copy_failures (name = '{COPY_TASK_NAME}'), fix the cause and re-run `backfill-companion careers`",
+            summary.retry.failed
+        );
+    }
     Ok(summary)
 }
 
@@ -774,6 +799,17 @@ pub(crate) async fn run_compaction_to_completion(
                     summary.progress.remaining_file_format_0,
                     summary.progress.failed_count,
                 );
+                let failed_copies: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM storage_copy_failures WHERE name = $1",
+                )
+                .bind(COPY_TASK_NAME)
+                .fetch_one(db)
+                .await?;
+                if failed_copies > 0 {
+                    println!(
+                        "career compaction: WARNING {failed_copies} training_runs row(s) failed to copy and were not compacted; fix the cause and re-run `backfill-companion careers`, then compaction"
+                    );
+                }
                 return Ok(summary);
             }
         }
@@ -1113,17 +1149,45 @@ pub(super) async fn process_copy_batch_with_limit(
         return Ok(BackfillBatchOutcome::Finished);
     }
 
-    let has_veteran_table: bool =
-        sqlx::query_scalar("SELECT to_regclass('veteran_characters') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-
-    let mut last_id = None;
     let processed_count = rows.len();
-    for row in &rows {
-        last_id = Some(row.run_id);
+    let last_id = rows.last().map(|row| row.run_id);
+    copy_rows(&mut tx, &rows).await?;
+
+    let finished = (processed_count as i64) < limit;
+    sqlx::query(
+        "UPDATE storage_copy_state
+         SET position = $2,
+             done = done + $3,
+             finished_at = CASE WHEN $4 THEN NOW() ELSE NULL END
+         WHERE name = $1",
+    )
+    .bind(COPY_TASK_NAME)
+    .bind(last_id)
+    .bind(processed_count as i64)
+    .bind(finished)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(BackfillBatchOutcome::Processed(processed_count))
+}
+
+/// Copies each run in its own savepoint and returns how many failed. A failure is recorded in
+/// `storage_copy_failures`, and a later success clears it.
+async fn copy_rows(
+    conn: &mut sqlx::PgConnection,
+    rows: &[PendingCareerCopyRow],
+) -> Result<usize, sqlx::Error> {
+    let can_read_veterans: bool = sqlx::query_scalar(
+        "SELECT COALESCE(has_table_privilege(to_regclass('veteran_characters'), 'SELECT'), FALSE)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let mut failed = 0;
+    for row in rows {
         sqlx::query("SAVEPOINT career_copy_row")
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
 
         let row_result: Result<(), sqlx::Error> = async {
@@ -1132,7 +1196,7 @@ pub(super) async fn process_copy_batch_with_limit(
                 .as_ref()
                 .is_none_or(|lbs| lbs.is_empty())
             {
-                let vet_supports: Option<Value> = if has_veteran_table {
+                let vet_supports: Option<Value> = if can_read_veterans {
                     if let Some(trained_chara_id) = row.trained_chara_id {
                         sqlx::query_scalar(
                             "SELECT support_card_list
@@ -1141,7 +1205,7 @@ pub(super) async fn process_copy_batch_with_limit(
                         )
                         .bind(&row.account_id)
                         .bind(trained_chara_id)
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut *conn)
                         .await?
                     } else {
                         None
@@ -1164,7 +1228,7 @@ pub(super) async fn process_copy_batch_with_limit(
                     )
                     .bind(row.run_id)
                     .bind(&lbs)
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
                 }
             }
@@ -1175,7 +1239,7 @@ pub(super) async fn process_copy_batch_with_limit(
                  WHERE r.run_id = $1",
             )
             .bind(row.run_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
 
             Ok(())
@@ -1185,39 +1249,79 @@ pub(super) async fn process_copy_batch_with_limit(
         match row_result {
             Ok(()) => {
                 sqlx::query("RELEASE SAVEPOINT career_copy_row")
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
-                clear_failure(&mut tx, COPY_TASK_NAME, row.run_id).await?;
+                clear_failure(conn, COPY_TASK_NAME, row.run_id).await?;
             }
             Err(err) => {
+                failed += 1;
                 sqlx::query("ROLLBACK TO SAVEPOINT career_copy_row")
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
                 sqlx::query("RELEASE SAVEPOINT career_copy_row")
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
-                record_failure(&mut tx, COPY_TASK_NAME, row.run_id, &err.to_string()).await?;
+                record_failure(conn, COPY_TASK_NAME, row.run_id, &err.to_string()).await?;
             }
         }
     }
 
-    let finished = (processed_count as i64) < limit;
-    sqlx::query(
-        "UPDATE storage_copy_state
-         SET position = $2,
-             done = done + $3,
-             finished_at = CASE WHEN $4 THEN NOW() ELSE NULL END
-         WHERE name = $1",
-    )
-    .bind(COPY_TASK_NAME)
-    .bind(last_id)
-    .bind(processed_count as i64)
-    .bind(finished)
-    .execute(&mut *tx)
-    .await?;
+    Ok(failed)
+}
 
-    tx.commit().await?;
-    Ok(BackfillBatchOutcome::Processed(processed_count))
+/// Tries every run the finished cursor left behind once more: recorded failures, and runs with no
+/// `careers` row because the sync trigger failed.
+pub(super) async fn retry_uncopied_runs(
+    db: &PgPool,
+    batch_limit: i64,
+) -> Result<CopyRetrySummary, sqlx::Error> {
+    let limit = batch_limit.max(1);
+    let mut summary = CopyRetrySummary::default();
+    let mut after: Option<Uuid> = None;
+
+    loop {
+        let mut tx = db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(COPY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+
+        let rows: Vec<PendingCareerCopyRow> = sqlx::query_as(
+            "SELECT run_id, account_id, trained_chara_id, card_id, scenario_id, deck, deck_limit_breaks, summary_metrics
+             FROM training_runs t
+             WHERE ($1::uuid IS NULL OR t.run_id > $1)
+               AND (
+                   NOT EXISTS (SELECT 1 FROM careers c WHERE c.run_id = t.run_id)
+                   OR EXISTS (
+                       SELECT 1 FROM storage_copy_failures f
+                       WHERE f.name = $2 AND f.id = t.run_id
+                   )
+               )
+             ORDER BY t.run_id ASC
+             LIMIT $3
+             FOR UPDATE OF t",
+        )
+        .bind(after)
+        .bind(COPY_TASK_NAME)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let Some(last) = rows.last() else {
+            break;
+        };
+        after = Some(last.run_id);
+
+        let failed = copy_rows(&mut tx, &rows).await?;
+        tx.commit().await?;
+        summary.failed += failed;
+        summary.copied += rows.len() - failed;
+    }
+
+    if summary.copied > 0 {
+        reopen_compaction_state(db).await?;
+    }
+    Ok(summary)
 }
 
 pub(super) async fn process_compaction_batch(
@@ -1327,8 +1431,14 @@ pub(super) async fn process_compaction_batch_with_limit(
                  FROM training_runs t
                  LEFT JOIN careers c ON c.run_id = t.run_id
                  WHERE c.run_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM storage_copy_failures f
+                       WHERE f.name = $1 AND f.id = t.run_id
+                   )
              )",
         )
+        .bind(COPY_TASK_NAME)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -1439,6 +1549,16 @@ mod tests {
     use super::*;
     use crate::handlers::test_support::TestSchema;
     use serde_json::json;
+
+    /// The workers' advisory locks are shared by the whole database, so tests that run a worker take
+    /// turns. The turn ends with the schema's only connection. Call it after the migrations, because
+    /// `CREATE INDEX CONCURRENTLY` waits for every open query.
+    async fn wait_for_worker_turn(db: &PgPool) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT pg_advisory_lock(hashtext('career-backfill-tests'))")
+            .execute(db)
+            .await?;
+        Ok(())
+    }
 
     async fn setup_career_backfill_schema() -> anyhow::Result<TestSchema> {
         let schema = TestSchema::create().await?;
@@ -1699,6 +1819,7 @@ mod tests {
     async fn career_backfill_copy_and_paced_compaction_work_end_to_end() -> anyhow::Result<()> {
         let schema = setup_career_backfill_schema().await?;
         let db = &schema.db;
+        wait_for_worker_turn(db).await?;
 
         let run_manual_old = Uuid::from_u128(1);
         let run_independent_old = Uuid::from_u128(2);
@@ -1969,6 +2090,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         let schema = setup_career_backfill_schema().await?;
         let db = &schema.db;
+        wait_for_worker_turn(db).await?;
         sqlx::query(
             "ALTER TABLE training_runs DROP CONSTRAINT IF EXISTS chk_training_runs_mode_integrity",
         )
@@ -2181,6 +2303,164 @@ mod tests {
         assert!(clean_report
             .format_report(false)
             .contains("Parity status: PASSED"));
+
+        schema.drop().await?;
+        Ok(())
+    }
+
+    /// The copy tests above use a short stand-in for the sync function. These need the real one.
+    async fn setup_real_sync_schema() -> anyhow::Result<TestSchema> {
+        let schema = setup_career_backfill_schema().await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/20261231010000_careers_and_career_checks.sql"
+        ))
+        .execute(&schema.db)
+        .await?;
+        Ok(schema)
+    }
+
+    async fn insert_finished_run(db: &PgPool, run_id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO training_runs (
+                 run_id, account_id, region, run_mode, status, scenario_id, card_id, trained_chara_id,
+                 has_turn_log, turn_count, deck, deck_card_ids, r2_prefix, r2_turns_prefix
+             ) VALUES (
+                 $1, '123456', 'global', 'manual', 'completed', 4, 100101, 555,
+                 TRUE, 12, '[30001]'::jsonb, ARRAY[30001],
+                 'u/123456/runs/manual/2026-11/r', 'u/123456/runs/manual/2026-11/r/turns'
+             )",
+        )
+        .bind(run_id)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    async fn failed_copies(db: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar("SELECT id FROM storage_copy_failures WHERE name = $1 ORDER BY id")
+            .bind(COPY_TASK_NAME)
+            .fetch_all(db)
+            .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn failed_copies_do_not_block_compaction_and_are_retried() -> anyhow::Result<()> {
+        let schema = setup_real_sync_schema().await?;
+        let db = &schema.db;
+        wait_for_worker_turn(db).await?;
+        let good = Uuid::from_u128(401);
+        let bad = [Uuid::from_u128(402), Uuid::from_u128(403)];
+
+        // The sync trigger only warns when it fails, so the bad runs get no careers row.
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE careers ADD CONSTRAINT refuse_copy CHECK (run_id NOT IN ('{}', '{}'))",
+            bad[0], bad[1]
+        ))
+        .execute(db)
+        .await?;
+        for run_id in [good, bad[0], bad[1]] {
+            insert_finished_run(db, run_id).await?;
+        }
+        sqlx::query(
+            "UPDATE training_runs
+             SET r2_log_key = 'u/123456/runs/manual/2026-11/r/log.json.zst'
+             WHERE run_id = $1",
+        )
+        .bind(good)
+        .execute(db)
+        .await?;
+
+        // Nothing has tried to copy the bad runs yet, so compaction still has to wait.
+        assert_eq!(
+            process_compaction_batch_with_limit(db, 10).await?,
+            CompactionBatchOutcome::WaitingForCareerCopy
+        );
+
+        // A batch size of one also proves that a retry pass ends when every run in it fails.
+        let first = run_copy_to_completion(db, Some(1), false).await?;
+        assert_eq!(first.processed, 3);
+        assert_eq!(
+            first.retry,
+            CopyRetrySummary {
+                copied: 0,
+                failed: 2
+            }
+        );
+        assert_eq!(failed_copies(db).await?, bad);
+
+        let compacted =
+            run_compaction_to_completion(db, Some(10), false, false, Duration::from_secs(1))
+                .await?;
+        assert!(compacted.finished);
+
+        // Once the cause is gone, the same command copies them without --reset.
+        sqlx::raw_sql("ALTER TABLE careers DROP CONSTRAINT refuse_copy")
+            .execute(db)
+            .await?;
+        let second = run_copy_to_completion(db, Some(1), false).await?;
+        assert_eq!(second.processed, 0);
+        assert_eq!(
+            second.retry,
+            CopyRetrySummary {
+                copied: 2,
+                failed: 0
+            }
+        );
+        assert!(failed_copies(db).await?.is_empty());
+
+        // The finished compaction task reopens for the runs that arrived late.
+        assert_eq!(
+            process_compaction_batch_with_limit(db, 10).await?,
+            CompactionBatchOutcome::Queued {
+                marked: 2,
+                failed: 0
+            }
+        );
+
+        schema.drop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ACCOUNT_TEST_DATABASE_URL"]
+    async fn copy_works_when_the_role_cannot_read_veterans() -> anyhow::Result<()> {
+        let schema = setup_real_sync_schema().await?;
+        let db = &schema.db;
+        wait_for_worker_turn(db).await?;
+        let run_id = Uuid::from_u128(501);
+        insert_finished_run(db, run_id).await?;
+        sqlx::raw_sql("DELETE FROM career_checks; DELETE FROM careers;")
+            .execute(db)
+            .await?;
+
+        let role = format!("backfill_test_{}", Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!(
+            "CREATE ROLE {role};
+             DO $$ BEGIN
+                 EXECUTE format('GRANT USAGE ON SCHEMA %I TO {role}', current_schema());
+                 EXECUTE format('GRANT ALL ON ALL TABLES IN SCHEMA %I TO {role}', current_schema());
+             END $$;
+             REVOKE ALL ON veteran_characters FROM {role};
+             SET ROLE {role};"
+        ))
+        .execute(db)
+        .await?;
+
+        let copied = process_copy_batch_with_limit(db, 10).await;
+        let failures = failed_copies(db).await;
+        sqlx::raw_sql(&format!(
+            "RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role};"
+        ))
+        .execute(db)
+        .await?;
+
+        assert_eq!(copied?, BackfillBatchOutcome::Processed(1));
+        assert!(failures?.is_empty());
+        let careers: Vec<Uuid> = sqlx::query_scalar("SELECT run_id FROM careers")
+            .fetch_all(db)
+            .await?;
+        assert_eq!(careers, [run_id]);
 
         schema.drop().await?;
         Ok(())
