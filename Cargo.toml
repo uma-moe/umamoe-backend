@@ -57,6 +57,7 @@ jsonwebtoken = "9"
 oauth2 = "5"
 rand = "0.8"
 sha2 = "0.10"
+subtle = "2"
 urlencoding = "2"
 async-trait = "0.1"
 
