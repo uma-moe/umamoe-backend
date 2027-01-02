@@ -1,18 +1,22 @@
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
-    http::HeaderMap,
-    response::{Json, Redirect},
+    extract::{ConnectInfo, Form, Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{delete, get, post},
     Json as AxumJson, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use oauth2::{
     basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
     EndpointNotSet, EndpointSet, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
-use rand::Rng;
+use rand::{rngs::OsRng, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -56,6 +60,8 @@ pub fn public_router() -> Router<AppState> {
         )
         .route("/login/:provider", get(login))
         .route("/callback/:provider", get(callback))
+        .route("/loopback/confirm", post(confirm_loopback_login))
+        .route("/loopback/exchange", post(exchange_loopback_code))
 }
 
 pub fn authenticated_router() -> Router<AppState> {
@@ -367,57 +373,68 @@ fn resolve_frontend_url(origin: Option<&str>) -> String {
 #[derive(Debug, Deserialize)]
 pub struct LoginParams {
     pub origin: Option<String>,
-    /// Umapyon desktop login: the port the app listens on. Only valid together with `nonce`.
+    /// Umapyon desktop login: the port the app listens on. Only valid together with `nonce` and `code_challenge`.
     pub loopback_port: Option<u16>,
     /// Umapyon desktop login: echoed back so the app can match the redirect to its request.
     pub nonce: Option<String>,
+    /// Umapyon desktop login: base64url(SHA-256(code_verifier)) checked when the code is traded for a token.
+    pub code_challenge: Option<String>,
 }
 
 /// Ports the Umapyon desktop app listens on for the login redirect.
 const LOOPBACK_PORTS: std::ops::RangeInclusive<u16> = 42420..=42430;
+/// How long the browser confirmation page stays valid before the player must start again.
+const LOOPBACK_CONFIRM_TTL: Duration = Duration::from_secs(120);
+/// How long a single-use loopback sign-in code stays valid before it must be traded for a token.
+const LOOPBACK_CODE_TTL: Duration = Duration::from_secs(60);
 
-/// Where a finished login hands its token back to the Umapyon desktop app (RFC 8252 loopback).
+/// Where a finished login hands its one-time code back to the Umapyon desktop app (RFC 8252 loopback).
 /// The host is always 127.0.0.1, so only the port comes from the request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct LoopbackTarget {
     port: u16,
     nonce: String,
+    code_challenge: String,
 }
 
 impl LoopbackTarget {
-    /// Checks the optional `loopback_port` + `nonce` login params. Both or neither.
-    fn from_params(port: Option<u16>, nonce: Option<&str>) -> Result<Option<Self>, AppError> {
-        let (port, nonce) = match (port, nonce) {
-            (None, None) => return Ok(None),
-            (Some(port), Some(nonce)) => (port, nonce),
+    /// Checks the optional `loopback_port` + `nonce` + `code_challenge` login params. All three or none.
+    fn from_params(
+        port: Option<u16>,
+        nonce: Option<&str>,
+        code_challenge: Option<&str>,
+    ) -> Result<Option<Self>, AppError> {
+        let (port, nonce, code_challenge) = match (port, nonce, code_challenge) {
+            (None, None, None) => return Ok(None),
+            (Some(port), Some(nonce), Some(code_challenge)) => (port, nonce, code_challenge),
             _ => {
                 return Err(AppError::BadRequest(
-                    "loopback_port and nonce must be sent together".into(),
+                    "loopback_port, nonce, and code_challenge must be sent together".into(),
                 ))
             }
         };
         if !LOOPBACK_PORTS.contains(&port) {
             return Err(AppError::BadRequest("loopback_port is out of range".into()));
         }
-        let nonce_ok = (16..=128).contains(&nonce.len())
-            && nonce
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if !nonce_ok {
+        if !valid_opaque_token(nonce) {
             return Err(AppError::BadRequest("nonce is invalid".into()));
+        }
+        if !valid_code_challenge(code_challenge) {
+            return Err(AppError::BadRequest("code_challenge is invalid".into()));
         }
         Ok(Some(Self {
             port,
             nonce: nonce.to_owned(),
+            code_challenge: code_challenge.to_owned(),
         }))
     }
 
-    /// The URL the browser is sent to after login, carrying the session token.
-    fn callback_url(&self, token: &str) -> String {
+    /// The URL the browser is sent to after the user confirms, carrying the one-time code.
+    fn callback_url(&self, code: &str) -> String {
         format!(
-            "http://127.0.0.1:{}/auth/callback?token={}&nonce={}",
+            "http://127.0.0.1:{}/auth/callback?code={}&nonce={}",
             self.port,
-            urlencoding::encode(token),
+            urlencoding::encode(code),
             urlencoding::encode(&self.nonce)
         )
     }
@@ -430,6 +447,209 @@ impl LoopbackTarget {
             urlencoding::encode(&self.nonce)
         )
     }
+}
+
+/// Verified user waiting for explicit confirmation in the browser before a one-time code is sent.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingLoopbackConfirm {
+    user_id: Uuid,
+    loopback: LoopbackTarget,
+}
+
+/// Short-lived, single-use loopback code that can only be traded for a token with the matching verifier.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingLoopbackCode {
+    user_id: Uuid,
+    code_challenge: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoopbackConfirmForm {
+    token: String,
+    decision: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoopbackExchangeRequest {
+    code: String,
+    code_verifier: String,
+}
+
+struct FinishedLogin {
+    user_id: Uuid,
+    display_name: Option<String>,
+}
+
+fn random_base64url_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn valid_opaque_token(value: &str) -> bool {
+    (16..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Checks that `challenge` is a canonical unpadded base64url-encoded 32-byte SHA-256 digest.
+fn valid_code_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(challenge)
+            .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+/// Checks RFC 7636 PKCE verifier format (43..=128 unreserved URI characters).
+fn valid_code_verifier(verifier: &str) -> bool {
+    (43..=128).contains(&verifier.len())
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn verify_code_challenge(verifier: &str, challenge: &str) -> bool {
+    let Ok(expected) = URL_SAFE_NO_PAD.decode(challenge) else {
+        return false;
+    };
+    if expected.len() != 32 {
+        return false;
+    }
+    let actual = Sha256::digest(verifier.as_bytes());
+    bool::from(actual.as_slice().ct_eq(&expected))
+}
+
+fn loopback_confirm_key(token: &str) -> String {
+    format!("oauth_loopback_confirm:{token}")
+}
+
+fn loopback_code_key(code: &str) -> String {
+    format!("oauth_loopback_code:{code}")
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn no_store_redirect(location: &str) -> Response {
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Redirect::to(location),
+    )
+        .into_response()
+}
+
+fn loopback_confirm_page(token: &str, port: u16, display_name: Option<&str>) -> Response {
+    let account_line = display_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            format!(
+                "<p class=\"who\">Signing in as <strong>{}</strong>.</p>",
+                escape_html(name)
+            )
+        })
+        .unwrap_or_default();
+
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"referrer\" content=\"no-referrer\">\
+         <title>Sign in to Umapyon · uma.moe</title>\
+         <style>\
+         :root{{color-scheme:light dark}}\
+         body{{font-family:system-ui,-apple-system,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem;background:Canvas;color:CanvasText}}\
+         main{{max-width:400px;width:100%;padding:1.75rem;border:1px solid color-mix(in srgb,CanvasText 16%,transparent);border-radius:12px;box-sizing:border-box}}\
+         h1{{font-size:1.25rem;margin:0 0 .75rem}}\
+         p{{margin:0 0 1rem;line-height:1.45;opacity:.85}}\
+         .who{{opacity:1}}\
+         .actions{{display:flex;gap:.75rem;margin-top:1.25rem}}\
+         button{{flex:1;padding:.65rem 1rem;border-radius:8px;font:inherit;font-weight:600;cursor:pointer;border:1px solid color-mix(in srgb,CanvasText 20%,transparent);background:transparent;color:inherit}}\
+         button.primary{{background:#5865f2;border-color:#5865f2;color:#fff}}\
+         </style></head><body><main>\
+         <h1>Sign in to Umapyon on this computer?</h1>\
+         {account_line}\
+         <p>Only continue if you started this sign-in from Umapyon.</p>\
+         <form method=\"post\" action=\"/api/auth/loopback/confirm\">\
+         <input type=\"hidden\" name=\"token\" value=\"{token}\">\
+         <div class=\"actions\">\
+         <button class=\"primary\" type=\"submit\" name=\"decision\" value=\"approve\">Sign in</button>\
+         <button type=\"submit\" name=\"decision\" value=\"cancel\">Cancel</button>\
+         </div></form></main></body></html>"
+    );
+
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://127.0.0.1:{port}"
+    );
+    let mut response = Html(html).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp.parse().unwrap());
+    response
+}
+
+fn loopback_confirm_expired_page() -> Response {
+    let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"referrer\" content=\"no-referrer\">\
+         <title>Sign-in expired · uma.moe</title>\
+         <style>\
+         :root{color-scheme:light dark}\
+         body{font-family:system-ui,-apple-system,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem;background:Canvas;color:CanvasText}\
+         p{max-width:400px;text-align:center;line-height:1.45}\
+         </style></head><body>\
+         <p>This sign-in prompt expired. Start the sign-in again from Umapyon.</p>\
+         </body></html>";
+    let mut response = (StatusCode::BAD_REQUEST, Html(html)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            .parse()
+            .unwrap(),
+    );
+    response
+}
+
+fn begin_loopback_confirmation(
+    user_id: Uuid,
+    display_name: Option<&str>,
+    loopback: &LoopbackTarget,
+) -> Response {
+    let token = random_base64url_token();
+    let pending = PendingLoopbackConfirm {
+        user_id,
+        loopback: loopback.clone(),
+    };
+    if let Err(err) = crate::cache::set(
+        &loopback_confirm_key(&token),
+        &pending,
+        LOOPBACK_CONFIRM_TTL,
+    ) {
+        warn!("Failed to store pending loopback confirmation: {}", err);
+        return no_store_redirect(&loopback.failure_url());
+    }
+    loopback_confirm_page(&token, loopback.port, display_name)
 }
 
 /// What a started login needs to remember until the provider redirects back.
@@ -477,7 +697,11 @@ async fn login(
     Path(provider): Path<String>,
     Query(params): Query<LoginParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let loopback = LoopbackTarget::from_params(params.loopback_port, params.nonce.as_deref())?;
+    let loopback = LoopbackTarget::from_params(
+        params.loopback_port,
+        params.nonce.as_deref(),
+        params.code_challenge.as_deref(),
+    )?;
     let config = provider_config(&provider)?;
     let client = build_oauth_client(&provider, &config, &state)?;
 
@@ -496,7 +720,7 @@ async fn login(
     let _ = crate::cache::set(
         &format!("oauth_state:{}", csrf_state.secret()),
         &login_state,
-        std::time::Duration::from_secs(300),
+        Duration::from_secs(300),
     );
 
     info!("🔑 OAuth login initiated for provider: {}", provider);
@@ -512,41 +736,112 @@ async fn callback(
     State(state): State<AppState>,
     Path(provider): Path<String>,
     Query(params): Query<LoginCallbackParams>,
-) -> Result<Redirect, AppError> {
-    // Validate CSRF state
-    let login_state: LoginState = crate::cache::get(&format!("oauth_state:{}", params.state))
+) -> Result<Response, AppError> {
+    // Atomically consume CSRF state so each OAuth callback can only complete once.
+    let login_state: LoginState = crate::cache::take(&format!("oauth_state:{}", params.state))
         .ok_or_else(|| AppError::BadRequest("Invalid or expired OAuth state".into()))?;
     if login_state.provider != provider {
         return Err(AppError::BadRequest(
             "Invalid or expired OAuth state".into(),
         ));
     }
-    // Invalidate used state
-    crate::cache::invalidate(&format!("oauth_state:{}", params.state));
 
     let login = finish_login(&state, &provider, params.code).await;
-    let redirect_url = match (&login_state.loopback, login) {
-        (Some(loopback), Ok(token)) => loopback.callback_url(&token),
+    match (&login_state.loopback, login) {
+        (Some(loopback), Ok(finished)) => Ok(begin_loopback_confirmation(
+            finished.user_id,
+            finished.display_name.as_deref(),
+            loopback,
+        )),
         (Some(loopback), Err(err)) => {
             warn!("Umapyon login via {} failed: {}", provider, err);
-            loopback.failure_url()
+            Ok(no_store_redirect(&loopback.failure_url()))
         }
-        (None, login) => format!(
-            "{}/auth/callback?token={}",
-            resolve_frontend_url(login_state.origin.as_deref()),
-            urlencoding::encode(&login?)
-        ),
-    };
-
-    Ok(Redirect::temporary(&redirect_url))
+        (None, login) => {
+            let finished = login?;
+            let token = crate::auth::create_token(finished.user_id)
+                .map_err(|e| AppError::BadRequest(format!("Failed to create token: {}", e)))?;
+            let redirect_url = format!(
+                "{}/auth/callback?token={}",
+                resolve_frontend_url(login_state.origin.as_deref()),
+                urlencoding::encode(&token)
+            );
+            Ok(Redirect::temporary(&redirect_url).into_response())
+        }
+    }
 }
 
-/// Trades the provider's code for a session token, creating the user on the first login.
+/// POST /api/auth/loopback/confirm — issue a short-lived one-time code after the user confirms.
+async fn confirm_loopback_login(Form(form): Form<LoopbackConfirmForm>) -> Response {
+    if !valid_opaque_token(&form.token) {
+        return loopback_confirm_expired_page();
+    }
+    let Some(pending): Option<PendingLoopbackConfirm> =
+        crate::cache::take(&loopback_confirm_key(&form.token))
+    else {
+        return loopback_confirm_expired_page();
+    };
+
+    if form.decision != "approve" {
+        return no_store_redirect(&pending.loopback.failure_url());
+    }
+
+    let code = random_base64url_token();
+    let pending_code = PendingLoopbackCode {
+        user_id: pending.user_id,
+        code_challenge: pending.loopback.code_challenge.clone(),
+    };
+    if let Err(err) = crate::cache::set(&loopback_code_key(&code), &pending_code, LOOPBACK_CODE_TTL)
+    {
+        warn!("Failed to store loopback sign-in code: {}", err);
+        return no_store_redirect(&pending.loopback.failure_url());
+    }
+
+    no_store_redirect(&pending.loopback.callback_url(&code))
+}
+
+/// POST /api/auth/loopback/exchange — trade a one-time loopback code + PKCE verifier for a session token.
+async fn exchange_loopback_code(
+    Json(payload): Json<LoopbackExchangeRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    if !valid_opaque_token(&payload.code) {
+        return Err(AppError::BadRequest(
+            "Invalid or expired sign-in code".into(),
+        ));
+    }
+
+    // Consume the code before verifying so a single bad guess burns it.
+    let pending: PendingLoopbackCode = crate::cache::take(&loopback_code_key(&payload.code))
+        .ok_or_else(|| AppError::BadRequest("Invalid or expired sign-in code".into()))?;
+
+    if !valid_code_verifier(&payload.code_verifier)
+        || !verify_code_challenge(&payload.code_verifier, &pending.code_challenge)
+    {
+        return Err(AppError::BadRequest(
+            "Invalid or expired sign-in code".into(),
+        ));
+    }
+
+    let token = crate::auth::create_token(pending.user_id)
+        .map_err(|e| AppError::BadRequest(format!("Failed to create token: {}", e)))?;
+
+    info!(
+        "🔑 Umapyon loopback sign-in code exchanged for user: {}",
+        pending.user_id
+    );
+
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "token": token })),
+    ))
+}
+
+/// Trades the provider's code for the authenticated user, creating the user on the first login.
 async fn finish_login(
     state: &AppState,
     provider: &str,
     code: Option<String>,
-) -> Result<String, AppError> {
+) -> Result<FinishedLogin, AppError> {
     let code = code.ok_or_else(|| AppError::BadRequest("Login was cancelled".into()))?;
     let config = provider_config(provider)?;
     let client = build_oauth_client(provider, &config, state)?;
@@ -677,10 +972,6 @@ async fn finish_login(
         new_user_id
     };
 
-    // Issue JWT
-    let token = crate::auth::create_token(user_id)
-        .map_err(|e| AppError::BadRequest(format!("Failed to create token: {}", e)))?;
-
     info!(
         "🔑 User authenticated via {}: {} ({})",
         provider,
@@ -688,7 +979,10 @@ async fn finish_login(
         userinfo.display_name.as_deref().unwrap_or("unknown")
     );
 
-    Ok(token)
+    Ok(FinishedLogin {
+        user_id,
+        display_name: userinfo.display_name,
+    })
 }
 
 /// GET /api/auth/me — return current authenticated user
@@ -2024,45 +2318,76 @@ mod tests {
         assert_eq!(verified.verified_email(), Some("owner@example.com"));
     }
 
-    #[test]
-    fn loopback_params_are_validated() {
-        let nonce = "abcDEF012_-abcdef";
-        let ok = |port, nonce| LoopbackTarget::from_params(port, nonce).is_ok();
+    fn test_challenge(verifier: &str) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    }
 
-        assert_eq!(LoopbackTarget::from_params(None, None).unwrap(), None);
-        assert_eq!(
-            LoopbackTarget::from_params(Some(42420), Some(nonce)).unwrap(),
-            Some(LoopbackTarget {
-                port: 42420,
-                nonce: nonce.into()
-            })
-        );
-        let (short, longest, too_long) = ("a".repeat(15), "a".repeat(128), "a".repeat(129));
-        assert!(ok(Some(42430), Some(&longest)));
-
-        // Only together
-        assert!(!ok(Some(42420), None));
-        assert!(!ok(None, Some(nonce)));
-        // Port range
-        assert!(!ok(Some(42419), Some(nonce)));
-        assert!(!ok(Some(42431), Some(nonce)));
-        // Nonce length and charset
-        assert!(!ok(Some(42420), Some(&short)));
-        assert!(!ok(Some(42420), Some(&too_long)));
-        assert!(!ok(Some(42420), Some("abcdefghijklmno&p")));
-        assert!(!ok(Some(42420), Some("abcdefghijklmnoé")));
+    fn extract_hidden_token(html: &str) -> String {
+        let marker = "name=\"token\" value=\"";
+        let start = html.find(marker).expect("hidden token input") + marker.len();
+        let rest = &html[start..];
+        let end = rest.find('"').expect("closing quote");
+        rest[..end].to_owned()
     }
 
     #[test]
-    fn loopback_callback_url_points_at_127_0_0_1() {
+    fn loopback_params_are_validated() {
+        let nonce = "abcDEF012_-abcdef";
+        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO012";
+        let challenge = test_challenge(verifier);
+        let ok =
+            |port, nonce, challenge| LoopbackTarget::from_params(port, nonce, challenge).is_ok();
+
+        assert_eq!(LoopbackTarget::from_params(None, None, None).unwrap(), None);
+        assert_eq!(
+            LoopbackTarget::from_params(Some(42420), Some(nonce), Some(&challenge)).unwrap(),
+            Some(LoopbackTarget {
+                port: 42420,
+                nonce: nonce.into(),
+                code_challenge: challenge.clone(),
+            })
+        );
+        let (short, longest, too_long) = ("a".repeat(15), "a".repeat(128), "a".repeat(129));
+        assert!(ok(Some(42430), Some(&longest), Some(&challenge)));
+
+        // Only all three together
+        assert!(!ok(Some(42420), None, None));
+        assert!(!ok(None, Some(nonce), None));
+        assert!(!ok(None, None, Some(&challenge)));
+        assert!(!ok(Some(42420), Some(nonce), None));
+        assert!(!ok(Some(42420), None, Some(&challenge)));
+        assert!(!ok(None, Some(nonce), Some(&challenge)));
+        // Port range
+        assert!(!ok(Some(42419), Some(nonce), Some(&challenge)));
+        assert!(!ok(Some(42431), Some(nonce), Some(&challenge)));
+        // Nonce length and charset
+        assert!(!ok(Some(42420), Some(&short), Some(&challenge)));
+        assert!(!ok(Some(42420), Some(&too_long), Some(&challenge)));
+        assert!(!ok(
+            Some(42420),
+            Some("abcdefghijklmno&p"),
+            Some(&challenge)
+        ));
+        assert!(!ok(Some(42420), Some("abcdefghijklmnoé"), Some(&challenge)));
+        // Challenge length and encoding
+        let padded = format!("{challenge}=");
+        let bad_chars = "!".repeat(43);
+        assert!(!ok(Some(42420), Some(nonce), Some("too-short")));
+        assert!(!ok(Some(42420), Some(nonce), Some(&padded)));
+        assert!(!ok(Some(42420), Some(nonce), Some(&bad_chars)));
+    }
+
+    #[test]
+    fn loopback_callback_url_points_at_127_0_0_1_with_code() {
         let target = LoopbackTarget {
             port: 42425,
             nonce: "nonce_value-0123".into(),
+            code_challenge: test_challenge("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO012"),
         };
 
         assert_eq!(
             target.callback_url("a.b+c/d="),
-            "http://127.0.0.1:42425/auth/callback?token=a.b%2Bc%2Fd%3D&nonce=nonce_value-0123"
+            "http://127.0.0.1:42425/auth/callback?code=a.b%2Bc%2Fd%3D&nonce=nonce_value-0123"
         );
     }
 
@@ -2070,8 +2395,6 @@ mod tests {
         csrf: &str,
         loopback: Option<LoopbackTarget>,
     ) -> Result<String, AppError> {
-        use axum::response::IntoResponse;
-
         let login_state = LoginState {
             provider: "discord".into(),
             origin: None,
@@ -2080,20 +2403,19 @@ mod tests {
         crate::cache::set(
             &format!("oauth_state:{csrf}"),
             &login_state,
-            std::time::Duration::from_secs(60),
+            Duration::from_secs(60),
         )
         .unwrap();
         let params = LoginCallbackParams {
             code: None,
             state: csrf.into(),
         };
-        let redirect = callback(
+        let response = callback(
             State(state_without_database()),
             Path("discord".into()),
             Query(params),
         )
         .await?;
-        let response = redirect.into_response();
         Ok(response.headers()["location"].to_str().unwrap().to_owned())
     }
 
@@ -2102,6 +2424,7 @@ mod tests {
         let target = LoopbackTarget {
             port: 42425,
             nonce: "nonce_value-0123".into(),
+            code_challenge: test_challenge("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO012"),
         };
 
         assert_eq!(
@@ -2112,6 +2435,177 @@ mod tests {
         );
         assert!(matches!(
             cancel_login("cancelled-website", None).await,
+            Err(AppError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_confirmation_asks_before_issuing_a_code_and_works_once() {
+        let verifier = "verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+        let target = LoopbackTarget {
+            port: 42425,
+            nonce: "nonce_value-0123".into(),
+            code_challenge: test_challenge(verifier),
+        };
+        let user_id = Uuid::new_v4();
+
+        let prompt =
+            begin_loopback_confirmation(user_id, Some("<script>Trainer</script>"), &target);
+        assert_eq!(prompt.status(), StatusCode::OK);
+        assert_eq!(prompt.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(prompt.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(prompt.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert!(prompt.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("form-action 'self' http://127.0.0.1:42425"));
+
+        let body = axum::body::to_bytes(prompt.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Sign in to Umapyon on this computer?"));
+        assert!(html.contains("&lt;script&gt;Trainer&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+
+        let confirm_token = extract_hidden_token(&html);
+        let approved = confirm_loopback_login(Form(LoopbackConfirmForm {
+            token: confirm_token.clone(),
+            decision: "approve".into(),
+        }))
+        .await;
+        assert_eq!(approved.status(), StatusCode::SEE_OTHER);
+        let location = approved.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("http://127.0.0.1:42425/auth/callback?code="));
+        assert!(location.ends_with("&nonce=nonce_value-0123"));
+        assert!(!location.contains("token="));
+
+        // Submitting the same confirmation token a second time fails cleanly.
+        let replay = confirm_loopback_login(Form(LoopbackConfirmForm {
+            token: confirm_token,
+            decision: "approve".into(),
+        }))
+        .await;
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn loopback_confirmation_cancel_notifies_umapyon_without_a_code() {
+        let target = LoopbackTarget {
+            port: 42426,
+            nonce: "nonce_cancel-0123".into(),
+            code_challenge: test_challenge("verifier-0123456789abcdefghijklmnopqrstuvwxyz"),
+        };
+        let prompt = begin_loopback_confirmation(Uuid::new_v4(), None, &target);
+        let body = axum::body::to_bytes(prompt.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let confirm_token = extract_hidden_token(&String::from_utf8(body.to_vec()).unwrap());
+
+        let cancelled = confirm_loopback_login(Form(LoopbackConfirmForm {
+            token: confirm_token,
+            decision: "cancel".into(),
+        }))
+        .await;
+        assert_eq!(cancelled.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            cancelled.headers()[header::LOCATION],
+            "http://127.0.0.1:42426/auth/callback?error=failed&nonce=nonce_cancel-0123"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_code_exchange_requires_matching_verifier_and_works_once() {
+        crate::auth::init("test-loopback-jwt-secret".into());
+
+        let verifier = "correct-verifier-0123456789abcdefghijklmnopqr";
+        let wrong_verifier = "wrong---verifier-0123456789abcdefghijklmnopqr";
+        let challenge = test_challenge(verifier);
+        let user_id = Uuid::new_v4();
+
+        // Happy path: code works once with the right verifier.
+        let code = random_base64url_token();
+        crate::cache::set(
+            &loopback_code_key(&code),
+            &PendingLoopbackCode {
+                user_id,
+                code_challenge: challenge.clone(),
+            },
+            LOOPBACK_CODE_TTL,
+        )
+        .unwrap();
+
+        let response = exchange_loopback_code(Json(LoopbackExchangeRequest {
+            code: code.clone(),
+            code_verifier: verifier.into(),
+        }))
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token = parsed["token"].as_str().expect("token in response");
+        assert_eq!(crate::auth::verify_token(token).unwrap().sub, user_id);
+
+        // Reusing the same code fails.
+        assert!(matches!(
+            exchange_loopback_code(Json(LoopbackExchangeRequest {
+                code,
+                code_verifier: verifier.into(),
+            }))
+            .await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Wrong verifier fails AND consumes the code so retrying with the right verifier fails too.
+        let code2 = random_base64url_token();
+        crate::cache::set(
+            &loopback_code_key(&code2),
+            &PendingLoopbackCode {
+                user_id,
+                code_challenge: challenge.clone(),
+            },
+            LOOPBACK_CODE_TTL,
+        )
+        .unwrap();
+        assert!(matches!(
+            exchange_loopback_code(Json(LoopbackExchangeRequest {
+                code: code2.clone(),
+                code_verifier: wrong_verifier.into(),
+            }))
+            .await,
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            exchange_loopback_code(Json(LoopbackExchangeRequest {
+                code: code2,
+                code_verifier: verifier.into(),
+            }))
+            .await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Expired code fails.
+        let expired_code = random_base64url_token();
+        crate::cache::set(
+            &loopback_code_key(&expired_code),
+            &PendingLoopbackCode {
+                user_id,
+                code_challenge: challenge,
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(matches!(
+            exchange_loopback_code(Json(LoopbackExchangeRequest {
+                code: expired_code,
+                code_verifier: verifier.into(),
+            }))
+            .await,
             Err(AppError::BadRequest(_))
         ));
     }

@@ -1922,6 +1922,8 @@ fn should_skip_api_protection(method: &Method, path: &str) -> bool {
         || path.starts_with("/api/auth/login/")
         || path.starts_with("/api/auth/callback/")
         || path.starts_with("/api/auth/connect/callback/")
+        || path == "/api/auth/loopback/confirm"
+        || path == "/api/auth/loopback/exchange"
 }
 
 fn api_protection_bypassed() -> bool {

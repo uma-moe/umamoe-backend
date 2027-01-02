@@ -125,6 +125,16 @@ pub fn invalidate(key: &str) {
     cache.remove(key);
 }
 
+/// Atomically remove and return cached data if it exists and hasn't expired.
+pub fn take<T: for<'de> serde::Deserialize<'de>>(key: &str) -> Option<T> {
+    let cache = get_cache();
+    let (_, entry) = cache.remove(key)?;
+    if Instant::now() >= entry.expires_at {
+        return None;
+    }
+    serde_json::from_str(&entry.data).ok()
+}
+
 /// Clear every key that starts with `prefix`, leaving unrelated entries warm.
 pub fn invalidate_prefix(prefix: &str) {
     let cache = get_cache();
@@ -190,5 +200,15 @@ mod tests {
             Some("pending")
         );
         invalidate("test-prefix:oauth_state:c");
+    }
+
+    #[test]
+    fn take_returns_once_and_drops_expired_entries() {
+        set("test-take:fresh", &"once", Duration::from_secs(60)).unwrap();
+        assert_eq!(take::<String>("test-take:fresh").as_deref(), Some("once"));
+        assert_eq!(take::<String>("test-take:fresh"), None);
+
+        set("test-take:expired", &"stale", Duration::ZERO).unwrap();
+        assert_eq!(take::<String>("test-take:expired"), None);
     }
 }
