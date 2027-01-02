@@ -211,8 +211,23 @@ mod tests {
         }
 
         let mut body = deck_body(json!([]));
+        body.name = "\u{3042}".repeat(64);
+        body.note = Some("\u{3042}".repeat(MAX_NOTE_CHARS));
+        assert!(validate_deck(&body).is_ok());
+
         body.note = Some("x".repeat(MAX_NOTE_CHARS + 1));
         assert!(validate_deck(&body).is_err());
+    }
+
+    #[test]
+    fn omitted_optional_fields_default_cleanly() {
+        let body: SupportDeckUpsertRequest =
+            serde_json::from_value(json!({ "name": "Minimal" })).unwrap();
+        assert_eq!(body.region, Region::Global);
+        assert_eq!(body.note, None);
+        let (name, slots) = validate_deck(&body).unwrap();
+        assert_eq!(name, "Minimal");
+        assert!(slots.is_empty());
     }
 
     #[test]
@@ -227,6 +242,10 @@ mod tests {
         for bad in [
             json!("not-an-array"),
             json!([{ "role": "train", "picks": [30028, 30028] }]),
+            json!([{ "role": "train", "picks": [0] }]),
+            json!([{ "role": "train", "picks": [-1] }]),
+            json!([{ "role": "train", "picks": [3_000_000_000_i64] }]),
+            json!([{ "role": "train", "why": "x".repeat(201) }]),
             json!([{ "role": "unknown", "picks": [30028] }]),
             json!([{ "role": "train", "kind": "invalid" }]),
         ] {
@@ -234,6 +253,28 @@ mod tests {
                 validate_deck(&deck_body(bad.clone())).is_err(),
                 "{bad} was accepted"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_out_requests_are_refused() {
+        use crate::handlers::test_support::{send, state_with, unreachable_db};
+        use axum::http::StatusCode;
+
+        let app = router().with_state(state_with(unreachable_db()));
+        let deck_id = Uuid::new_v4();
+
+        for (method, path, body) in [
+            ("GET", "/123456".to_owned(), None),
+            (
+                "PUT",
+                "/123456".to_owned(),
+                Some(json!({ "name": "Deck", "slots": [] })),
+            ),
+            ("DELETE", format!("/123456/{deck_id}"), None),
+        ] {
+            let reply = send(app.clone(), method, &path, None, body).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
         }
     }
 
@@ -249,6 +290,7 @@ mod tests {
         let db = &schema.db;
         let result = async {
             let owner = insert_user(db, "deck-owner").await?;
+            let stranger = insert_user(db, "deck-stranger").await?;
             sqlx::query(
                 "INSERT INTO linked_accounts (user_id, account_id, verification_status)
                  VALUES ($1, '123456', 'verified')",
@@ -268,10 +310,51 @@ mod tests {
                 "note": "Borrow MLB friend"
             });
 
+            let forbidden = send(
+                app.clone(),
+                "PUT",
+                "/123456",
+                session_of(stranger),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+
             let saved = send(app.clone(), "PUT", "/123456", session_of(owner), Some(body)).await;
             assert_eq!(saved.status, StatusCode::OK);
             let deck_id = saved.body["deck_id"].as_str().unwrap().to_owned();
             assert_eq!(saved.body["slots"].as_array().unwrap().len(), 2);
+
+            // Conflict update preserves deck_id and replaces slots (including clearing them).
+            let updated = send(
+                app.clone(),
+                "PUT",
+                "/123456",
+                session_of(owner),
+                Some(json!({
+                    "name": "CM Mile Deck",
+                    "region": "global",
+                    "slots": [],
+                    "note": "Cleared"
+                })),
+            )
+            .await;
+            assert_eq!(updated.status, StatusCode::OK);
+            assert_eq!(updated.body["deck_id"], deck_id);
+            assert_eq!(updated.body["note"], "Cleared");
+            assert!(updated.body["slots"].as_array().unwrap().is_empty());
+
+            // Same name in JP is stored separately.
+            let jp = send(
+                app.clone(),
+                "PUT",
+                "/123456",
+                session_of(owner),
+                Some(json!({ "name": "CM Mile Deck", "region": "jp", "slots": [] })),
+            )
+            .await;
+            assert_eq!(jp.status, StatusCode::OK);
+            assert_ne!(jp.body["deck_id"], deck_id);
 
             let listed = send(
                 app.clone(),
@@ -284,6 +367,16 @@ mod tests {
             assert_eq!(listed.status, StatusCode::OK);
             assert_eq!(listed.body.as_array().unwrap().len(), 1);
             assert_eq!(listed.body[0]["deck_id"], deck_id);
+
+            let missing = send(
+                app.clone(),
+                "DELETE",
+                &format!("/123456/{}", Uuid::new_v4()),
+                session_of(owner),
+                None,
+            )
+            .await;
+            assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
             let removed = send(
                 app.clone(),

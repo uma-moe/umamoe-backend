@@ -13,6 +13,10 @@ CREATE TABLE IF NOT EXISTS support_decks (
 CREATE INDEX IF NOT EXISTS idx_support_decks_account
     ON support_decks (account_id, region, updated_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_support_decks_owner
+    ON support_decks (user_id_owner)
+    WHERE user_id_owner IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS support_deck_slots (
     deck_id UUID NOT NULL REFERENCES support_decks (deck_id) ON DELETE CASCADE,
     position SMALLINT NOT NULL,
